@@ -1,0 +1,71 @@
+name: Benchmark regression
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      reference:
+        description: Full SHA of the reference commit to benchmark on the same runner
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmarks-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  criterion:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    env:
+      BASE_SHA: ${{ inputs.reference || github.event.pull_request.base.sha || github.event.before }}
+      CARGO_TARGET_DIR: ${{ github.workspace }}/benchmark-target
+      CRITERION_HOME: ${{ github.workspace }}/benchmark-results/criterion
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> benchmark-target"
+      - uses: actions/checkout@v4
+        if: env.BASE_SHA != '' && env.BASE_SHA != '0000000000000000000000000000000000000000'
+        with:
+          ref: ${{ env.BASE_SHA }}
+          path: benchmark-base
+          persist-credentials: false
+      - name: Measure and check regression
+        shell: bash
+        run: |
+          bench=(cargo bench -p oxide_parse-core --locked --features full --bench engines)
+          options=(--noplot --confidence-level 0.95 --warm-up-time 1 --measurement-time 3 --sample-size 30)
+          report=(python scripts/benchmark_report.py "$CRITERION_HOME" --output benchmark-results/REPORT.md)
+          if [ -n "$BASE_SHA" ] && [ "$BASE_SHA" != 0000000000000000000000000000000000000000 ]; then
+            cp crates/core/benches/engines.rs benchmark-base/crates/core/benches/engines.rs
+            cp -R crates/core/benches/corpus benchmark-base/crates/core/benches/
+            (cd benchmark-base && "${bench[@]}" --no-run)
+            "${bench[@]}" --no-run
+            (cd benchmark-base && "${bench[@]}" -- "${options[@]}" --save-baseline reference)
+            "${bench[@]}" -- "${options[@]}" --baseline reference
+            "${report[@]}" --max-regression 0.15
+          else
+            "${bench[@]}" -- "${options[@]}"
+            "${report[@]}"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: criterion-${{ matrix.os }}
+          path: benchmark-results/
+          if-no-files-found: warn

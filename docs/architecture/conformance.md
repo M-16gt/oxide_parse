@@ -50,13 +50,13 @@ The `html5lib-tests` revision is pinned before the WPT `tree-construction` move.
 ## What Is Verified
 
 - **Rust (`tests/conformance.rs`)**: checks four embedded trees, CSS, XPath, external tokenizer fixtures, and tree construction (including any extra `.dat` files in `html5lib-tests/tree-construction`). `native_selector_capabilities.json` records `Selector::stream_unsupported()` output.
-- **Python (`tests/test_conformance.py`)**: checks `lite == stream` across all 295 HTML inputs and 10 complex local documents (counts, text, attributes, lists, plus external CSS selectors), comparing canonical JSON bytes.
+- **Python (`tests/test_conformance.py`)**: checks `lite == stream` across all 295 HTML inputs and 10 complex local documents (counts, text, attributes, lists, plus external CSS selectors), compares `lite` against `scraper`, and verifies `auto` matches `scraper` (`html5lib_auto_oracle`) across all standalone `html5lib` cases by escalating from `stream` to `scraper` whenever `Events::needs_dom_reparent` detects cross-block formatting misnesting or stray table content.
 - **Upstream CSS checks**: compare `lite` against upstream expected match counts, plus differential comparison against `scraper` (`lite` vs `scraper` alone does not decide correctness; upstream expectations are recorded in JSON).
 - **XPath checks**: compare both DOM engines (`lite` and `scraper`) against `lxml`. Non-zero finite floats allow `1e-14` relative tolerance; negative zero, strings, and types are checked explicitly, and `NaN`/`Infinity` are serialized via explicit `nonfinite` markers instead of invalid JSON.
 
 ## Scope & Caveats
 
-`PASS`, `FAIL`, `ERROR`, `UNSUPPORTED`, and `KNOWN_DIFFERENCE` are tracked separately. Pass rate equals `PASS / (PASS + FAIL + ERROR)` — there is no aggregate threshold hiding individual failures.
+`PASS`, `FAIL`, `ERROR`, `UNSUPPORTED`, and `KNOWN_DIFFERENCE` are tracked separately. In `REPORT.md`, the pass-rate column displays strict `PASS / (PASS + FAIL + ERROR)` alongside any `KNOWN_DIFFERENCE` share of `(PASS + FAIL + ERROR + KNOWN_DIFFERENCE)` — there is no aggregate threshold hiding individual failures.
 
 Tree projections transparently strip `html`/`head`/`body` wrapper containers, comments, and doctypes while keeping all other elements, attributes, and text; adjacent arena text nodes are coalesced solely in the html5lib-format test dumper.
 
@@ -66,7 +66,7 @@ CSS exclusions are tracked in `UNSUPPORTED_CSS` (alongside cascadia extensions `
 
 XPath excludes axes/functions documented as unsupported (`following::`, `preceding::`, `namespace::`, `id()`). Scientific-notation number literals are a libxml2 extension outside XPath 1.0.
 
-`KNOWN_DIFFERENCE` lists explicit test IDs for reviewed `adoption agency`, `foster parenting`, and implicit empty `<head>` differences. Unreviewed divergences fail until investigated.
+`markup/events.rs` implements active formatting element reconstruction (Noah's Ark clause), inline adoption-agency Step 9 closing, and `<select>`/`<select in table>` scoping while preserving the `lite == stream` invariant. `KNOWN_DIFFERENCE` lists explicit test IDs for remaining DOM-reparenting `adoption agency` (`furthest_block`) and `foster parenting` cases on `lite`, secondary `<html>` attribute merging, and implicit empty `<head>` differences. Unreviewed divergences fail until investigated.
 
 ## Stress Test (WHATWG HTML Spec)
 

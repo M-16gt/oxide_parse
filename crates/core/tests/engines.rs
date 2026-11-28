@@ -153,6 +153,32 @@ fn adaptive_store_persists_in_a_file() {
 }
 
 #[test]
+fn auto_coalesces_text_across_ignored_tags() {
+    let ir = r#"{"object":{"pieces":{"pipe":[{"css":"span"},"own_texts"]}}}"#;
+    for html in ["<span>after<tbody>hello", "<span>after</div>hello"] {
+        assert_eq!(run("auto", ir, html), json!({"pieces": ["afterhello"]}));
+    }
+}
+
+#[test]
+fn stray_p_end_tag_after_head_metadata_does_not_create_a_paragraph() {
+    let ir = r#"{"object":{"paragraphs":{"pipe":[{"css":"p"},"count"]}}}"#;
+    for engine in ["lite", "stream", "auto"] {
+        assert_eq!(run(engine, ir, "<style>a { color: blue }</style></p>"), json!({"paragraphs": 0}));
+        assert_eq!(run(engine, ir, "<style></style>body</p>"), json!({"paragraphs": 1}));
+    }
+}
+
+#[test]
+fn raw_script_text_does_not_reconstruct_formatting_inside_script() {
+    let ir = r#"{"object":{"items":{"pipe":[{"css":"li"},{"map":{"pipe":["text"]}}]}}}"#;
+    let html = "<li><table><b><i>1</b>2</i><script><div>";
+    for engine in ["lite", "stream"] {
+        assert_eq!(run(engine, ir, html), json!({"items": ["12"]}));
+    }
+}
+
+#[test]
 fn adaptive_needs_introspection_and_is_not_streamable() {
     let ir = Expr::from_json(ADAPTIVE).unwrap();
     assert!(compile(&ir, "json").is_err());

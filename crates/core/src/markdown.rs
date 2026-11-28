@@ -41,6 +41,8 @@ struct Table {
 /// Feed it events, then call [`Renderer::finish`].
 pub struct Renderer {
     frames: Vec<Frame>,
+    /// fallback buffer returned if `frames` is ever unexpectedly empty
+    scratch: String,
     tables: Vec<Table>,
     /// (ordered, last number)
     lists: Vec<(bool, usize)>,
@@ -79,6 +81,7 @@ impl Renderer {
     pub fn new() -> Self {
         Renderer {
             frames: vec![Frame { kind: Kind::Root, buf: String::new() }],
+            scratch: String::new(),
             tables: Vec::new(),
             lists: Vec::new(),
             skip: 0,
@@ -89,8 +92,13 @@ impl Renderer {
     }
 
     fn top(&mut self) -> &mut String {
-        // `frames` always holds the root frame
-        &mut self.frames.last_mut().expect("root frame").buf
+        if self.frames.is_empty() {
+            self.frames.push(Frame { kind: Kind::Root, buf: String::new() });
+        }
+        match self.frames.last_mut() {
+            Some(f) => &mut f.buf,
+            None => &mut self.scratch,
+        }
     }
 
     fn put(&mut self, s: &str) {
@@ -278,7 +286,7 @@ impl Renderer {
         if !matches!(self.frames.last().map(|f| &f.kind), Some(Kind::Wrap(m)) if *m == mark) {
             return;
         }
-        let f = self.frames.pop().expect("frame");
+        let Some(f) = self.frames.pop() else { return };
         let inner = f.buf.trim();
         if !inner.is_empty() {
             self.put(&format!("{mark}{inner}{mark}"));
@@ -295,7 +303,7 @@ impl Renderer {
         match n {
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                 if matches!(self.frames.last().map(|f| &f.kind), Some(Kind::Heading(_))) {
-                    let f = self.frames.pop().expect("frame");
+                    let Some(f) = self.frames.pop() else { return };
                     let level = if let Kind::Heading(l) = f.kind { l } else { 1 };
                     let text = squash(&f.buf);
                     if !text.is_empty() {
@@ -320,7 +328,7 @@ impl Renderer {
             }
             "blockquote" => {
                 if matches!(self.frames.last().map(|f| &f.kind), Some(Kind::Quote)) {
-                    let f = self.frames.pop().expect("frame");
+                    let Some(f) = self.frames.pop() else { return };
                     let content = f.buf.trim_matches('\n').to_string();
                     if !content.is_empty() {
                         self.marker = false;
@@ -340,7 +348,7 @@ impl Renderer {
             "pre" => {
                 self.pre = self.pre.saturating_sub(1);
                 if matches!(self.frames.last().map(|f| &f.kind), Some(Kind::Pre)) {
-                    let f = self.frames.pop().expect("frame");
+                    let Some(f) = self.frames.pop() else { return };
                     let code = f.buf.trim_end_matches('\n').to_string();
                     self.marker = false;
                     self.ensure_break(2);
@@ -355,7 +363,7 @@ impl Renderer {
             "del" | "s" | "strike" => self.close_wrap("~~"),
             "a" => {
                 if matches!(self.frames.last().map(|f| &f.kind), Some(Kind::Link(_))) {
-                    let f = self.frames.pop().expect("frame");
+                    let Some(f) = self.frames.pop() else { return };
                     let inner = f.buf.trim().to_string();
                     let href = match f.kind {
                         Kind::Link(h) => h.map(|h| h.trim().to_string()).filter(|h| !h.is_empty()),
@@ -371,7 +379,7 @@ impl Renderer {
             }
             "td" | "th" => {
                 if matches!(self.frames.last().map(|f| &f.kind), Some(Kind::Cell)) {
-                    let f = self.frames.pop().expect("frame");
+                    let Some(f) = self.frames.pop() else { return };
                     let cell = squash(&f.buf).replace('|', "\\|");
                     self.pending_space = false;
                     match self.tables.last_mut() {
@@ -423,7 +431,7 @@ impl Renderer {
     pub fn finish(mut self) -> String {
         // frames left open by a truncated event stream: fold them into their parents
         while self.frames.len() > 1 {
-            let f = self.frames.pop().expect("frame");
+            let Some(f) = self.frames.pop() else { break };
             self.top().push_str(&f.buf);
         }
         let raw = self.frames.pop().map(|f| f.buf).unwrap_or_default();

@@ -1,5 +1,11 @@
 # Changelog
 
+## 9.1.1
+
+- Reduces overhead in HTML event processing and CSS matching in the `lite` and `stream` engines.
+- Skips unnecessary attribute scans and selector work for streaming records.
+- Tracks form-control state only for selectors that need it and recognizes the document base URL in streaming list expressions.
+
 ## 0.9.1
 
 - Added links to the source repository, documentation, issue tracker, and changelog in the PyPI metadata.

@@ -4,3 +4,4 @@ tests/fixtures/conformance/html5lib-tests/** -text
 tests/fixtures/conformance/cascadia/** -text
 tests/fixtures/conformance/css-select/** -text
 tests/fixtures/conformance/libxml2/** -text
+crates/core/benches/corpus/*.html -text

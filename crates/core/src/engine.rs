@@ -193,9 +193,61 @@ fn html(ir: &Expr, store: Option<Arc<dyn Store>>) -> Result<Box<dyn Engine>> {
     Err(missing("html", "engine-scraper or engine-lite"))
 }
 
+#[cfg(all(feature = "engine-stream", feature = "engine-scraper"))]
+struct AutoStreamEngine {
+    stream: crate::engines::stream::StreamPlan,
+    ir: Expr,
+    store: Option<Arc<dyn Store>>,
+    dom_fallback: std::sync::OnceLock<Box<dyn Engine>>,
+}
+
+#[cfg(all(feature = "engine-stream", feature = "engine-scraper"))]
+impl AutoStreamEngine {
+    fn fallback(&self) -> Result<&dyn Engine> {
+        if let Some(eng) = self.dom_fallback.get() {
+            return Ok(eng.as_ref());
+        }
+        let compiled = html(&self.ir, self.store.clone())?;
+        Ok(self.dom_fallback.get_or_init(|| compiled).as_ref())
+    }
+}
+
+#[cfg(all(feature = "engine-stream", feature = "engine-scraper"))]
+impl Engine for AutoStreamEngine {
+    fn start(&self, src: &str, meta: Value) -> Result<Session> {
+        match self.stream.run_detailed_auto(src, &meta)? {
+            crate::engines::stream::StreamOutcome::Done(value, errors) => {
+                Ok(Session::from_parts(value, errors))
+            }
+            crate::engines::stream::StreamOutcome::NeedsDomFallback => {
+                self.fallback()?.start(src, meta)
+            }
+        }
+    }
+
+    fn resume(&self, sess: &mut Session, docs: &[(u64, String)]) -> Result<()> {
+        self.stream.resume(sess, docs)
+    }
+
+    fn explain(&self) -> String {
+        format!(
+            "{}\nauto fallback: switches to DOM/scraper on cross-block adoption agency or stray table content",
+            self.stream.explain()
+        )
+    }
+
+    fn ir(&self) -> &Expr {
+        &self.ir
+    }
+
+    fn backend(&self) -> &'static str {
+        "stream"
+    }
+}
+
 /// Compile `ir` for the engine called `name`:
 /// `scraper`, `lite`, `stream`, `json`, plus `html` (best compiled-in DOM engine) and
-/// `auto` (`stream` when the schema is streamable, otherwise `html`).
+/// `auto` (`stream` when the schema is streamable and the HTML has no DOM-reparenting quirks, otherwise `html`).
 ///
 /// # Examples
 ///
@@ -223,7 +275,18 @@ pub fn compile_with(ir: &Expr, name: &str, store: Option<Arc<dyn Store>>) -> Res
         "xml" => xml(ir, store),
         "html" => html(ir, store),
         "auto" => {
-            #[cfg(feature = "engine-stream")]
+            #[cfg(all(feature = "engine-stream", feature = "engine-scraper"))]
+            {
+                if let Ok(sp) = crate::engines::stream::StreamPlan::compile(ir) {
+                    return Ok(Box::new(AutoStreamEngine {
+                        stream: sp,
+                        ir: ir.clone(),
+                        store,
+                        dom_fallback: std::sync::OnceLock::new(),
+                    }));
+                }
+            }
+            #[cfg(all(feature = "engine-stream", not(feature = "engine-scraper")))]
             {
                 if let Ok(e) = stream(ir, store.clone()) {
                     return Ok(e);

@@ -751,10 +751,16 @@ fn extract_microdata_item<D: Dom>(
     let mut map: IndexMap<String, Value> = IndexMap::new();
     if let Some(t) = dom.attr(item, "itemtype") {
         let types: Vec<Value> = t.split_whitespace().map(|s| Value::Str(s.to_string())).collect();
-        if types.len() == 1 {
-            map.insert("@type".to_string(), types.into_iter().next().unwrap());
-        } else if types.len() > 1 {
-            map.insert("@type".to_string(), Value::List(types));
+        match types.len() {
+            0 => {}
+            1 => {
+                if let Some(only) = types.into_iter().next() {
+                    map.insert("@type".to_string(), only);
+                }
+            }
+            _ => {
+                map.insert("@type".to_string(), Value::List(types));
+            }
         }
     }
     if let Some(id) = dom.attr(item, "itemid") {

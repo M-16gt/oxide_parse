@@ -284,18 +284,28 @@ impl Expr {
     pub fn from_json(s: &str) -> Result<Expr> {
         serde_json::from_str(s).map_err(|e| Error::Ir(e.to_string()))
     }
+    pub fn try_to_json(&self) -> Result<String> {
+        serde_json::to_string(self).map_err(|e| Error::Ir(e.to_string()))
+    }
+    pub fn try_to_json_pretty(&self) -> Result<String> {
+        serde_json::to_string_pretty(self).map_err(|e| Error::Ir(e.to_string()))
+    }
     pub fn to_json(&self) -> String {
-        serde_json::to_string(self).expect("IR is always serialisable")
+        self.try_to_json().unwrap_or_default()
     }
     pub fn to_json_pretty(&self) -> String {
-        serde_json::to_string_pretty(self).expect("IR is always serialisable")
+        self.try_to_json_pretty().unwrap_or_default()
     }
     #[cfg(feature = "yaml")]
     pub fn from_yaml(s: &str) -> Result<Expr> {
         serde_yaml::from_str(s).map_err(|e| Error::Ir(e.to_string()))
     }
     #[cfg(feature = "yaml")]
+    pub fn try_to_yaml(&self) -> Result<String> {
+        serde_yaml::to_string(self).map_err(|e| Error::Ir(e.to_string()))
+    }
+    #[cfg(feature = "yaml")]
     pub fn to_yaml(&self) -> String {
-        serde_yaml::to_string(self).expect("IR is always serialisable")
+        self.try_to_yaml().unwrap_or_default()
     }
 }

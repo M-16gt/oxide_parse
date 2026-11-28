@@ -148,8 +148,8 @@ impl PyPlan {
         self.engine.backend()
     }
 
-    fn ir_json(&self) -> String {
-        self.engine.ir().to_json()
+    fn ir_json(&self) -> PyResult<String> {
+        self.engine.ir().try_to_json().map_err(err)
     }
 
     /// Run the root schema; the GIL is released while parsing and executing.

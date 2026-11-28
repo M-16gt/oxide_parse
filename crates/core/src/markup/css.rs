@@ -13,6 +13,11 @@ pub trait ElemView: Sized + Clone {
     fn name(&self) -> &str;
     /// Decoded attribute value.
     fn attr(&self, key: &str) -> Option<Cow<'_, str>>;
+    /// Fast presence check (avoids decoding values for `[attr]`).
+    #[inline]
+    fn has_attr(&self, key: &str) -> bool {
+        self.attr(key).is_some()
+    }
     /// Parent element (the document node is not an element).
     fn parent(&self) -> Option<Self>;
     fn prev_sibling(&self) -> Option<Self>;
@@ -147,9 +152,36 @@ struct Rel {
     combs: Vec<Comb>,
 }
 
+#[derive(Debug, Clone)]
+enum TagSel {
+    AnyNoNs,
+    AnyPrefix(String),
+    NoNs(String),
+    AnyNs(String),
+    Exact(String),
+}
+
+impl TagSel {
+    #[inline]
+    fn matches(&self, name: &str) -> bool {
+        match self {
+            TagSel::Exact(want) => name.len() == want.len() && name.eq_ignore_ascii_case(want),
+            TagSel::NoNs(local) => !name.contains(':') && name.eq_ignore_ascii_case(local),
+            TagSel::AnyNoNs => !name.contains(':'),
+            TagSel::AnyNs(local) => {
+                let actual = name.rsplit(':').next().unwrap_or(name);
+                actual.eq_ignore_ascii_case(local)
+            }
+            TagSel::AnyPrefix(pfx) => name
+                .split_once(':')
+                .is_some_and(|(p, _)| p.eq_ignore_ascii_case(pfx)),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct Compound {
-    tag: Option<String>,
+    tag: Option<TagSel>,
     id: Option<String>,
     classes: Vec<String>,
     attrs: Vec<AttrSel>,
@@ -173,6 +205,10 @@ struct Part {
 pub struct Selector {
     alts: Vec<Complex>,
     src: String,
+    all_have_tag: bool,
+    needs_id: bool,
+    needs_class: bool,
+    uses_disabled: bool,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -490,7 +526,7 @@ impl<'s> P<'s> {
                 if self.eat(b'*') {
                     // `* | *` matches any element
                 } else if self.peek().map_or(false, is_ident_start) {
-                    c.tag = Some(format!("*|{}", self.ident()?.to_ascii_lowercase()));
+                    c.tag = Some(TagSel::AnyNs(self.ident()?.to_ascii_lowercase()));
                 } else {
                     return self.err("expected tag name or '*' after '*|'");
                 }
@@ -498,9 +534,9 @@ impl<'s> P<'s> {
             any = true;
         } else if self.eat(b'|') {
             if self.eat(b'*') {
-                c.tag = Some("|*".into());
+                c.tag = Some(TagSel::AnyNoNs);
             } else if self.peek().map_or(false, is_ident_start) {
-                c.tag = Some(format!("|{}", self.ident()?.to_ascii_lowercase()));
+                c.tag = Some(TagSel::NoNs(self.ident()?.to_ascii_lowercase()));
             } else {
                 return self.err("expected tag name after '|'");
             }
@@ -509,14 +545,17 @@ impl<'s> P<'s> {
             let first = self.ident()?.to_ascii_lowercase();
             if self.eat(b'|') {
                 if self.eat(b'*') {
-                    c.tag = Some(format!("{first}:*"));
+                    c.tag = Some(TagSel::AnyPrefix(first));
                 } else if self.peek().map_or(false, is_ident_start) {
-                    c.tag = Some(format!("{first}:{}", self.ident()?.to_ascii_lowercase()));
+                    c.tag = Some(TagSel::Exact(format!(
+                        "{first}:{}",
+                        self.ident()?.to_ascii_lowercase()
+                    )));
                 } else {
                     return self.err("expected tag name or '*' after '|'");
                 }
             } else {
-                c.tag = Some(first);
+                c.tag = Some(TagSel::Exact(first));
             }
             any = true;
         }
@@ -694,9 +733,19 @@ impl Selector {
             }
             return p.err("unexpected character");
         }
+        let all_have_tag = alts.iter().all(|c| c.parts[0].compound.tag.is_some());
+        let needs_id = alts.iter().any(|c| c.parts[0].compound.id.is_some());
+        let needs_class = alts
+            .iter()
+            .any(|c| !c.parts[0].compound.classes.is_empty());
+        let uses_disabled = alts.iter().any(complex_uses_disabled);
         Ok(Selector {
             alts,
             src: src.to_string(),
+            all_have_tag,
+            needs_id,
+            needs_class,
+            uses_disabled,
         })
     }
 
@@ -706,6 +755,37 @@ impl Selector {
 
     pub fn matches<E: ElemView>(&self, e: &E) -> bool {
         self.alts.iter().any(|c| match_complex(c, 0, e))
+    }
+
+    /// Single-pass match using pre-extracted raw `id` and `class` attributes for the rightmost compound.
+    #[inline]
+    pub fn matches_with_raw_id_class<E: ElemView>(
+        &self,
+        e: &E,
+        name: &str,
+        raw_id: Option<&str>,
+        raw_class: Option<&str>,
+    ) -> bool {
+        self.alts
+            .iter()
+            .any(|c| match_complex_fast(c, e, name, raw_id, raw_class))
+    }
+
+    /// Cheap tag-only pre-filter from the rightmost compound of every alternative.
+    #[inline]
+    pub fn may_match_tag(&self, name: &str) -> bool {
+        if !self.all_have_tag {
+            return true;
+        }
+        self.alts
+            .iter()
+            .any(|c| c.parts[0].compound.tag.as_ref().map_or(true, |t| t.matches(name)))
+    }
+
+    /// Whether any rightmost alternative inspects `id` or `class`.
+    #[inline]
+    pub fn hint_needs(&self) -> (bool, bool) {
+        (self.needs_id, self.needs_class)
     }
 
     /// Cheap *necessary* condition, from the rightmost compound of each alternative, using only values the
@@ -736,30 +816,17 @@ impl Selector {
     pub fn uses_type_index(&self) -> bool {
         self.alts.iter().any(complex_uses_type_index)
     }
-}
 
-fn tag_matches(want: &str, name: &str) -> bool {
-    if let Some(local) = want.strip_prefix('|') {
-        if local == "*" {
-            return !name.contains(':');
-        }
-        return !name.contains(':') && name.eq_ignore_ascii_case(local);
+    /// True if matching this selector may check `:disabled` / `:enabled` (`<legend>` state matters).
+    #[inline]
+    pub fn uses_disabled(&self) -> bool {
+        self.uses_disabled
     }
-    if let Some(local) = want.strip_prefix("*|") {
-        let actual = name.rsplit(':').next().unwrap_or(name);
-        return actual.eq_ignore_ascii_case(local);
-    }
-    if let Some(pfx) = want.strip_suffix(":*") {
-        return name
-            .split_once(':')
-            .map_or(false, |(p, _)| p.eq_ignore_ascii_case(pfx));
-    }
-    name.eq_ignore_ascii_case(want)
 }
 
 fn hint_ok(c: &Compound, name: &str, id: Option<&str>, class: Option<&str>) -> bool {
     if let Some(t) = &c.tag {
-        if !tag_matches(t, name) {
+        if !t.matches(name) {
             return false;
         }
     }
@@ -838,19 +905,28 @@ fn compound_uses_type_index(c: &Compound) -> bool {
     })
 }
 
+fn complex_uses_disabled(c: &Complex) -> bool {
+    c.parts.iter().any(|p| compound_uses_disabled(&p.compound))
+}
+
+fn compound_uses_disabled(c: &Compound) -> bool {
+    c.pseudos.iter().any(|p| match p {
+        Pseudo::Disabled | Pseudo::Enabled => true,
+        Pseudo::Not(list) | Pseudo::Is(list) => list.iter().any(complex_uses_disabled),
+        Pseudo::Has(rels) => rels.iter().any(|r| r.compounds.iter().any(compound_uses_disabled)),
+        _ => false,
+    })
+}
+
 // ---------------------------------------------------------------------------------------------
 // matching (right-to-left)
 // ---------------------------------------------------------------------------------------------
 
-fn match_complex<E: ElemView>(c: &Complex, k: usize, e: &E) -> bool {
-    let part = &c.parts[k];
-    if !match_compound(&part.compound, e) {
-        return false;
-    }
+fn match_combinator<E: ElemView>(c: &Complex, k: usize, e: &E) -> bool {
     if k + 1 == c.parts.len() {
         return true;
     }
-    match part.comb {
+    match c.parts[k].comb {
         Comb::Child => e.parent().map_or(false, |p| match_complex(c, k + 1, &p)),
         Comb::Descendant => {
             let mut cur = e.parent();
@@ -876,6 +952,26 @@ fn match_complex<E: ElemView>(c: &Complex, k: usize, e: &E) -> bool {
             false
         }
     }
+}
+
+fn match_complex<E: ElemView>(c: &Complex, k: usize, e: &E) -> bool {
+    if !match_compound(&c.parts[k].compound, e) {
+        return false;
+    }
+    match_combinator(c, k, e)
+}
+
+fn match_complex_fast<E: ElemView>(
+    c: &Complex,
+    e: &E,
+    name: &str,
+    raw_id: Option<&str>,
+    raw_class: Option<&str>,
+) -> bool {
+    if !match_compound_fast(&c.parts[0].compound, e, name, raw_id, raw_class) {
+        return false;
+    }
+    match_combinator(c, 0, e)
 }
 
 /// The elements related to `e` by `comb` (children, descendants in document order, next sibling, later siblings).
@@ -1011,30 +1107,14 @@ fn is_checked_elem<E: ElemView>(e: &E) -> bool {
     }
 }
 
-fn match_compound<E: ElemView>(c: &Compound, e: &E) -> bool {
-    if let Some(t) = &c.tag {
-        if !tag_matches(t, e.name()) {
-            return false;
-        }
-    }
-    if let Some(id) = &c.id {
-        match e.attr("id") {
-            Some(v) if &*v == id.as_str() => {}
-            _ => return false,
-        }
-    }
-    if !c.classes.is_empty() {
-        let cls = match e.attr("class") {
-            Some(v) => v,
-            None => return false,
-        };
-        for want in &c.classes {
-            if !cls.split_ascii_whitespace().any(|x| x == want.as_str()) {
+fn match_compound_tail<E: ElemView>(c: &Compound, e: &E) -> bool {
+    for a in &c.attrs {
+        if matches!(a.op, AttrOp::Exists) {
+            if !e.has_attr(&a.name) {
                 return false;
             }
+            continue;
         }
-    }
-    for a in &c.attrs {
         match e.attr(&a.name) {
             Some(v) => {
                 if !attr_matches(a, &v) {
@@ -1067,7 +1147,7 @@ fn match_compound<E: ElemView>(c: &Compound, e: &E) -> bool {
                 (e.name().eq_ignore_ascii_case("a")
                     || e.name().eq_ignore_ascii_case("area")
                     || e.name().eq_ignore_ascii_case("link"))
-                    && e.attr("href").is_some()
+                    && e.has_attr("href")
             }
             Pseudo::Checked => is_checked_elem(e),
             Pseudo::Disabled => elem_disabled(e) == Some(true),
@@ -1078,6 +1158,83 @@ fn match_compound<E: ElemView>(c: &Compound, e: &E) -> bool {
         }
     }
     true
+}
+
+fn match_compound<E: ElemView>(c: &Compound, e: &E) -> bool {
+    if let Some(t) = &c.tag {
+        if !t.matches(e.name()) {
+            return false;
+        }
+    }
+    if let Some(id) = &c.id {
+        match e.attr("id") {
+            Some(v) if &*v == id.as_str() => {}
+            _ => return false,
+        }
+    }
+    if !c.classes.is_empty() {
+        let cls = match e.attr("class") {
+            Some(v) => v,
+            None => return false,
+        };
+        for want in &c.classes {
+            if !cls.split_ascii_whitespace().any(|x| x == want.as_str()) {
+                return false;
+            }
+        }
+    }
+    match_compound_tail(c, e)
+}
+
+fn match_compound_fast<E: ElemView>(
+    c: &Compound,
+    e: &E,
+    name: &str,
+    raw_id: Option<&str>,
+    raw_class: Option<&str>,
+) -> bool {
+    if let Some(t) = &c.tag {
+        if !t.matches(name) {
+            return false;
+        }
+    }
+    if let Some(id) = &c.id {
+        match raw_id {
+            Some(v) if !v.contains('&') => {
+                if v != id.as_str() {
+                    return false;
+                }
+            }
+            Some(_) => match e.attr("id") {
+                Some(v) if &*v == id.as_str() => {}
+                _ => return false,
+            },
+            None => return false,
+        }
+    }
+    if !c.classes.is_empty() {
+        match raw_class {
+            Some(cls) if !cls.contains('&') => {
+                for want in &c.classes {
+                    if !cls.split_ascii_whitespace().any(|x| x == want.as_str()) {
+                        return false;
+                    }
+                }
+            }
+            Some(_) => {
+                let Some(cls) = e.attr("class") else {
+                    return false;
+                };
+                for want in &c.classes {
+                    if !cls.split_ascii_whitespace().any(|x| x == want.as_str()) {
+                        return false;
+                    }
+                }
+            }
+            None => return false,
+        }
+    }
+    match_compound_tail(c, e)
 }
 
 /// Decode helper shared by element views.

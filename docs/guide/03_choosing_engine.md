@@ -15,7 +15,7 @@ Short version: use `backend="auto"` unless you have a concrete reason not to. Be
 
 There is also `html`: the best compiled-in DOM engine (`scraper` first, then `lite`). That is `compile()`'s default when `backend` is omitted.
 
-When `backend="auto"` compiles a schema, it tries `stream` first and falls back to `html` if anything requires a DOM (and `html` falls back to `lite` if the schema uses `:scope`, `:disabled`, `:enabled`, `:checked`, or `:any-link`, which `scraper` rejects).
+When `backend="auto"` compiles a schema, it tries `stream` first and falls back to `html` if anything requires a DOM (and `html` falls back to `lite` if the schema uses `:scope`, `:disabled`, `:enabled`, `:checked`, or `:any-link`, which `scraper` rejects). At runtime, `auto` also escalates from `stream` to `scraper` automatically whenever the document contains cross-block formatting misnesting or stray table content needing DOM reparenting.
 
 ## Inspecting the Plan
 
@@ -53,6 +53,8 @@ root:
       select[css "a" #1] | map
         body:
           attr("href")
+
+auto fallback: switches to DOM/scraper on cross-block adoption agency or stray table content
 ```
 
 The top block shows the streaming capture program: which selectors are tracked during the byte pass and what post-processing runs on each captured value. Below it sits the compiled plan representation with deduplicated selectors and peephole rewrites (e.g., `select | text` rewritten to `select_first` so matching stops at the first element).

@@ -284,7 +284,9 @@ fn fmt_num(f: f64) -> String {
         format!("{}", f as i64)
     } else if f.abs() >= 1e15 {
         let s = format!("{f:.14e}");
-        let (mant, exp) = s.split_once('e').unwrap();
+        let Some((mant, exp)) = s.split_once('e') else {
+            return s;
+        };
         let mant = mant.trim_end_matches('0').trim_end_matches('.');
         let (sign, digits) = if let Some(d) = exp.strip_prefix('-') {
             ('-', d)

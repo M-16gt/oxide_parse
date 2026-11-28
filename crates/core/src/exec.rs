@@ -1562,20 +1562,22 @@ impl<'a, D: Dom> Eval<'a, D> {
         let mark = self.pending.len();
         let mut i = 0usize;
         while i < ops.len() {
-            if matches!(ops[i], COp::ParseJson | COp::JsonPath(_)) {
-                if let Some(map_op @ (COp::Map(_) | COp::MapSafe(..))) = ops.get(i + 1) {
-                    let (body, mode) = match map_op {
-                        COp::Map(b) => (b, OnError::Raise),
-                        COp::MapSafe(b, m) => (b, *m),
-                        _ => unreachable!(),
-                    };
-                    cur = match self.json_source(&cur)? {
+            if let Some((body, mode)) = match ops.get(i + 1) {
+                Some(COp::Map(b)) => Some((b, OnError::Raise)),
+                Some(COp::MapSafe(b, m)) => Some((b, *m)),
+                _ => None,
+            } {
+                if let Some(target_res) = match &ops[i] {
+                    COp::ParseJson => Some(self.json_source(&cur)?.map(|doc| (doc, None))),
+                    COp::JsonPath(segs) => Some(self.json_source(&cur)?.map(|doc| (doc, Some(segs)))),
+                    _ => None,
+                } {
+                    cur = match target_res {
                         None => null(),
-                        Some(doc) => {
-                            let target = match &ops[i] {
-                                COp::ParseJson => Some(&*doc),
-                                COp::JsonPath(segs) => self.nav_json(&doc, segs)?,
-                                _ => unreachable!(),
+                        Some((doc, segs_opt)) => {
+                            let target = match segs_opt {
+                                None => Some(&*doc),
+                                Some(segs) => self.nav_json(&doc, segs)?,
                             };
                             match target {
                                 None => null(),
@@ -1722,19 +1724,18 @@ impl<'a, D: Dom> Eval<'a, D> {
                                     return self.err("at", format!("cannot index a {}", json_kind(other)))
                                 }
                             },
-                            _ => unreachable!(),
+                            _ => {}
                         }
                     }
-                    if let Some(map_op @ (COp::Map(_) | COp::MapSafe(..))) = ops.get(nav_len) {
+                    if let Some((sub_body, sub_mode)) = match ops.get(nav_len) {
+                        Some(COp::Map(b)) => Some((b, OnError::Raise)),
+                        Some(COp::MapSafe(b, m)) => Some((b, *m)),
+                        _ => None,
+                    } {
                         let mapped = match node_opt {
                             None => null(),
                             Some(n) if n.is_null() => null(),
                             Some(serde_json::Value::Array(arr)) => {
-                                let (sub_body, sub_mode) = match map_op {
-                                    COp::Map(b) => (b, OnError::Raise),
-                                    COp::MapSafe(b, m) => (b, *m),
-                                    _ => unreachable!(),
-                                };
                                 Val::V(Value::List(self.map_json_items(sub_body, arr, sub_mode)?))
                             }
                             Some(other) => {
@@ -2861,7 +2862,10 @@ impl<'a, D: Dom> Eval<'a, D> {
                         } else if first {
                             Val::Node(ns.swap_remove(0))
                         } else {
-                            Val::Node(ns.pop().unwrap())
+                            match ns.pop() {
+                                Some(n) => Val::Node(n),
+                                None => null(),
+                            }
                         }
                     }
                     Val::Node(n) => {
@@ -2871,7 +2875,10 @@ impl<'a, D: Dom> Eval<'a, D> {
                         } else if first {
                             Val::Node(ch.swap_remove(0))
                         } else {
-                            Val::Node(ch.pop().unwrap())
+                            match ch.pop() {
+                                Some(c) => Val::Node(c),
+                                None => null(),
+                            }
                         }
                     }
                     Val::V(Value::List(mut l)) => {
@@ -2880,7 +2887,10 @@ impl<'a, D: Dom> Eval<'a, D> {
                         } else if first {
                             Val::V(l.swap_remove(0))
                         } else {
-                            Val::V(l.pop().unwrap())
+                            match l.pop() {
+                                Some(v) => Val::V(v),
+                                None => null(),
+                            }
                         }
                     }
                     Val::V(Value::Null) => null(),

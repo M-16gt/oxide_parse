@@ -104,7 +104,7 @@ enum Top {
     /// the document is not read past the opening `<body>`.
     Meta { name: String, prefixes: Vec<String>, mode: u8, tail: Vec<COp> },
     /// `mode`: what a failing record does (`map(..., on_error=...)`), same semantics as in the DOM engines
-    List { name: String, item: usize, body: ListBody, tail: Vec<COp>, mode: OnError },
+    List { name: String, item: usize, body: ListBody, tail: Vec<COp>, mode: OnError, has_sel_fields: bool },
 }
 
 struct Program {
@@ -121,6 +121,8 @@ struct Program {
     needs_base: bool,
     /// some selector uses `:first-of-type` or `:nth-of-type`: maintain `sib_tags`
     needs_type_index: bool,
+    /// some selector uses `:disabled` / `:enabled`: track `<legend>` siblings
+    needs_legend: bool,
     /// number of captures that must finish before an early exit is possible
     singles: usize,
 }
@@ -312,9 +314,13 @@ fn analyze_top(name: &str, e: &CExpr, sels: &[Selector]) -> std::result::Result<
                 CExpr::Pipe(_) => ListBody::Single(analyze_field("", body, true, sels)?),
                 _ => return Err(format!("field `{name}`: map body must be an object or a pipeline")),
             };
+            let has_sel_fields = match &body {
+                ListBody::Record(fs) => fs.iter().any(|f| matches!(f.kind, FieldKind::Cap(Cap { src: Source::Sel(_), .. }))),
+                ListBody::Single(f) => matches!(f.kind, FieldKind::Cap(Cap { src: Source::Sel(_), .. })),
+            };
             let tail = &ops[2..];
             check_tail(name, tail)?;
-            return Ok(Top::List { name: name.to_string(), item: *i, body, tail: tail.to_vec(), mode });
+            return Ok(Top::List { name: name.to_string(), item: *i, body, tail: tail.to_vec(), mode, has_sel_fields });
         }
     }
     Ok(Top::Field(analyze_field(name, e, false, sels)?))
@@ -379,13 +385,23 @@ fn analyze(base: &Plan<Selector>) -> std::result::Result<Program, String> {
         .iter()
         .filter(|t| matches!(t, Top::Field(f) if matches!(f.kind, FieldKind::Cap(_)) && !is_count(f)))
         .count();
-    let needs_base = tops.iter().any(|t| match t {
-        Top::Field(f) => f.tail.iter().any(|o| matches!(o, COp::ResolveUrl(None))),
-        Top::Meta { tail, .. } => tail.iter().any(|o| matches!(o, COp::ResolveUrl(None))),
-        Top::List { .. } => false,
+    let needs_base = tops.iter().any(|t| {
+        let ops_have_url = |ops: &[COp]| ops.iter().any(|o| matches!(o, COp::ResolveUrl(None)));
+        match t {
+            Top::Field(f) => ops_have_url(&f.tail),
+            Top::Meta { tail, .. } => ops_have_url(tail),
+            Top::List { body, tail, .. } => {
+                ops_have_url(tail)
+                    || match body {
+                        ListBody::Record(fs) => fs.iter().any(|f| ops_have_url(&f.tail)),
+                        ListBody::Single(f) => ops_have_url(&f.tail),
+                    }
+            }
+        }
     });
     let needs_type_index = used.iter().any(|&si| base.sels[si].uses_type_index());
-    Ok(Program { tops, used, stoppable, needs_base, has_meta, needs_type_index, singles })
+    let needs_legend = used.iter().any(|&si| base.sels[si].uses_disabled());
+    Ok(Program { tops, used, stoppable, needs_base, has_meta, needs_type_index, needs_legend, singles })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -431,6 +447,13 @@ pub struct StreamPlan {
     tails: Plan<()>,
 }
 
+/// Outcome of a stream execution when `auto` fallback on DOM-reparenting quirks is enabled.
+#[cfg(feature = "engine-scraper")]
+pub(crate) enum StreamOutcome {
+    Done(Value, Vec<ErrorInfo>),
+    NeedsDomFallback,
+}
+
 impl StreamPlan {
     /// Compile `ir`. Fails (with a reason) if the schema is not streamable.
     pub fn compile(ir: &Expr) -> Result<StreamPlan> {
@@ -449,18 +472,32 @@ impl StreamPlan {
 
     /// Like [`StreamPlan::run`], plus the records quarantined by `map(..., on_error="skip" | "null")`.
     pub fn run_detailed(&self, src: &str, meta: &Value) -> Result<(Value, Vec<ErrorInfo>)> {
+        self.run_detailed_inner::<false>(src, meta)
+            .map(|res| res.unwrap_or_else(|| (Value::Null, Vec::new())))
+    }
+
+    /// Run in `auto` mode, aborting early with [`StreamOutcome::NeedsDomFallback`] if the document
+    /// triggers cross-block adoption agency or table foster parenting ("garbage in tables").
+    #[cfg(feature = "engine-scraper")]
+    pub(crate) fn run_detailed_auto(&self, src: &str, meta: &Value) -> Result<StreamOutcome> {
+        match self.run_detailed_inner::<true>(src, meta)? {
+            Some((v, errs)) => Ok(StreamOutcome::Done(v, errs)),
+            None => Ok(StreamOutcome::NeedsDomFallback),
+        }
+    }
+
+    fn run_detailed_inner<const ABORT_ON_QUIRK: bool>(
+        &self,
+        src: &str,
+        meta: &Value,
+    ) -> Result<Option<(Value, Vec<ErrorInfo>)>> {
         let mut r = Run {
             plan: self,
             stack: Vec::new(),
             root_children: 0,
             root_legends: 0,
             sib_tags: Vec::new(),
-            matcher: Matcher {
-                epoch: 0,
-                seen_at: vec![0; self.base.sels.len()],
-                scope_at: vec![0; self.base.sels.len()],
-                matched: vec![false; self.base.sels.len()],
-            },
+            matcher: Matcher::new(self.base.sels.len()),
             state: self
                 .prog
                 .tops
@@ -483,7 +520,11 @@ impl StreamPlan {
             base_seen: false,
             seen_body: false,
         };
-        for ev in Events::new(src) {
+        let mut events = Events::new(src);
+        while let Some(ev) = events.next() {
+            if ABORT_ON_QUIRK && events.needs_dom_reparent() {
+                return Ok(None);
+            }
             match ev {
                 Event::Open { name, attrs } => r.on_open(name, attrs),
                 Event::Close { .. } => {
@@ -497,7 +538,10 @@ impl StreamPlan {
                 Event::Text { text, decode } => r.on_text(text, decode),
             }
         }
-        r.finish(meta)
+        if ABORT_ON_QUIRK && events.needs_dom_reparent() {
+            return Ok(None);
+        }
+        r.finish(meta).map(Some)
     }
 
     fn describe(&self) -> String {
@@ -645,6 +689,9 @@ impl<'s, 'a> ElemView for SView<'s, 'a> {
     fn attr(&self, key: &str) -> Option<Cow<'_, str>> {
         tokenizer::find_attr(self.stack[self.i].attrs, key).map(entities::decode_attr)
     }
+    fn has_attr(&self, key: &str) -> bool {
+        tokenizer::find_attr(self.stack[self.i].attrs, key).is_some()
+    }
     fn parent(&self) -> Option<Self> {
         if self.i > 0 {
             Some(SView { stack: self.stack, sib_tags: self.sib_tags, i: self.i - 1, scope_depth: self.scope_depth })
@@ -738,27 +785,46 @@ fn apply_take(cap: &Cap, st: &mut CapState, attrs: &str) -> bool {
 /// `id` / `class` of the element being opened, read lazily: only if some selector actually has to be checked.
 struct Lazy<'a> {
     attrs: &'a str,
-    parsed: bool,
+    got_id: bool,
+    got_class: bool,
     id: Option<&'a str>,
     class: Option<&'a str>,
 }
 
 impl<'a> Lazy<'a> {
-    fn ensure(&mut self) {
-        if self.parsed {
+    #[inline]
+    fn ensure(&mut self, want_id: bool, want_class: bool) {
+        let need_id = want_id && !self.got_id;
+        let need_class = want_class && !self.got_class;
+        if !need_id && !need_class {
             return;
         }
-        self.parsed = true;
+        if self.attrs.is_empty() {
+            self.got_id = true;
+            self.got_class = true;
+            return;
+        }
         for (k, v) in tokenizer::attrs(self.attrs) {
             // HTML5: the FIRST occurrence of a duplicated attribute wins (same as `find_attr`)
-            if self.class.is_none() && k.eq_ignore_ascii_case("class") {
+            if need_class && !self.got_class && k.len() == 5 && k.eq_ignore_ascii_case("class") {
                 self.class = Some(v.unwrap_or(""));
-            } else if self.id.is_none() && k.eq_ignore_ascii_case("id") {
+                self.got_class = true;
+                if !need_id || self.got_id {
+                    break;
+                }
+            } else if need_id && !self.got_id && k.len() == 2 && k.eq_ignore_ascii_case("id") {
                 self.id = Some(v.unwrap_or(""));
+                self.got_id = true;
+                if !need_class || self.got_class {
+                    break;
+                }
             }
-            if self.class.is_some() && self.id.is_some() {
-                break;
-            }
+        }
+        if need_id {
+            self.got_id = true;
+        }
+        if need_class {
+            self.got_class = true;
         }
     }
 }
@@ -774,18 +840,44 @@ struct Matcher {
 }
 
 impl Matcher {
+    #[inline]
+    fn new(len: usize) -> Self {
+        Matcher {
+            epoch: 0,
+            seen_at: vec![0; len],
+            scope_at: vec![0; len],
+            matched: vec![false; len],
+        }
+    }
+
+    #[inline]
     fn begin(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
     }
 
-    fn check<'f>(&mut self, sels: &[Selector], si: usize, stack: &[Frame<'f>], sib_tags: &[(usize, &'f str)], name: &str, lazy: &mut Lazy<'f>, scope: usize) -> bool {
+    #[inline]
+    fn check<'f>(
+        &mut self,
+        sels: &[Selector],
+        si: usize,
+        stack: &[Frame<'f>],
+        sib_tags: &[(usize, &'f str)],
+        name: &str,
+        lazy: &mut Lazy<'f>,
+        scope: usize,
+    ) -> bool {
         if self.seen_at[si] != self.epoch || self.scope_at[si] != scope {
             self.seen_at[si] = self.epoch;
             self.scope_at[si] = scope;
-            lazy.ensure();
             let sel = &sels[si];
+            if !sel.may_match_tag(name) {
+                self.matched[si] = false;
+                return false;
+            }
+            let (want_id, want_class) = sel.hint_needs();
+            lazy.ensure(want_id, want_class);
             let view = SView { stack, sib_tags, i: stack.len() - 1, scope_depth: scope };
-            self.matched[si] = sel.may_match(name, lazy.id, lazy.class) && sel.matches(&view);
+            self.matched[si] = sel.matches_with_raw_id_class(&view, name, lazy.id, lazy.class);
         }
         self.matched[si]
     }
@@ -823,7 +915,7 @@ impl<'p, 'a> Run<'p, 'a> {
         if self.plan.prog.has_meta && !self.seen_body && name.len() == 4 && name.eq_ignore_ascii_case("meta") {
             self.on_meta(attrs);
         }
-        if !self.base_seen && name.len() == 4 && name.eq_ignore_ascii_case("base") {
+        if self.plan.prog.needs_base && !self.base_seen && name.len() == 4 && name.eq_ignore_ascii_case("base") {
             if let Some(h) = tokenizer::find_attr(attrs, "href") {
                 self.base_seen = true;
                 let h = entities::decode_attr(h);
@@ -833,7 +925,7 @@ impl<'p, 'a> Run<'p, 'a> {
                 }
             }
         }
-        let is_legend = name.len() == 6 && name.eq_ignore_ascii_case("legend");
+        let is_legend = self.plan.prog.needs_legend && name.len() == 6 && name.eq_ignore_ascii_case("legend");
         let (index, first_legend) = match self.stack.last_mut() {
             Some(p) => {
                 p.children += 1;
@@ -868,7 +960,13 @@ impl<'p, 'a> Run<'p, 'a> {
         self.matcher.begin();
         let plan = self.plan;
         let sels = &plan.base.sels;
-        let mut lazy = Lazy { attrs, parsed: attrs.is_empty(), id: None, class: None };
+        let mut lazy = Lazy {
+            attrs,
+            got_id: attrs.is_empty(),
+            got_class: attrs.is_empty(),
+            id: None,
+            class: None,
+        };
         // `text(without=...)`: an element matching it starts a subtree the asking collectors leave out
         for ci in 0..self.collectors.len() {
             let (w, cdepth, skipping) = {
@@ -881,7 +979,7 @@ impl<'p, 'a> Run<'p, 'a> {
                 }
             }
         }
-        if name.eq_ignore_ascii_case("br") {
+        if !self.collectors.is_empty() && name.len() == 2 && name.eq_ignore_ascii_case("br") {
             for c in &mut self.collectors {
                 if c.depth < depth && c.skip.is_none() && c.spec.as_ref().map_or(false, |s| (s.deep || depth == c.depth + 1) && s.br.is_some()) {
                     c.pieces.push(None);
@@ -908,7 +1006,7 @@ impl<'p, 'a> Run<'p, 'a> {
                         }
                     }
                 }
-                Top::List { item, body, .. } => {
+                Top::List { item, body, has_sel_fields, .. } => {
                     let fields: &[Field] = match body {
                         ListBody::Record(fs) => fs.as_slice(),
                         ListBody::Single(f) => std::slice::from_ref(f),
@@ -916,20 +1014,22 @@ impl<'p, 'a> Run<'p, 'a> {
                     if let TopState::List(ls) = &mut self.state[ti] {
                         let stride = ls.stride;
                         // 1) selectors relative to records that are already open
-                        for &(ri, rd) in &ls.open {
-                            if rd >= depth {
-                                continue;
-                            }
-                            let base = ri * stride;
-                            for (fi, f) in fields.iter().enumerate() {
-                                if let FieldKind::Cap(cap) = &f.kind {
-                                    if let Source::Sel(si) = cap.src {
-                                        if needs_match(cap, &ls.vals[base + fi])
-                                            && self.matcher.check(sels, si, &self.stack, &self.sib_tags, name, &mut lazy, rd)
-                                        {
-                                            let st = &mut ls.vals[base + fi];
-                                            if apply_take(cap, st, attrs) {
-                                                self.collectors.push(Collector::new(depth, Target::Rec { top: ti, rec: ri, field: fi }, &cap.take));
+                        if *has_sel_fields && !ls.open.is_empty() {
+                            for &(ri, rd) in &ls.open {
+                                if rd >= depth {
+                                    continue;
+                                }
+                                let base = ri * stride;
+                                for (fi, f) in fields.iter().enumerate() {
+                                    if let FieldKind::Cap(cap) = &f.kind {
+                                        if let Source::Sel(si) = cap.src {
+                                            if needs_match(cap, &ls.vals[base + fi])
+                                                && self.matcher.check(sels, si, &self.stack, &self.sib_tags, name, &mut lazy, rd)
+                                            {
+                                                let st = &mut ls.vals[base + fi];
+                                                if apply_take(cap, st, attrs) {
+                                                    self.collectors.push(Collector::new(depth, Target::Rec { top: ti, rec: ri, field: fi }, &cap.take));
+                                                }
                                             }
                                         }
                                     }
@@ -941,9 +1041,14 @@ impl<'p, 'a> Run<'p, 'a> {
                             let ri = ls.len;
                             ls.len += 1;
                             if stride > 0 {
+                                if ls.vals.capacity() == 0 {
+                                    ls.vals.reserve(16 * stride);
+                                }
                                 ls.vals.resize(ls.len * stride, CapState::default());
                             }
-                            ls.open.push((ri, depth));
+                            if *has_sel_fields {
+                                ls.open.push((ri, depth));
+                            }
                             let base = ri * stride;
                             for (fi, f) in fields.iter().enumerate() {
                                 if let FieldKind::Cap(cap) = &f.kind {

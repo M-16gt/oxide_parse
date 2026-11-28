@@ -144,3 +144,49 @@ def test_cli_commands_that_need_the_native_module():
     output = pathlib.Path(html_file).with_name("page.md")
     assert run_cli("markdown", html_file, "--out", str(output))[0] == 0
     assert output.read_text(encoding="utf-8").startswith("# Hi")
+
+
+def test_release_uses_unwind_and_core_has_no_non_test_panics():
+    cargo_toml = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    assert 'panic = "unwind"' in cargo_toml
+    assert 'panic = "abort"' not in cargo_toml
+
+    forbidden = (".unwrap()", ".expect(", "unreachable!(", "panic!(")
+    offenders: list[str] = []
+    for base in (ROOT / "crates/core/src", ROOT / "crates/py/src"):
+        for path in sorted(base.rglob("*.rs")):
+            text = path.read_text(encoding="utf-8")
+            for lineno, line in enumerate(text.splitlines(), 1):
+                stripped = line.strip()
+                if stripped.startswith("#[cfg(test)]"):
+                    break
+                if stripped.startswith("//"):
+                    continue
+                for token in forbidden:
+                    if token in stripped and not (
+                        token == ".expect("
+                        and ("self.expect(" in stripped or stripped.startswith("fn expect("))
+                    ):
+                        offenders.append(f"{path.relative_to(ROOT)}:{lineno}: {stripped}")
+    assert not offenders, "Non-test panic/unwrap constructs found:\n" + "\n".join(offenders)
+
+
+def test_fuzz_targets_and_proptest_suite_present():
+    expected_targets = (
+        "fuzz_tokenizer",
+        "fuzz_tree_builder",
+        "fuzz_css_parser",
+        "fuzz_xpath_parser",
+        "fuzz_ir_deser",
+        "fuzz_diff_lite_scraper",
+    )
+    fuzz_toml = (ROOT / "fuzz/Cargo.toml").read_text(encoding="utf-8")
+    assert "cargo-fuzz = true" in fuzz_toml
+    for name in expected_targets:
+        assert f'name = "{name}"' in fuzz_toml
+        target = ROOT / "fuzz/fuzz_targets" / f"{name}.rs"
+        assert target.is_file(), f"Missing fuzz target: {target}"
+        src = target.read_text(encoding="utf-8")
+        assert "fuzz_target!" in src
+    assert (ROOT / "fuzz/README.md").is_file()
+    assert (ROOT / "crates/core/tests/proptest_engines.rs").is_file()

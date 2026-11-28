@@ -30,7 +30,7 @@ fn bench(c: &mut Criterion) {
     let ir = Expr::from_json(CAPTURE_SCHEMA).unwrap();
     let plans: Vec<(&str, Box<dyn Engine>)> =
         ["scraper", "lite", "stream"].iter().map(|n| (*n, compile(&ir, n).unwrap())).collect();
-    let mut g = c.benchmark_group("engines_capture_schema");
+    let mut g = c.benchmark_group("full_synthetic");
     for n in [100usize, 1000, 5000] {
         let src = page(n);
         g.throughput(Throughput::Bytes(src.len() as u64));
@@ -41,5 +41,43 @@ fn bench(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(benches, bench);
+const CORPUS: [(&str, &str); 2] = [
+    ("ownership", include_str!("corpus/rust-book-ownership.html")),
+    ("iterators", include_str!("corpus/rust-book-iterators.html")),
+];
+
+fn real_pages(c: &mut Criterion) {
+    let ir = Expr::from_json(r#"{"object":{"links":{"pipe":[{"css":"main a[href]"},{"map":{"pipe":[{"attr":"href"}]}}]}}}"#).unwrap();
+    let plans: Vec<_> = ["lite", "scraper", "stream"].into_iter()
+        .map(|name| (name, compile(&ir, name).unwrap())).collect();
+    let mut group = c.benchmark_group("full_saved_html");
+    for (page, source) in CORPUS {
+        let expected = plans[1].1.extract(source, Value::Null).unwrap().to_json();
+        assert!(expected["links"].as_array().is_some_and(|links| links.len() > 1));
+        group.throughput(Throughput::Bytes(source.len() as u64));
+        for (name, plan) in &plans {
+            assert_eq!(plan.extract(source, Value::Null).unwrap().to_json(), expected);
+            group.bench_function(BenchmarkId::new(*name, page), |b| {
+                b.iter(|| black_box(plan.extract(black_box(source), Value::Null).unwrap()))
+            });
+        }
+    }
+    group.finish();
+
+    let ir = Expr::from_json(r#"{"object":{"title":{"pipe":[{"css":"title"},"text"]}}}"#).unwrap();
+    let stream = compile(&ir, "stream").unwrap();
+    let dom = compile(&ir, "scraper").unwrap();
+    let mut group = c.benchmark_group("early_exit_without_full_parse");
+    for (page, source) in CORPUS {
+        let expected = dom.extract(source, Value::Null).unwrap().to_json();
+        assert!(expected["title"].as_str().is_some_and(|title| !title.is_empty()));
+        assert_eq!(stream.extract(source, Value::Null).unwrap().to_json(), expected);
+        group.bench_function(page, |b| {
+            b.iter(|| black_box(stream.extract(black_box(source), Value::Null).unwrap()))
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, bench, real_pages);
 criterion_main!(benches);

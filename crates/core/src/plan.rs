@@ -881,13 +881,15 @@ impl<D: Dom> Compiler<D> {
         let mut out: Vec<COp> = Vec::with_capacity(ops.len());
         for op in ops {
             // `group_by(...) | map(body)` is one operation
-            if matches!(op, COp::Map(_) | COp::MapSafe(..)) && matches!(out.last(), Some(COp::GroupBy { .. })) {
+            if let (Some((body, mode)), true) = (
+                match &op {
+                    COp::Map(b) => Some((b.clone(), crate::ir::OnError::Raise)),
+                    COp::MapSafe(b, m) => Some((b.clone(), *m)),
+                    _ => None,
+                },
+                matches!(out.last(), Some(COp::GroupBy { .. })),
+            ) {
                 if let Some(COp::GroupBy { header, items }) = out.pop() {
-                    let (body, mode) = match op {
-                        COp::Map(b) => (b, crate::ir::OnError::Raise),
-                        COp::MapSafe(b, m) => (b, m),
-                        _ => unreachable!(),
-                    };
                     out.push(COp::GroupMap { header, items, body, mode });
                 }
                 continue;

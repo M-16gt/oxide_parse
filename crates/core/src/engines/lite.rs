@@ -70,6 +70,13 @@ impl<'d, 'a> ElemView for Elem<'d, 'a> {
         }
     }
 
+    fn has_attr(&self, key: &str) -> bool {
+        match self.doc.node(self.id).kind {
+            Kind::Element { attrs, .. } => tokenizer::find_attr(attrs, key).is_some(),
+            _ => false,
+        }
+    }
+
     fn parent(&self) -> Option<Self> {
         let p = self.doc.node(self.id).parent;
         if p == NIL || p == 0 {
@@ -312,10 +319,12 @@ impl<'d, 'a> Dom for LiteDom<'d, 'a> {
         let root = *node;
         let mut cur = self.doc.next_preorder(root, root);
         while cur != NIL {
-            if self.doc.is_element(cur) && sel.matches(&Elem { doc: self.doc, id: cur, scope: root }) {
-                out.push(cur);
-                if first_only {
-                    return;
+            if let Kind::Element { name, .. } = self.doc.node(cur).kind {
+                if sel.may_match_tag(name) && sel.matches(&Elem { doc: self.doc, id: cur, scope: root }) {
+                    out.push(cur);
+                    if first_only {
+                        return;
+                    }
                 }
             }
             cur = self.doc.next_preorder(cur, root);
@@ -347,35 +356,51 @@ impl<'d, 'a> Dom for LiteDom<'d, 'a> {
         }
         // bit k set = selector k still collects
         let mut active: u64 = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+        let want_id = sels.iter().any(|s| s.hint_needs().0);
+        let want_class = sels.iter().any(|s| s.hint_needs().1);
         let root = *node;
         let mut cur = self.doc.next_preorder(root, root);
         while cur != NIL && active != 0 {
             if let Kind::Element { name, attrs } = self.doc.node(cur).kind {
-                let mut id: Option<&str> = None;
-                let mut class: Option<&str> = None;
-                if !attrs.is_empty() {
-                    for (k, v) in tokenizer::attrs(attrs) {
-                        // HTML5: the first occurrence of a duplicated attribute wins (as in `find_attr`)
-                        if class.is_none() && k.eq_ignore_ascii_case("class") {
-                            class = Some(v.unwrap_or(""));
-                        } else if id.is_none() && k.eq_ignore_ascii_case("id") {
-                            id = Some(v.unwrap_or(""));
-                        }
-                        if class.is_some() && id.is_some() {
-                            break;
-                        }
-                    }
-                }
-                let view = Elem { doc: self.doc, id: cur, scope: root };
+                let mut candidates: u64 = 0;
                 let mut bits = active;
                 while bits != 0 {
                     let k = bits.trailing_zeros() as usize;
                     bits &= bits - 1;
-                    let sel = sels[k];
-                    if sel.may_match(name, id, class) && sel.matches(&view) {
-                        out[k].push(cur);
-                        if first_only[k] {
-                            active &= !(1u64 << k);
+                    if sels[k].may_match_tag(name) {
+                        candidates |= 1u64 << k;
+                    }
+                }
+                if candidates != 0 {
+                    let mut id: Option<&str> = None;
+                    let mut class: Option<&str> = None;
+                    if (want_id || want_class) && !attrs.is_empty() {
+                        for (k, v) in tokenizer::attrs(attrs) {
+                            // HTML5: the first occurrence of a duplicated attribute wins (as in `find_attr`)
+                            if want_class && class.is_none() && k.len() == 5 && k.eq_ignore_ascii_case("class") {
+                                class = Some(v.unwrap_or(""));
+                                if !want_id || id.is_some() {
+                                    break;
+                                }
+                            } else if want_id && id.is_none() && k.len() == 2 && k.eq_ignore_ascii_case("id") {
+                                id = Some(v.unwrap_or(""));
+                                if !want_class || class.is_some() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let view = Elem { doc: self.doc, id: cur, scope: root };
+                    let mut cbits = candidates;
+                    while cbits != 0 {
+                        let k = cbits.trailing_zeros() as usize;
+                        cbits &= cbits - 1;
+                        let sel = sels[k];
+                        if sel.matches_with_raw_id_class(&view, name, id, class) {
+                            out[k].push(cur);
+                            if first_only[k] {
+                                active &= !(1u64 << k);
+                            }
                         }
                     }
                 }

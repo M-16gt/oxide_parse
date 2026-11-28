@@ -40,9 +40,9 @@ KNOWN_DIFFERENCES: dict[str, str] = {
     "css_scraper_oracle/cascadia:44": "scraper (selectors 0.25) matches empty ^= pattern against CSS Selectors spec; lite matches upstream (0)",
     "css_scraper_oracle/cascadia:46": "scraper (selectors 0.25) matches empty *= pattern against CSS Selectors spec; lite matches upstream (0)",
 }
-for _id in ("tests1:23", "tests1:24", "tests1:26", "tests1:30", "tests1:32", "tests1:52", "tests1:54", "tests1:57",
-            "tests1:60", "tests1:61", "tests1:71", "tests1:72", "tests1:73", "tests1:74", "tests1:75", "tests1:76",
-            "tests1:82", "tests1:96", "tests1:97", "tests1:98", "tests1:100", "tests2:10"):
+for _id in ("tests1:23", "tests1:24", "tests1:30", "tests1:52", "tests1:57",
+            "tests1:61", "tests1:71", "tests1:72", "tests1:73", "tests1:74", "tests1:75", "tests1:76",
+            "tests1:96", "tests1:97", "tests1:100", "tests2:10"):
     KNOWN_DIFFERENCES[f"html5lib_tree_oracle/{_id}"] = "Adoption agency / active formatting element reconstruction intentionally absent"
 for _id in ("tables01:4", "tables01:7", "tables01:8", "tables01:9", "tables01:10", "tables01:18", "tables01:19",
             "tests1:31", "tests1:33", "tests1:78", "tests1:79", "tests1:80", "tests1:91", "tests1:102", "tests1:111",
@@ -151,13 +151,24 @@ def write_report():
         grouped[path.stem] = json.loads(path.read_text(encoding="utf8"))
     lines = ["# Conformance report", "", f"Generated UTC {payload['created_utc']}.", "",
              "Strict comparisons retain upstream expectations. Failures and reviewed architecture differences are recorded below.", "",
-             "PASS percentages below count executed strict comparisons only. Unsupported cases and known architecture differences are separate.", "",
-             "| Group | PASS | FAIL | ERROR | UNSUPPORTED | KNOWN_DIFFERENCE | Strict pass % |",
+             "Pass rates show strict PASS percentage alongside any KNOWN_DIFFERENCE share of the total (strict + known diff).", "",
+             "| Group | PASS | FAIL | ERROR | UNSUPPORTED | KNOWN_DIFFERENCE | Pass % (known diff) |",
              "|---|---:|---:|---:|---:|---:|---:|"]
     for group, rows in grouped.items():
         counts = Counter(r["status"] for r in rows)
         total = sum(counts[k] for k in ("PASS", "FAIL", "ERROR"))
-        pct = f"{100 * counts['PASS'] / total:.1f}" if total else "n/a"
+        kd = counts["KNOWN_DIFFERENCE"]
+        denom_with_kd = total + kd
+        if total:
+            strict_pct = 100 * counts["PASS"] / total
+            if kd:
+                kd_pct = 100 * kd / denom_with_kd
+                overall_pct = 100 * counts["PASS"] / denom_with_kd
+                pct = f"{strict_pct:.1f}% ({kd}/{denom_with_kd} known diff, {kd_pct:.1f}%; {overall_pct:.1f}% overall)"
+            else:
+                pct = f"{strict_pct:.1f}%"
+        else:
+            pct = "n/a"
         lines.append(f"| {group} | " + " | ".join(str(counts[k]) for k in ("PASS", "FAIL", "ERROR", "UNSUPPORTED", "KNOWN_DIFFERENCE")) + f" | {pct} |")
     lines += ["", "## Scope and limitations", "",
               "- HTML tree checks project away html/head/body containers, comments and doctypes. Other structure is compared; this is not full HTML5 certification.",
@@ -195,7 +206,7 @@ def write_report():
 
 @pytest.fixture(scope="module")
 def probes():
-    return {name: compile(PROBE_SCHEMA, backend=name) for name in ("lite", "stream", "scraper")}
+    return {name: compile(PROBE_SCHEMA, backend=name) for name in ("lite", "stream", "scraper", "auto")}
 
 
 def test_external_fixture_integrity():
@@ -224,6 +235,14 @@ def test_html5lib_scraper_oracle(case, probes):
         if case["fragment"] or case["script_off"]:
             pytest.skip("Fragment-context / scripting-mode API is not exposed by oxide_parse")
         compare(row, probes["scraper"].extract(case["html"]), probes["lite"].extract(case["html"]))
+
+
+@pytest.mark.parametrize("case", DATA.get("html5lib_tree_cases", []), ids=lambda c: c["id"])
+def test_html5lib_auto_oracle(case, probes):
+    with observation("html5lib_auto_oracle", case["id"], **case) as row:
+        if case["fragment"] or case["script_off"]:
+            pytest.skip("Fragment-context / scripting-mode API is not exposed by oxide_parse")
+        compare(row, probes["scraper"].extract(case["html"]), probes["auto"].extract(case["html"]))
 
 
 CSS_CASES = DATA.get("cascadia_css_cases", []) + [dict(c, html=DATA["sizzle_html"]) for c in DATA.get("sizzle_css_cases", [])]

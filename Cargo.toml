@@ -1,9 +1,10 @@
 [workspace]
 resolver = "2"
 members = ["crates/core", "crates/py"]
+exclude = ["fuzz"]
 
 [profile.release]
 lto = "fat"
 codegen-units = 1
 opt-level = 3
-panic = "abort"
+panic = "unwind"
