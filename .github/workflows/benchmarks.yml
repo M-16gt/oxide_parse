@@ -54,9 +54,10 @@ jobs:
           if [ -n "$BASE_SHA" ] && [ "$BASE_SHA" != 0000000000000000000000000000000000000000 ]; then
             cp crates/core/benches/engines.rs benchmark-base/crates/core/benches/engines.rs
             cp -R crates/core/benches/corpus benchmark-base/crates/core/benches/
-            (cd benchmark-base && "${bench[@]}" --no-run)
+            reference_target="$RUNNER_TEMP/oxide-parse-reference-target"
+            (cd benchmark-base && CARGO_TARGET_DIR="$reference_target" "${bench[@]}" --no-run)
             "${bench[@]}" --no-run
-            (cd benchmark-base && "${bench[@]}" -- "${options[@]}" --save-baseline reference)
+            (cd benchmark-base && CARGO_TARGET_DIR="$reference_target" "${bench[@]}" -- "${options[@]}" --save-baseline reference)
             "${bench[@]}" -- "${options[@]}" --baseline reference
             "${report[@]}" --max-regression 0.15
           else

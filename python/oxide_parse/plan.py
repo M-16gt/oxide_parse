@@ -19,6 +19,7 @@ import json
 import os
 import pathlib
 import re
+import warnings
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Literal, Optional, Sequence, Tuple, Union, overload
 
@@ -27,6 +28,10 @@ from .expr import to_ir
 from .formats import FORMATS
 
 Backend = Union[Literal["html", "auto", "stream", "lite", "scraper", "json", "xml"], str]
+
+
+class OxideParseFallbackWarning(UserWarning):
+    """Warning emitted when `backend="auto"` falls back from `stream` to a DOM engine."""
 
 try:  # the Rust extension; the DSL/IR/decompiler work without it
     from . import _core
@@ -550,7 +555,7 @@ def ir_schema() -> Dict[str, Any]:
     return json.loads(pathlib.Path(__file__).with_name("ir.schema.json").read_text(encoding="utf-8"))
 
 
-def validate_ir(ir: Any, backend: Backend = "auto") -> List[str]:
+def validate_ir(ir: Any, backend: Backend = "auto", *, engine_strict: bool = False) -> List[str]:
     """Validate a schema or IR without stopping on the first error, returning every issue with its path.
 
     Accepts a raw IR dict, a JSON string, or a DSL schema containing `T` expressions. Checks structural rules in Python
@@ -560,6 +565,7 @@ def validate_ir(ir: Any, backend: Backend = "auto") -> List[str]:
     Args:
         ir: Schema (`dict`, `list`, `Expr`), IR dict, or IR JSON string.
         backend: Target engine (`"auto"`, `"html"`, `"stream"`, `"lite"`, `"scraper"`, `"json"`).
+        engine_strict: When `True`, reject `auto` schemas that cannot stream cleanly without DOM fallback.
 
     Returns:
         List of human-readable error strings (`$.items[1].map.price: ...`), or `[]` when valid.
@@ -602,7 +608,7 @@ def validate_ir(ir: Any, backend: Backend = "auto") -> List[str]:
     except Exception:
         return []  # No native module available: structural check is complete.
     try:
-        Plan(value, backend, _ir=True)
+        Plan(value, backend, engine_strict=engine_strict, _ir=True)
     except Exception as e:
         return [f"$: {e}"]
     return []
@@ -710,15 +716,21 @@ class Plan:
         *,
         adaptive_store: "Optional[str | os.PathLike[str]]" = None,
         adaptive_state: Optional[str] = None,
+        engine_strict: bool = False,
+        warn_fallback: bool = False,
         _ir: bool = False,
     ):
         """Compile `schema` into an immutable extraction plan.
 
         Args:
             schema: DSL `T` expression, nested dict/list schema, or serialized IR when `_ir=True`.
-            backend: Target backend (`"html"`, `"auto"`, `"stream"`, `"lite"`, `"scraper"`, or `"json"`).
+            backend: Target backend (`"html"`, `"auto"`, `"stream"`, `"lite"`, `"scraper"`, `"xml"`, or `"json"`).
             adaptive_store: Optional path to a JSON file persisting `adaptive` selector fingerprints across runs.
             adaptive_state: Optional JSON string from `export_adaptive_store()` for stateless environments (Redis, S3).
+            engine_strict: When `True` on `backend="auto"` (or `"html"`), raise `OxideParseError` instead of falling
+                back to a slower DOM engine at compile time or runtime.
+            warn_fallback: When `True` and `backend="auto"` falls back to a DOM engine at compile time, emit an
+                `OxideParseFallbackWarning` explaining why.
             _ir: Internal flag indicating `schema` is already IR (prefer `Plan.from_ir()`).
 
         Examples:
@@ -730,9 +742,16 @@ class Plan:
         _need_core()
         self._ir = schema if _ir else to_ir(schema)
         self._backend = backend
+        self._engine_strict = bool(engine_strict)
         store = None if adaptive_store is None else os.fspath(adaptive_store)
         self._adaptive_store = store
-        self._core = _core.Plan(json.dumps(self._ir), backend, store, adaptive_state)
+        self._core = _core.Plan(json.dumps(self._ir), backend, store, adaptive_state, self._engine_strict)
+        if warn_fallback and self._core.fallback_reason is not None:
+            warnings.warn(
+                f"backend='auto' fell back to DOM engine {self.engine!r}: {self._core.fallback_reason}",
+                OxideParseFallbackWarning,
+                stacklevel=2,
+            )
 
     # -- persistence -------------------------------------------------------
     @property
@@ -1061,6 +1080,18 @@ class Plan:
         """
         return str(self._core.backend)
 
+    @property
+    def fallback_reason(self) -> Optional[str]:
+        """Human-readable reason why `backend="auto"` fell back to a DOM engine (`None` when streaming or non-`auto`).
+
+        Examples:
+            >>> from oxide_parse import T, compile
+            >>> p = compile({"h1": T.xpath("//h1/text()")}, backend="auto")
+            >>> "schema cannot be streamed" in (p.fallback_reason or "")
+            True
+        """
+        return self._core.fallback_reason
+
     def explain(self) -> str:
         """Return a human-readable execution plan showing selectors, peephole optimizations, and streaming passes.
 
@@ -1136,6 +1167,7 @@ class Plan:
         fetch: Optional[Callable[..., Any]] = None,
         repair: Optional[Callable[[Dict[str, Any]], Optional[Dict[str, str]]]] = None,
         repair_batch: Optional[Callable[[Dict[str, Any]], Optional[Dict[str, str]]]] = None,
+        validate_repair: Optional[Union[Callable[..., Any], Dict[str, Any]]] = None,
         encoding: Optional[str] = None,
     ) -> Any:
         """Extract data from a single document (with the GIL released during native parsing/execution).
@@ -1147,6 +1179,9 @@ class Plan:
             fetch: Sync callback `fetch(**request) -> str | bytes | (body, meta) | Response` for `follow`/`paginate`.
             repair: Callback `repair(req) -> {key: css} | None` called once per unhealed `adaptive` selector.
             repair_batch: Callback `repair_batch(batch) -> {key: css}` grouping broken fields by container skeleton.
+            validate_repair: Optional post-repair validator: a `{key: type | regex | fn}` mapping or callable
+                `validator(data)` / `validator(key, value)` that returns `True`/`None` on valid repaired values and
+                `False`/reason string (or raises `ValueError`/`TypeError`/`AssertionError`) to roll back and retry.
             encoding: Optional explicit character encoding override when `source` is bytes.
 
         Returns:
@@ -1170,7 +1205,107 @@ class Plan:
         if fetch is None and repair is None and repair_batch is None:
             src, merged_meta = self._prepare_source(source, meta, encoding)
             return self._core.extract(src, self._meta(merged_meta))
-        return self._drive(source, meta, fetch, repair, repair_batch=repair_batch, encoding=encoding).result()
+        return self._drive(
+            source,
+            meta,
+            fetch,
+            repair,
+            repair_batch=repair_batch,
+            validate_repair=validate_repair,
+            encoding=encoding,
+        ).result()
+
+    @staticmethod
+    def _validate_repairs(
+        validate_repair: Optional[Union[Callable[..., Any], Dict[str, Any]]],
+        answers: List[Tuple[int, Any]],
+        overrides: Dict[str, str],
+        data: Any,
+    ) -> List[Tuple[int, str]]:
+        if validate_repair is None:
+            return []
+        repaired: List[Tuple[int, str, str]] = []
+        for rid, payload in answers:
+            if isinstance(payload, dict) and payload:
+                for key, css in payload.items():
+                    if isinstance(css, str) and overrides.get(key) == css.strip():
+                        repaired.append((rid, key, css.strip()))
+        if not repaired:
+            return []
+
+        def _check_spec(spec: Any, key: str, css: str, val: Any) -> Optional[str]:
+            if isinstance(spec, type) or (isinstance(spec, tuple) and spec and all(isinstance(t, type) for t in spec)):
+                types = spec if isinstance(spec, tuple) else (spec,)
+                if isinstance(val, bool) and bool not in types:
+                    return f"repair for {key!r} ({css!r}) produced {val!r} (bool), expected {spec}"
+                if not isinstance(val, spec):
+                    return f"repair for {key!r} ({css!r}) produced {val!r} ({type(val).__name__}), expected {spec}"
+                return None
+            if isinstance(spec, (str, re.Pattern)):
+                if not isinstance(val, str) or re.search(spec, val) is None:
+                    return f"repair for {key!r} ({css!r}) produced {val!r}, matching failed against pattern {spec!r}"
+                return None
+            if callable(spec):
+                try:
+                    res = spec(val)
+                except (ValueError, TypeError, AssertionError) as exc:
+                    return f"repair validation failed for {key!r}: {exc}"
+                if res is False:
+                    return f"repair validation rejected value {val!r} for {key!r}"
+                if isinstance(res, str):
+                    return res
+                return None
+            return None
+
+        rejections: List[Tuple[int, str]] = []
+        if isinstance(validate_repair, dict):
+            for rid, key, css in repaired:
+                if key in validate_repair:
+                    val = data.get(key) if isinstance(data, dict) else data
+                    reason = _check_spec(validate_repair[key], key, css, val)
+                    if reason is not None:
+                        rejections.append((rid, reason))
+            return rejections
+
+        try:
+            params = list(inspect.signature(validate_repair).parameters.values())
+            pos_count = sum(
+                1 for p in params if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            )
+            has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+        except (ValueError, TypeError):
+            pos_count, has_varargs = 1, False
+
+        if not has_varargs and pos_count >= 2:
+            for rid, key, css in repaired:
+                val = data.get(key) if isinstance(data, dict) and key in data else data
+                try:
+                    res = validate_repair(key, val)
+                except (ValueError, TypeError, AssertionError) as exc:
+                    rejections.append((rid, f"repair validation failed for {key!r}: {exc}"))
+                    continue
+                if res is False:
+                    rejections.append((rid, f"repair validation rejected value {val!r} for {key!r}"))
+                elif isinstance(res, str):
+                    rejections.append((rid, res))
+            return rejections
+
+        try:
+            res = validate_repair(data)
+            reason = None
+            if res is False:
+                reason = "repair validation rejected extracted output"
+            elif isinstance(res, str):
+                reason = res
+        except (ValueError, TypeError, AssertionError) as exc:
+            reason = f"repair validation failed: {exc}"
+        if reason is not None:
+            seen_ids = set()
+            for rid, _key, _css in repaired:
+                if rid not in seen_ids:
+                    seen_ids.add(rid)
+                    rejections.append((rid, reason))
+        return rejections
 
     def _drive(
         self,
@@ -1180,6 +1315,7 @@ class Plan:
         repair: Optional[Callable[[Dict[str, Any]], Optional[Dict[str, str]]]] = None,
         repair_attempts: int = 2,
         repair_batch: Optional[Callable[[Dict[str, Any]], Optional[Dict[str, str]]]] = None,
+        validate_repair: Optional[Union[Callable[..., Any], Dict[str, Any]]] = None,
         legacy_repair_payload: bool = False,
         encoding: Optional[str] = None,
     ) -> Session:
@@ -1222,6 +1358,10 @@ class Plan:
                 sess._core.resume([(i, sess._payload(p, encoding=encoding)) for i, p in answers])
             else:
                 sess.resume(answers)
+            if validate_repair is not None and sess.done and any(isinstance(p, dict) and p for _, p in answers):
+                rejections = self._validate_repairs(validate_repair, answers, sess.overrides, sess._core.peek_result())
+                if rejections:
+                    sess._core.reject_repairs(rejections)
 
     @staticmethod
     def _detailed(sess: Session) -> Detailed:
@@ -1235,6 +1375,7 @@ class Plan:
         fetch: Optional[Callable[..., Any]] = None,
         repair: Optional[Callable[[Dict[str, Any]], Optional[Dict[str, str]]]] = None,
         repair_batch: Optional[Callable[[Dict[str, Any]], Optional[Dict[str, str]]]] = None,
+        validate_repair: Optional[Union[Callable[..., Any], Dict[str, Any]]] = None,
         encoding: Optional[str] = None,
     ) -> Detailed:
         """Extract data and return `Detailed(data, errors, misses, repairs)`.
@@ -1245,6 +1386,7 @@ class Plan:
             fetch: Fetch callback for `follow`/`paginate`.
             repair: Per-key selector repair callback.
             repair_batch: Container-grouped selector repair callback.
+            validate_repair: Optional post-repair validator mapping or callable.
             encoding: Optional character encoding override for byte inputs.
 
         Returns:
@@ -1256,11 +1398,23 @@ class Plan:
             >>> det.data, det.errors[0]["path"]
             ([1], '$[1]')
         """
-        return self._drive(source, meta, fetch, repair, repair_batch=repair_batch, encoding=encoding).detailed()
+        return self._drive(
+            source,
+            meta,
+            fetch,
+            repair,
+            repair_batch=repair_batch,
+            validate_repair=validate_repair,
+            encoding=encoding,
+        ).detailed()
 
     # -- adaptive fingerprints without files ---------------------------------
-    def export_adaptive_store(self) -> str:
+    def export_adaptive_store(self, *, versioned: bool = False) -> str:
         """Export all learned `adaptive` selector fingerprints as a JSON string for Redis/DB/queue storage.
+
+        Args:
+            versioned: When `True`, wrap the entries in a `{"version": ..., "fingerprints": {...}}` envelope
+                matching on-disk `adaptive_store` files.
 
         Returns:
             JSON string representing the fingerprint store.
@@ -1272,7 +1426,7 @@ class Plan:
             >>> '"t"' in p.export_adaptive_store()
             True
         """
-        return str(self._core.export_adaptive_store())
+        return str(self._core.export_adaptive_store(versioned))
 
     def import_adaptive_store(self, state: str) -> int:
         """Load or merge fingerprints previously produced by `export_adaptive_store()` into this plan.
@@ -1323,7 +1477,7 @@ class Plan:
         if unknown:
             raise KeyError(f"no adaptive selector with key(s): {sorted(unknown)}")
         state = self.export_adaptive_store() if self._adaptive_store is None else None
-        plan = Plan(ir, self._backend, adaptive_store=self._adaptive_store, adaptive_state=state, _ir=True)
+        plan = Plan(ir, self._backend, adaptive_store=self._adaptive_store, adaptive_state=state, engine_strict=self._engine_strict, _ir=True)
         plan._core.forget_adaptive_keys(list(mapping))
         return plan
 
@@ -1374,6 +1528,7 @@ class Plan:
         meta: Optional[dict] = None,
         fetch: Optional[Callable[..., Any]] = None,
         repair_batch: Optional[Callable[[Dict[str, Any]], Optional[Dict[str, str]]]] = None,
+        validate_repair: Optional[Union[Callable[..., Any], Dict[str, Any]]] = None,
     ) -> RepairResult:
         """Extract `source`, invoke `repair` / `repair_batch` on broken selectors, re-run, and return a patched `Plan`.
 
@@ -1383,6 +1538,7 @@ class Plan:
             meta: Optional metadata dictionary.
             fetch: Fetch callback if the schema uses `follow` or `paginate`.
             repair_batch: Batch repair callback grouping fields by container skeleton.
+            validate_repair: Optional post-repair validator mapping or callable.
 
         Returns:
             `RepairResult(data, plan, repaired, errors, misses)`.
@@ -1396,7 +1552,13 @@ class Plan:
             (True, {'price': '$5'}, {'price': '$9'})
         """
         det = self._drive(
-            source, meta, fetch, repair, repair_batch=repair_batch, legacy_repair_payload=True,
+            source,
+            meta,
+            fetch,
+            repair,
+            repair_batch=repair_batch,
+            validate_repair=validate_repair,
+            legacy_repair_payload=True,
         ).detailed()
         if det.repairs:
             return RepairResult(det.data, self.with_selectors(det.repairs), True, det.errors, det.misses)
@@ -1676,6 +1838,7 @@ class Plan:
         fetch: Optional[Callable[..., Any]] = None,
         repair: Optional[Callable[[Dict[str, Any]], Any]] = None,
         repair_batch: Optional[Callable[[Dict[str, Any]], Any]] = None,
+        validate_repair: Optional[Union[Callable[..., Any], Dict[str, Any]]] = None,
         encoding: Optional[str] = None,
     ) -> Any:
         """Async extraction driver; runs pending fetches and repairs concurrently per round via `asyncio.gather`.
@@ -1686,6 +1849,7 @@ class Plan:
             fetch: Sync or async `fetch(**request)` callback for `follow`/`paginate`.
             repair: Sync or async per-key repair callback.
             repair_batch: Sync or async container-grouped repair callback.
+            validate_repair: Optional post-repair validator mapping or callable.
             encoding: Optional character encoding override for byte inputs.
 
         Returns:
@@ -1694,7 +1858,15 @@ class Plan:
         Examples:
             >>> data = await plan.aextract(html, fetch=afetch)  # doctest: +SKIP
         """
-        sess = await self._adrive(source, meta, fetch, repair, repair_batch=repair_batch, encoding=encoding)
+        sess = await self._adrive(
+            source,
+            meta,
+            fetch,
+            repair,
+            repair_batch=repair_batch,
+            validate_repair=validate_repair,
+            encoding=encoding,
+        )
         return sess.result()
 
     async def aextract_detailed(
@@ -1705,6 +1877,7 @@ class Plan:
         fetch: Optional[Callable[..., Any]] = None,
         repair: Optional[Callable[[Dict[str, Any]], Any]] = None,
         repair_batch: Optional[Callable[[Dict[str, Any]], Any]] = None,
+        validate_repair: Optional[Union[Callable[..., Any], Dict[str, Any]]] = None,
         encoding: Optional[str] = None,
     ) -> Detailed:
         """Async variant of `extract_detailed()`.
@@ -1715,6 +1888,7 @@ class Plan:
             fetch: Sync or async fetch callback.
             repair: Sync or async repair callback.
             repair_batch: Sync or async batch repair callback.
+            validate_repair: Optional post-repair validator mapping or callable.
             encoding: Optional character encoding override for byte inputs.
 
         Returns:
@@ -1723,7 +1897,17 @@ class Plan:
         Examples:
             >>> det = await plan.aextract_detailed(html, fetch=afetch)  # doctest: +SKIP
         """
-        return (await self._adrive(source, meta, fetch, repair, repair_batch=repair_batch, encoding=encoding)).detailed()
+        return (
+            await self._adrive(
+                source,
+                meta,
+                fetch,
+                repair,
+                repair_batch=repair_batch,
+                validate_repair=validate_repair,
+                encoding=encoding,
+            )
+        ).detailed()
 
     async def _adrive(
         self,
@@ -1733,6 +1917,7 @@ class Plan:
         repair: Optional[Callable[[Dict[str, Any]], Any]] = None,
         repair_attempts: int = 2,
         repair_batch: Optional[Callable[[Dict[str, Any]], Any]] = None,
+        validate_repair: Optional[Union[Callable[..., Any], Dict[str, Any]]] = None,
         encoding: Optional[str] = None,
     ) -> Session:
         sess = await self.astart(source, meta=meta, encoding=encoding)
@@ -1787,6 +1972,10 @@ class Plan:
                 else:
                     answers.append(res)
             await sess.aresume(answers)
+            if validate_repair is not None and sess.done and any(isinstance(p, dict) and p for _, p in answers):
+                rejections = self._validate_repairs(validate_repair, answers, sess.overrides, sess._core.peek_result())
+                if rejections:
+                    sess._core.reject_repairs(rejections)
 
 
 async def _maybe_thread(fn, size, *args):

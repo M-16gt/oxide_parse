@@ -31,6 +31,14 @@ pub trait ElemView: Sized + Clone {
     fn next_sibling(&self) -> Option<Self>;
     /// Does the text of the element contain `needle`? (needed by `:contains`)
     fn contains_text(&self, needle: &str) -> bool;
+    /// Concatenated direct-child text of the element (needed by `:containsOwn` / `:matchesOwn`).
+    fn own_text(&self) -> String {
+        String::new()
+    }
+    /// Concatenated full text of the element (needed by `:matches`).
+    fn full_text(&self) -> String {
+        self.own_text()
+    }
     /// Is this the `:scope` element, i.e. the element a `select` started from (for a select over the whole
     /// document: the root element)? Engines that cannot say reject `:scope` selectors.
     fn is_scope(&self) -> bool {
@@ -100,11 +108,13 @@ enum Comb {
 enum AttrOp {
     Exists,
     Eq,
+    NotEq,
     Includes,
     Dash,
     Prefix,
     Suffix,
     Substr,
+    Regex,
 }
 
 #[derive(Debug, Clone)]
@@ -113,6 +123,7 @@ struct AttrSel {
     op: AttrOp,
     value: String,
     ci: bool,
+    re: Option<regex::Regex>,
 }
 
 #[derive(Debug, Clone)]
@@ -124,6 +135,7 @@ enum Pseudo {
     LastOfType,
     OnlyOfType,
     Empty,
+    Parent,
     Root,
     /// `:scope`: the element the query started from (`T.css(":scope > .title")` inside a record)
     Scope,
@@ -133,10 +145,23 @@ enum Pseudo {
     NthLastOfType(i32, i32),
     Not(Vec<Complex>),
     Is(Vec<Complex>),
-    /// `:has(> a, b + c, ...)`
+    /// `:has(> a, b + c, ...)` or `:haschild(...)`
     Has(Vec<Rel>),
     /// `:contains("text")` (case-sensitive substring of the element's text)
     Contains(String),
+    /// `:containsOwn("text")` (case-sensitive substring of the element's direct text)
+    ContainsOwn(String),
+    /// `:matches(regex)` on the element's full text
+    Matches(regex::Regex),
+    /// `:matchesOwn(regex)` on the element's direct text
+    MatchesOwn(regex::Regex),
+    Input,
+    Header,
+    Button,
+    TextInput,
+    Selected,
+    Link,
+    Lang(String),
     AnyLink,
     Checked,
     Disabled,
@@ -321,6 +346,62 @@ impl<'s> P<'s> {
         String::from_utf8(buf).map_err(|_| "invalid utf-8 in selector".to_string())
     }
 
+    fn paren_arg_raw(&mut self) -> Result<String, String> {
+        let start = self.i;
+        let mut depth = 1usize;
+        let mut in_class = false;
+        while self.i < self.b.len() {
+            let c = self.b[self.i];
+            if c == b'\\' && self.i + 1 < self.b.len() {
+                self.i += 2;
+                continue;
+            }
+            if in_class {
+                if c == b']' {
+                    in_class = false;
+                }
+                self.i += 1;
+                continue;
+            }
+            if c == b'[' {
+                in_class = true;
+            } else if c == b'(' {
+                depth += 1;
+            } else if c == b')' {
+                depth -= 1;
+                if depth == 0 {
+                    let out = self.s[start..self.i].to_string();
+                    self.i += 1;
+                    return Ok(out);
+                }
+            }
+            self.i += 1;
+        }
+        self.err("expected ')'")
+    }
+
+    fn text_or_ident_arg(&mut self) -> Result<String, String> {
+        if !self.eat(b'(') {
+            return self.err("expected '('");
+        }
+        self.skip_ws();
+        let text = match self.peek() {
+            Some(q) if q == b'"' || q == b'\'' => self.quoted(q)?,
+            _ => {
+                let start = self.i;
+                while matches!(self.peek(), Some(c) if c != b')') {
+                    self.i += 1;
+                }
+                self.s[start..self.i].trim().to_string()
+            }
+        };
+        self.skip_ws();
+        if !self.eat(b')') {
+            return self.err("expected ')'");
+        }
+        Ok(text)
+    }
+
     fn attr(&mut self) -> Result<AttrSel, String> {
         self.skip_ws();
         let first = self.ident()?;
@@ -341,6 +422,7 @@ impl<'s> P<'s> {
                 op: AttrOp::Exists,
                 value: String::new(),
                 ci: false,
+                re: None,
             });
         }
         let op = if self.eat(b'=') {
@@ -352,24 +434,44 @@ impl<'s> P<'s> {
                 return self.err("expected '=' in attribute selector");
             }
             match c {
+                Some(b'!') => AttrOp::NotEq,
                 Some(b'~') => AttrOp::Includes,
                 Some(b'|') => AttrOp::Dash,
                 Some(b'^') => AttrOp::Prefix,
                 Some(b'$') => AttrOp::Suffix,
                 Some(b'*') => AttrOp::Substr,
+                Some(b'#') => AttrOp::Regex,
                 _ => return self.err("unknown attribute operator"),
             }
         };
         self.skip_ws();
-        let value = match self.peek() {
-            Some(q) if q == b'"' || q == b'\'' => self.quoted(q)?,
-            _ => {
-                let start = self.i;
-                while matches!(self.peek(), Some(c) if c != b']' && !c.is_ascii_whitespace()) {
-                    self.i += 1;
+        let value = match op {
+            AttrOp::Regex => {
+                if self.eat(b'(') {
+                    self.paren_arg_raw()?
+                } else {
+                    match self.peek() {
+                        Some(q) if q == b'"' || q == b'\'' => self.quoted(q)?,
+                        _ => {
+                            let start = self.i;
+                            while matches!(self.peek(), Some(c) if c != b']' && !c.is_ascii_whitespace()) {
+                                self.i += 1;
+                            }
+                            self.s[start..self.i].to_string()
+                        }
+                    }
                 }
-                self.s[start..self.i].to_string()
             }
+            _ => match self.peek() {
+                Some(q) if q == b'"' || q == b'\'' => self.quoted(q)?,
+                _ => {
+                    let start = self.i;
+                    while matches!(self.peek(), Some(c) if c != b']' && !c.is_ascii_whitespace()) {
+                        self.i += 1;
+                    }
+                    self.s[start..self.i].to_string()
+                }
+            },
         };
         self.skip_ws();
         let mut ci = false;
@@ -384,11 +486,19 @@ impl<'s> P<'s> {
         if !self.eat(b']') {
             return self.err("expected ']'");
         }
+        let re = if op == AttrOp::Regex {
+            let norm = normalize_css_regex(&value);
+            let pat = if ci { format!("(?i){norm}") } else { norm };
+            Some(regex::Regex::new(&pat).map_err(|e| format!("invalid regex in [{name}#=]: {e}"))?)
+        } else {
+            None
+        };
         Ok(AttrSel {
             name,
             op,
             value,
             ci,
+            re,
         })
     }
 
@@ -446,12 +556,20 @@ impl<'s> P<'s> {
             "last-of-type" => Pseudo::LastOfType,
             "only-of-type" => Pseudo::OnlyOfType,
             "empty" => Pseudo::Empty,
+            "parent" => Pseudo::Parent,
             "root" => Pseudo::Root,
             "scope" => Pseudo::Scope,
             "any-link" => Pseudo::AnyLink,
+            "link" => Pseudo::Link,
             "checked" => Pseudo::Checked,
             "disabled" => Pseudo::Disabled,
             "enabled" => Pseudo::Enabled,
+            "input" => Pseudo::Input,
+            "header" => Pseudo::Header,
+            "button" => Pseudo::Button,
+            "text" => Pseudo::TextInput,
+            "selected" => Pseudo::Selected,
+            "lang" => Pseudo::Lang(self.text_or_ident_arg()?.to_ascii_lowercase()),
             "nth-child" => {
                 let (a, b) = self.parse_nth_arg("nth-child")?;
                 Pseudo::Nth(a, b)
@@ -470,17 +588,18 @@ impl<'s> P<'s> {
             }
             "not" => Pseudo::Not(self.selector_list_arg("not")?),
             "is" | "where" => Pseudo::Is(self.selector_list_arg(&name)?),
-            "has" => {
+            "has" | "haschild" => {
+                let default_lead = if name == "haschild" { Comb::Child } else { Comb::Descendant };
                 if !self.eat(b'(') {
                     return self.err("expected '('");
                 }
                 self.depth += 1;
                 if self.depth > MAX_NEST {
-                    return self.err(":has(...) is nested too deeply");
+                    return self.err(format!(":{name}(...) is nested too deeply").as_str());
                 }
                 let mut rels = Vec::new();
                 loop {
-                    rels.push(self.relative()?);
+                    rels.push(self.relative_with_lead(default_lead)?);
                     self.skip_ws();
                     if self.eat(b',') {
                         continue;
@@ -493,26 +612,30 @@ impl<'s> P<'s> {
                 self.depth -= 1;
                 Pseudo::Has(rels)
             }
-            "contains" | "-soup-contains" => {
+            "contains" | "-soup-contains" => Pseudo::Contains(self.text_or_ident_arg()?),
+            "containsown" => Pseudo::ContainsOwn(self.text_or_ident_arg()?),
+            "matches" | "matchesown" => {
                 if !self.eat(b'(') {
                     return self.err("expected '('");
                 }
-                self.skip_ws();
-                let text = match self.peek() {
-                    Some(q) if q == b'"' || q == b'\'' => self.quoted(q)?,
-                    _ => {
-                        let start = self.i;
-                        while matches!(self.peek(), Some(c) if c != b')') {
-                            self.i += 1;
-                        }
-                        self.s[start..self.i].trim().to_string()
-                    }
+                let raw = self.paren_arg_raw()?;
+                let trimmed = raw.trim();
+                let inner = if trimmed.len() >= 2
+                    && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+                        || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+                {
+                    &trimmed[1..trimmed.len() - 1]
+                } else {
+                    trimmed
                 };
-                self.skip_ws();
-                if !self.eat(b')') {
-                    return self.err("expected ')'");
+                let pat = normalize_css_regex(inner);
+                let re = regex::Regex::new(&pat)
+                    .map_err(|e| format!("invalid regex in :{name}: {e}"))?;
+                if name == "matches" {
+                    Pseudo::Matches(re)
+                } else {
+                    Pseudo::MatchesOwn(re)
                 }
-                Pseudo::Contains(text)
             }
             other => return Err(format!("unsupported pseudo-class :{other}")),
         })
@@ -589,8 +712,8 @@ impl<'s> P<'s> {
         Ok(c)
     }
 
-    /// One relative selector inside `:has(...)`: optional leading combinator, then a chain of compounds.
-    fn relative(&mut self) -> Result<Rel, String> {
+    /// One relative selector inside `:has(...)` / `:haschild(...)`: optional leading combinator, then a chain of compounds.
+    fn relative_with_lead(&mut self, default_lead: Comb) -> Result<Rel, String> {
         self.skip_ws();
         let lead = if self.eat(b'>') {
             Comb::Child
@@ -599,7 +722,7 @@ impl<'s> P<'s> {
         } else if self.eat(b'~') {
             Comb::General
         } else {
-            Comb::Descendant
+            default_lead
         };
         self.skip_ws();
         let mut compounds = vec![self.compound()?];
@@ -875,8 +998,12 @@ fn compound_stream_unsupported(c: &Compound) -> Option<&'static str> {
             | Pseudo::NthLastChild(..)
             | Pseudo::NthLastOfType(..)
             | Pseudo::Empty
+            | Pseudo::Parent
             | Pseudo::Has(_)
-            | Pseudo::Contains(_) => {
+            | Pseudo::Contains(_)
+            | Pseudo::ContainsOwn(_)
+            | Pseudo::Matches(_)
+            | Pseudo::MatchesOwn(_) => {
                 return Some(":has / :contains / :last-child / :only-child / :empty");
             }
             Pseudo::Not(list) | Pseudo::Is(list) => {
@@ -1023,7 +1150,30 @@ fn match_has<E: ElemView>(rel: &Rel, e: &E) -> bool {
     first.iter().any(|c| match_fwd(rel, 0, c))
 }
 
+fn normalize_css_regex(pat: &str) -> String {
+    let mut out = String::with_capacity(pat.len());
+    let mut chars = pat.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('/') => out.push('/'),
+                Some(next) => {
+                    out.push('\\');
+                    out.push(next);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn attr_matches(a: &AttrSel, v: &str) -> bool {
+    if a.op == AttrOp::Regex {
+        return a.re.as_ref().map_or(false, |r| r.is_match(v));
+    }
     let (v, want): (Cow<str>, Cow<str>) = if a.ci {
         (
             Cow::Owned(v.to_ascii_lowercase()),
@@ -1036,6 +1186,7 @@ fn attr_matches(a: &AttrSel, v: &str) -> bool {
     match a.op {
         AttrOp::Exists => true,
         AttrOp::Eq => v == want,
+        AttrOp::NotEq => v != want,
         AttrOp::Includes => v.split_ascii_whitespace().any(|x| x == want),
         AttrOp::Dash => {
             v == want || (v.starts_with(want) && v.as_bytes().get(want.len()) == Some(&b'-'))
@@ -1043,6 +1194,7 @@ fn attr_matches(a: &AttrSel, v: &str) -> bool {
         AttrOp::Prefix => !want.is_empty() && v.starts_with(want),
         AttrOp::Suffix => !want.is_empty() && v.ends_with(want),
         AttrOp::Substr => !want.is_empty() && v.contains(want),
+        AttrOp::Regex => false,
     }
 }
 
@@ -1107,6 +1259,20 @@ fn is_checked_elem<E: ElemView>(e: &E) -> bool {
     }
 }
 
+fn elem_lang_matches<E: ElemView>(e: &E, want: &str) -> bool {
+    let mut cur = Some(e.clone());
+    while let Some(el) = cur {
+        if let Some(raw) = el.attr("xml:lang").or_else(|| el.attr("lang")) {
+            let have = raw.trim().to_ascii_lowercase();
+            return !have.is_empty()
+                && (have == want
+                    || (have.starts_with(want) && have.as_bytes().get(want.len()) == Some(&b'-')));
+        }
+        cur = el.parent();
+    }
+    false
+}
+
 fn match_compound_tail<E: ElemView>(c: &Compound, e: &E) -> bool {
     for a in &c.attrs {
         if matches!(a.op, AttrOp::Exists) {
@@ -1121,7 +1287,11 @@ fn match_compound_tail<E: ElemView>(c: &Compound, e: &E) -> bool {
                     return false;
                 }
             }
-            None => return false,
+            None => {
+                if a.op != AttrOp::NotEq {
+                    return false;
+                }
+            }
         }
     }
     for p in &c.pseudos {
@@ -1133,6 +1303,7 @@ fn match_compound_tail<E: ElemView>(c: &Compound, e: &E) -> bool {
             Pseudo::LastOfType => e.type_index_from_end() == 1,
             Pseudo::OnlyOfType => e.type_index() == 1 && e.type_index_from_end() == 1,
             Pseudo::Empty => e.has_no_children(),
+            Pseudo::Parent => !e.has_no_children(),
             Pseudo::Root => e.parent().is_none(),
             Pseudo::Scope => e.is_scope(),
             Pseudo::Nth(a, b) => nth_matches(*a, *b, e.child_index()),
@@ -1143,12 +1314,39 @@ fn match_compound_tail<E: ElemView>(c: &Compound, e: &E) -> bool {
             Pseudo::Is(list) => list.iter().any(|cx| match_complex(cx, 0, e)),
             Pseudo::Has(rels) => rels.iter().any(|r| match_has(r, e)),
             Pseudo::Contains(t) => e.contains_text(t),
-            Pseudo::AnyLink => {
+            Pseudo::ContainsOwn(t) => e.own_text().contains(t.as_str()),
+            Pseudo::Matches(re) => re.is_match(&e.full_text()),
+            Pseudo::MatchesOwn(re) => re.is_match(&e.own_text()),
+            Pseudo::Input => {
+                let n = e.name();
+                n.eq_ignore_ascii_case("input")
+                    || n.eq_ignore_ascii_case("button")
+                    || n.eq_ignore_ascii_case("select")
+                    || n.eq_ignore_ascii_case("textarea")
+            }
+            Pseudo::Header => {
+                let b = e.name().as_bytes();
+                b.len() == 2 && (b[0] == b'h' || b[0] == b'H') && (b'1'..=b'6').contains(&b[1])
+            }
+            Pseudo::Button => {
+                e.name().eq_ignore_ascii_case("button")
+                    || (e.name().eq_ignore_ascii_case("input")
+                        && e.attr("type").map_or(false, |t| t.eq_ignore_ascii_case("button")))
+            }
+            Pseudo::TextInput => {
+                e.name().eq_ignore_ascii_case("input")
+                    && e.attr("type").map_or(true, |t| t.eq_ignore_ascii_case("text"))
+            }
+            Pseudo::Selected => {
+                e.name().eq_ignore_ascii_case("option") && e.has_attr("selected")
+            }
+            Pseudo::AnyLink | Pseudo::Link => {
                 (e.name().eq_ignore_ascii_case("a")
                     || e.name().eq_ignore_ascii_case("area")
                     || e.name().eq_ignore_ascii_case("link"))
                     && e.has_attr("href")
             }
+            Pseudo::Lang(want) => elem_lang_matches(e, want),
             Pseudo::Checked => is_checked_elem(e),
             Pseudo::Disabled => elem_disabled(e) == Some(true),
             Pseudo::Enabled => elem_disabled(e) == Some(false),

@@ -14,6 +14,15 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+/// Current structural version of [`Fingerprint`].
+pub const FINGERPRINT_VERSION: u32 = 1;
+/// Current schema version of serialized persisted adaptive stores.
+pub const STORE_FORMAT_VERSION: u32 = 1;
+
+fn default_fp_version() -> u32 {
+    FINGERPRINT_VERSION
+}
+
 /// An adaptive selector that found nothing and could not be relocated: input for a (human or LLM) repair.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AdaptiveMiss {
@@ -26,6 +35,8 @@ pub struct AdaptiveMiss {
 /// A structural description of one element.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Fingerprint {
+    #[serde(default = "default_fp_version")]
+    pub version: u32,
     pub tag: String,
     /// attributes sorted by name (values clipped)
     pub attrs: Vec<(String, String)>,
@@ -100,7 +111,7 @@ pub fn fingerprint<D: Dom>(dom: &D, n: &D::Node, with_text: bool) -> Fingerprint
     dom.children(n, &mut ch);
     let children = ch.iter().take(16).map(|c| tag_of(dom, c)).collect();
 
-    Fingerprint { tag: tag_of(dom, n), attrs, text, path, parent, prev, next, children, samples: Vec::new() }
+    Fingerprint { version: FINGERPRINT_VERSION, tag: tag_of(dom, n), attrs, text, path, parent, prev, next, children, samples: Vec::new() }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -253,8 +264,9 @@ pub fn relocate<D: Dom>(dom: &D, roots: &[D::Node], all_sel: &D::Sel, fps: &[&Fi
     }
 }
 
-/// Relocation of a *list* of records (`adaptive` right before `map`): the best match plus the elements next to it
-/// (same parent, same tag) that look at least `0.85 * threshold` like the reference, in document order.
+/// Relocation of a *list* of records (`adaptive` before `map`/`filter`/`count`/etc.): finds the best match plus
+/// peer elements (under the same parent, or if wrapped in grid columns/rows, under the nearest common container)
+/// that have the same tag, depth, and look at least `0.85 * threshold` like the reference, in document order.
 pub fn relocate_list<D: Dom>(dom: &D, roots: &[D::Node], all_sel: &D::Sel, fps: &[&Fingerprint], threshold: f64) -> Option<(Vec<D::Node>, Fingerprint)> {
     let (best, fresh) = relocate(dom, roots, all_sel, fps, threshold)?;
     let parent = match dom.parent(&best) {
@@ -263,23 +275,71 @@ pub fn relocate_list<D: Dom>(dom: &D, roots: &[D::Node], all_sel: &D::Sel, fps: 
     };
     let me = dom.node_key(&best);
     let tag = tag_of(dom, &best);
+    let floor = threshold * 0.85;
+    let matches_ref = |dom: &D, k: &D::Node| -> bool {
+        if dom.node_key(k) == me {
+            return true;
+        }
+        if tag_of(dom, k) != tag {
+            return false;
+        }
+        let f = fingerprint(dom, k, true);
+        fps.iter().map(|r| similarity(r, &f)).fold(0.0, f64::max) >= floor
+    };
+
     let mut kids: Vec<D::Node> = Vec::new();
     dom.children(&parent, &mut kids);
-    let floor = threshold * 0.85;
     let mut out: Vec<D::Node> = Vec::new();
     for k in kids {
-        if dom.node_key(&k) == me {
-            out.push(k);
-            continue;
-        }
-        if tag_of(dom, &k) != tag {
-            continue;
-        }
-        let f = fingerprint(dom, &k, true);
-        if fps.iter().map(|r| similarity(r, &f)).fold(0.0, f64::max) >= floor {
+        if matches_ref(dom, &k) {
             out.push(k);
         }
     }
+    if out.len() >= 2 {
+        return Some((out, fresh));
+    }
+
+    // Items wrapped in column/row containers (e.g. `<div class="col"><article>...</article></div>`):
+    // walk up up to 3 ancestors (without leaving `roots`) to find sibling wrappers at the same path depth.
+    let root_keys: HashSet<usize> = roots.iter().map(|r| dom.node_key(r)).collect();
+    let target_depth = fresh.path.len();
+    let mut anc_opt = Some(parent);
+    for _ in 0..3 {
+        let Some(anc) = anc_opt else { break };
+        if !root_keys.contains(&dom.node_key(&anc)) {
+            if let Some(up) = dom.parent(&anc) {
+                let mut desc: Vec<D::Node> = Vec::new();
+                dom.select(&up, all_sel, false, &mut desc);
+                let mut seen: HashSet<usize> = HashSet::new();
+                let mut peer_out: Vec<D::Node> = Vec::new();
+                for cand in desc {
+                    if !seen.insert(dom.node_key(&cand)) {
+                        continue;
+                    }
+                    if dom.node_key(&cand) == me {
+                        peer_out.push(cand);
+                        continue;
+                    }
+                    if tag_of(dom, &cand) != tag {
+                        continue;
+                    }
+                    let f = fingerprint(dom, &cand, true);
+                    if f.path.len() == target_depth
+                        && fps.iter().map(|r| similarity(r, &f)).fold(0.0, f64::max) >= floor
+                    {
+                        peer_out.push(cand);
+                    }
+                }
+                if peer_out.len() >= 2 {
+                    return Some((peer_out, fresh));
+                }
+                anc_opt = Some(up);
+                continue;
+            }
+        }
+        break;
+    }
+
     if out.is_empty() {
         return Some((vec![best], fresh));
     }
@@ -289,6 +349,12 @@ pub fn relocate_list<D: Dom>(dom: &D, roots: &[D::Node], all_sel: &D::Sel, fps: 
 // ---------------------------------------------------------------------------------------------
 // stores
 // ---------------------------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize)]
+struct StoreEnvelope {
+    version: u32,
+    fingerprints: BTreeMap<String, Fingerprint>,
+}
 
 /// Where fingerprints live between runs.
 pub trait Store: Send + Sync {
@@ -301,8 +367,17 @@ pub trait Store: Send + Sync {
         let _ = key;
     }
 
-    /// Every fingerprint as one JSON object (`{"key": {...}}`, the format of [`FileStore`] files): keep it in a
-    /// database / Redis / a queue message where there is no disk (Lambda, Celery, containers).
+    /// Replace all stored entries (used when rolling back failed post-repair validation).
+    fn replace_all(&self, all: BTreeMap<String, Fingerprint>) {
+        for k in self.keys() {
+            self.remove(&k);
+        }
+        for (k, fp) in &all {
+            self.put(k, fp);
+        }
+    }
+
+    /// Every fingerprint as a JSON object (`{"key": {...}}`): keep it in a database / Redis / queue message.
     fn export_json(&self) -> String {
         let mut all: BTreeMap<String, Fingerprint> = BTreeMap::new();
         for k in self.keys() {
@@ -313,8 +388,20 @@ pub trait Store: Send + Sync {
         serde_json::to_string(&all).unwrap_or_else(|_| "{}".to_string())
     }
 
-    /// Merge fingerprints exported by [`Store::export_json`] into this store (same keys are overwritten).
-    /// Returns how many were loaded.
+    /// Export all fingerprints wrapped in the versioned store envelope (`{"version": 1, "fingerprints": ...}`).
+    fn export_versioned_json(&self) -> String {
+        let mut fingerprints: BTreeMap<String, Fingerprint> = BTreeMap::new();
+        for k in self.keys() {
+            if let Some(fp) = self.get(&k) {
+                fingerprints.insert(k, fp);
+            }
+        }
+        serde_json::to_string(&StoreEnvelope { version: STORE_FORMAT_VERSION, fingerprints })
+            .unwrap_or_else(|_| r#"{"version":1,"fingerprints":{}}"#.to_string())
+    }
+
+    /// Merge fingerprints exported by [`Store::export_json`] or [`Store::export_versioned_json`] into this store
+    /// (same keys are overwritten). Returns how many were loaded.
     fn import_json(&self, json: &str) -> crate::error::Result<usize> {
         let all = parse_store_json(json)?;
         let n = all.len();
@@ -325,11 +412,36 @@ pub trait Store: Send + Sync {
     }
 }
 
-fn parse_store_json(json: &str) -> crate::error::Result<BTreeMap<String, Fingerprint>> {
+pub(crate) fn parse_store_json(json: &str) -> crate::error::Result<BTreeMap<String, Fingerprint>> {
     if json.trim().is_empty() {
         return Ok(BTreeMap::new());
     }
-    serde_json::from_str(json).map_err(|e| crate::error::Error::Doc(format!("adaptive store JSON: {e}")))
+    let val: serde_json::Value = serde_json::from_str(json)
+        .map_err(|e| crate::error::Error::Doc(format!("adaptive store JSON: {e}")))?;
+    let map: BTreeMap<String, Fingerprint> = match val.as_object() {
+        Some(obj) if obj.get("version").and_then(|v| v.as_u64()).is_some() && obj.contains_key("fingerprints") => {
+            let ver = obj.get("version").and_then(|v| v.as_u64()).unwrap_or(0);
+            if ver == 0 || ver > u64::from(STORE_FORMAT_VERSION) {
+                return Err(crate::error::Error::Doc(format!(
+                    "adaptive store: unsupported format version {ver} (supported: {STORE_FORMAT_VERSION})"
+                )));
+            }
+            let env: StoreEnvelope = serde_json::from_value(val)
+                .map_err(|e| crate::error::Error::Doc(format!("adaptive store envelope: {e}")))?;
+            env.fingerprints
+        }
+        _ => serde_json::from_value(val)
+            .map_err(|e| crate::error::Error::Doc(format!("adaptive store JSON: {e}")))?,
+    };
+    for (k, fp) in &map {
+        if fp.version == 0 || fp.version > FINGERPRINT_VERSION {
+            return Err(crate::error::Error::Doc(format!(
+                "adaptive store key {k:?}: unsupported fingerprint version {} (supported: {FINGERPRINT_VERSION})",
+                fp.version
+            )));
+        }
+    }
+    Ok(map)
 }
 
 /// In-process store (the default: adaptive learns for the lifetime of the plan).
@@ -366,9 +478,12 @@ impl Store for MemoryStore {
     fn remove(&self, key: &str) {
         self.map.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
     }
+    fn replace_all(&self, all: BTreeMap<String, Fingerprint>) {
+        *self.map.lock().unwrap_or_else(|e| e.into_inner()) = all;
+    }
 }
 
-/// JSON file store: survives restarts; written atomically (temp file + rename) on every change.
+/// JSON file store: survives restarts; written atomically (temp file + rename) with a versioned envelope.
 pub struct FileStore {
     path: PathBuf,
     map: Mutex<BTreeMap<String, Fingerprint>>,
@@ -378,12 +493,10 @@ impl FileStore {
     pub fn open(path: impl Into<PathBuf>) -> crate::error::Result<FileStore> {
         let path = path.into();
         let map = if path.exists() {
-            let text = std::fs::read_to_string(&path).map_err(|e| crate::error::Error::Doc(format!("adaptive store {}: {e}", path.display())))?;
-            if text.trim().is_empty() {
-                BTreeMap::new()
-            } else {
-                serde_json::from_str(&text).map_err(|e| crate::error::Error::Doc(format!("adaptive store {}: {e}", path.display())))?
-            }
+            let text = std::fs::read_to_string(&path)
+                .map_err(|e| crate::error::Error::Doc(format!("adaptive store {}: {e}", path.display())))?;
+            parse_store_json(&text)
+                .map_err(|e| crate::error::Error::Doc(format!("adaptive store {}: {e}", path.display())))?
         } else {
             BTreeMap::new()
         };
@@ -391,7 +504,13 @@ impl FileStore {
     }
 
     fn flush(&self, map: &BTreeMap<String, Fingerprint>) {
-        if let Ok(text) = serde_json::to_string_pretty(map) {
+        #[derive(Serialize)]
+        struct RefEnvelope<'a> {
+            version: u32,
+            fingerprints: &'a BTreeMap<String, Fingerprint>,
+        }
+        let env = RefEnvelope { version: STORE_FORMAT_VERSION, fingerprints: map };
+        if let Ok(text) = serde_json::to_string_pretty(&env) {
             let tmp = self.path.with_extension("tmp");
             if std::fs::write(&tmp, text).is_ok() {
                 let _ = std::fs::rename(&tmp, &self.path);
@@ -420,6 +539,11 @@ impl Store for FileStore {
         if m.remove(key).is_some() {
             self.flush(&m);
         }
+    }
+    fn replace_all(&self, all: BTreeMap<String, Fingerprint>) {
+        let mut m = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        *m = all;
+        self.flush(&m);
     }
 }
 

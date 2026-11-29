@@ -30,11 +30,21 @@ pub trait Engine: Send + Sync {
     fn explain(&self) -> String;
     fn ir(&self) -> &Expr;
     fn backend(&self) -> &'static str;
+    /// If compilation fell back (for example, `auto` falling back from `stream` to a DOM engine),
+    /// returns the human-readable reason (`None` when running on the primary engine).
+    fn fallback_reason(&self) -> Option<&str> {
+        None
+    }
     /// The fingerprint store of this plan's `adaptive` selectors (an empty one for engines without them).
     /// Answer the session's repair requests: `(repair id, {key: css})`. The affected documents are re-run with the
     /// new selectors (follow requests that the new run repeats keep their ids); an empty map declines a repair.
     fn repair(&self, sess: &mut Session, answers: &[(u64, indexmap::IndexMap<String, String>)]) -> Result<()> {
         let _ = (sess, answers);
+        Err(Error::Session(format!("the `{}` engine has no adaptive selectors to repair", self.backend())))
+    }
+    /// Roll back recently accepted repairs `(repair_id, reason)` that failed post-repair validation.
+    fn reject_repairs(&self, sess: &mut Session, rejections: &[(u64, String)]) -> Result<()> {
+        let _ = (sess, rejections);
         Err(Error::Session(format!("the `{}` engine has no adaptive selectors to repair", self.backend())))
     }
     fn adaptive_store(&self) -> std::sync::Arc<dyn crate::adaptive::Store> {
@@ -169,17 +179,18 @@ fn xml(ir: &Expr, store: Option<Arc<dyn Store>>) -> Result<Box<dyn Engine>> {
 
 /// `html`: the first HTML DOM engine that is compiled in (scraper, then lite).
 #[allow(unused_variables, unreachable_code)]
-fn html(ir: &Expr, store: Option<Arc<dyn Store>>) -> Result<Box<dyn Engine>> {
+fn html_opts(ir: &Expr, store: Option<Arc<dyn Store>>, strict: bool) -> Result<Box<dyn Engine>> {
     #[cfg(feature = "engine-scraper")]
     {
         return match scraper(ir, store.clone()) {
             Ok(e) => Ok(e),
             // `:scope` and selectors handled only by `lite` (`:contains`, `:disabled`, `:enabled`, `:checked`,
-            // `:any-link`) fall back to `lite` on `html` / `auto`
+            // `:any-link`, etc.) fall back to `lite` on `html` / `auto` unless `strict` is enabled
             #[cfg(feature = "engine-lite")]
             Err(e)
-                if e.to_string().contains(":scope")
-                    || e.to_string().contains("UnsupportedPseudoClassOrElement") =>
+                if !strict
+                    && (e.to_string().contains(":scope")
+                        || e.to_string().contains("UnsupportedPseudoClassOrElement")) =>
             {
                 lite(ir, store)
             }
@@ -193,26 +204,77 @@ fn html(ir: &Expr, store: Option<Arc<dyn Store>>) -> Result<Box<dyn Engine>> {
     Err(missing("html", "engine-scraper or engine-lite"))
 }
 
-#[cfg(all(feature = "engine-stream", feature = "engine-scraper"))]
+fn strip_compile_prefix(msg: &str) -> String {
+    msg.strip_prefix("compile error at `$`: ")
+        .or_else(|| msg.strip_prefix("compile error: "))
+        .unwrap_or(msg)
+        .to_string()
+}
+
+struct FallbackEngine {
+    inner: Box<dyn Engine>,
+    reason: String,
+}
+
+impl Engine for FallbackEngine {
+    fn start(&self, src: &str, meta: Value) -> Result<Session> {
+        self.inner.start(src, meta)
+    }
+    fn resume(&self, sess: &mut Session, docs: &[(u64, String)]) -> Result<()> {
+        self.inner.resume(sess, docs)
+    }
+    fn resume_with_meta(&self, sess: &mut Session, docs: &[(u64, String, Option<Value>)]) -> Result<()> {
+        self.inner.resume_with_meta(sess, docs)
+    }
+    fn explain(&self) -> String {
+        format!(
+            "warning: auto fell back to `{}` ({})\n{}",
+            self.inner.backend(),
+            self.reason,
+            self.inner.explain()
+        )
+    }
+    fn ir(&self) -> &Expr {
+        self.inner.ir()
+    }
+    fn backend(&self) -> &'static str {
+        self.inner.backend()
+    }
+    fn fallback_reason(&self) -> Option<&str> {
+        Some(&self.reason)
+    }
+    fn repair(&self, sess: &mut Session, answers: &[(u64, indexmap::IndexMap<String, String>)]) -> Result<()> {
+        self.inner.repair(sess, answers)
+    }
+    fn reject_repairs(&self, sess: &mut Session, rejections: &[(u64, String)]) -> Result<()> {
+        self.inner.reject_repairs(sess, rejections)
+    }
+    fn adaptive_store(&self) -> Arc<dyn Store> {
+        self.inner.adaptive_store()
+    }
+}
+
+#[cfg(feature = "engine-stream")]
 struct AutoStreamEngine {
     stream: crate::engines::stream::StreamPlan,
     ir: Expr,
     store: Option<Arc<dyn Store>>,
     dom_fallback: std::sync::OnceLock<Box<dyn Engine>>,
+    strict: bool,
 }
 
-#[cfg(all(feature = "engine-stream", feature = "engine-scraper"))]
+#[cfg(feature = "engine-stream")]
 impl AutoStreamEngine {
     fn fallback(&self) -> Result<&dyn Engine> {
         if let Some(eng) = self.dom_fallback.get() {
             return Ok(eng.as_ref());
         }
-        let compiled = html(&self.ir, self.store.clone())?;
+        let compiled = html_opts(&self.ir, self.store.clone(), false)?;
         Ok(self.dom_fallback.get_or_init(|| compiled).as_ref())
     }
 }
 
-#[cfg(all(feature = "engine-stream", feature = "engine-scraper"))]
+#[cfg(feature = "engine-stream")]
 impl Engine for AutoStreamEngine {
     fn start(&self, src: &str, meta: Value) -> Result<Session> {
         match self.stream.run_detailed_auto(src, &meta)? {
@@ -220,6 +282,12 @@ impl Engine for AutoStreamEngine {
                 Ok(Session::from_parts(value, errors))
             }
             crate::engines::stream::StreamOutcome::NeedsDomFallback => {
+                if self.strict {
+                    return Err(Error::Exec {
+                        path: "$".into(),
+                        msg: "engine_strict: document triggered HTML5 DOM reparenting (cross-block formatting or stray table content) and cannot run on `stream` without DOM fallback".into(),
+                    });
+                }
                 self.fallback()?.start(src, meta)
             }
         }
@@ -230,10 +298,14 @@ impl Engine for AutoStreamEngine {
     }
 
     fn explain(&self) -> String {
-        format!(
-            "{}\nauto fallback: switches to DOM/scraper on cross-block adoption agency or stray table content",
-            self.stream.explain()
-        )
+        if self.strict {
+            format!("{}\nengine_strict: true (DOM fallback disabled)", self.stream.explain())
+        } else {
+            format!(
+                "{}\nauto fallback: switches to DOM/scraper on cross-block adoption agency or stray table content",
+                self.stream.explain()
+            )
+        }
     }
 
     fn ir(&self) -> &Expr {
@@ -262,37 +334,60 @@ impl Engine for AutoStreamEngine {
 /// # }
 /// ```
 pub fn compile(ir: &Expr, name: &str) -> Result<Box<dyn Engine>> {
-    compile_with(ir, name, None)
+    compile_with_options(ir, name, None, false)
 }
 
 /// [`compile`] with a fingerprint store for `adaptive` selectors (default: in memory, per plan).
 pub fn compile_with(ir: &Expr, name: &str, store: Option<Arc<dyn Store>>) -> Result<Box<dyn Engine>> {
+    compile_with_options(ir, name, store, false)
+}
+
+/// [`compile_with`] with optional `strict` mode: on `auto`, fails at compile time or runtime
+/// instead of silently falling back from `stream` to a DOM engine.
+#[allow(unreachable_code)]
+pub fn compile_with_options(
+    ir: &Expr,
+    name: &str,
+    store: Option<Arc<dyn Store>>,
+    strict: bool,
+) -> Result<Box<dyn Engine>> {
     match name {
         "scraper" => scraper(ir, store),
         "lite" => lite(ir, store),
         "stream" => stream(ir, store),
         "json" => json(ir, store),
         "xml" => xml(ir, store),
-        "html" => html(ir, store),
+        "html" => html_opts(ir, store, strict),
         "auto" => {
-            #[cfg(all(feature = "engine-stream", feature = "engine-scraper"))]
+            #[cfg(feature = "engine-stream")]
             {
-                if let Ok(sp) = crate::engines::stream::StreamPlan::compile(ir) {
-                    return Ok(Box::new(AutoStreamEngine {
-                        stream: sp,
-                        ir: ir.clone(),
-                        store,
-                        dom_fallback: std::sync::OnceLock::new(),
-                    }));
+                match crate::engines::stream::StreamPlan::compile(ir) {
+                    Ok(sp) => {
+                        return Ok(Box::new(AutoStreamEngine {
+                            stream: sp,
+                            ir: ir.clone(),
+                            store,
+                            dom_fallback: std::sync::OnceLock::new(),
+                            strict,
+                        }));
+                    }
+                    Err(e) => {
+                        if strict {
+                            return Err(e);
+                        }
+                        let reason = strip_compile_prefix(&e.to_string());
+                        let inner = html_opts(ir, store, false)?;
+                        return Ok(Box::new(FallbackEngine { inner, reason }));
+                    }
                 }
             }
-            #[cfg(all(feature = "engine-stream", not(feature = "engine-scraper")))]
+            #[cfg(not(feature = "engine-stream"))]
             {
-                if let Ok(e) = stream(ir, store.clone()) {
-                    return Ok(e);
+                if strict {
+                    return Err(missing("stream", "engine-stream"));
                 }
+                html_opts(ir, store, false)
             }
-            html(ir, store)
         }
         other => Err(Error::Ir(format!(
             "unknown engine {other:?}. Known: scraper, lite, stream, json, xml, html, auto (compiled in: {})",

@@ -71,23 +71,32 @@ class Expr:
         return expr_to_code({"pipe": self._steps()})
 
     # -- navigation --------------------------------------------------------
-    def css(self, selector: str, *, adaptive: Optional[str] = None, threshold: Optional[builtins.float] = None) -> "Expr":
+    def css(
+        self,
+        selector: str,
+        *,
+        adaptive: Optional[str] = None,
+        threshold: Optional[builtins.float] = None,
+        list: Optional[builtins.bool] = None,
+    ) -> "Expr":
         """Match descendant elements using a CSS selector.
 
         When `adaptive="key"` is set, the first successful match stores an element fingerprint under `key`. On later
         documents where `selector` matches nothing, the DOM engine scores candidates and relocates the closest element
-        at or above `threshold`. Adaptive matching disables `stream` on `backend="auto"`.
+        at or above `threshold` (or the sibling/peer list when `list=True` or followed by `.map(...)`/`.count()`).
+        Adaptive matching disables `stream` on `backend="auto"`.
 
         Args:
             selector: CSS selector string (without Scrapy/Parsel `::text` or `::attr(...)` pseudo-elements).
             adaptive: Unique fingerprint store key enabling structural self-healing.
             threshold: Minimum similarity score in `[0.0, 1.0]` for adaptive relocation (default `0.5`).
+            list: Optional explicit flag forcing multi-element list relocation (`True`) or single-element relocation (`False`).
 
         Returns:
             New `Expr` holding the matched element(s).
 
         Raises:
-            TypeError: If `threshold` is given without `adaptive`.
+            TypeError: If `threshold` or `list` is given without `adaptive`.
 
         Examples:
             >>> from oxide_parse import T, compile
@@ -99,12 +108,14 @@ class Expr:
             '$50'
         """
         if adaptive is None:
-            if threshold is not None:
-                raise TypeError("`threshold` only applies to adaptive selectors")
+            if threshold is not None or list is not None:
+                raise TypeError("`threshold` and `list` only apply to adaptive selectors")
             return self._then({"css": selector})
         spec: Dict[str, Any] = {"css": selector, "key": adaptive}
         if threshold is not None:
             spec["threshold"] = threshold
+        if list is not None:
+            spec["list"] = builtins.bool(list)
         return self._then({"adaptive": spec})
 
     def xpath(self, selector: str) -> "Expr":
@@ -393,6 +404,41 @@ class Expr:
             ['A', 'B']
         """
         return self._then("own_texts")
+
+    def comments(self, *, deep: builtins.bool = True) -> "Expr":
+        """Extract HTML/XML comments inside the current node (or whole document when called on `T`).
+
+        Args:
+            deep: Include comments inside nested elements (default `True`). When `False`, collect only direct child
+                comments.
+
+        Returns:
+            New `Expr` yielding a `list[str]` of comment bodies, or `None` if no element matched.
+
+        Examples:
+            >>> from oxide_parse import T, compile
+            >>> compile(T.comments()).extract("<!-- header --><div><!-- inner --></div>")
+            [' header ', ' inner ']
+            >>> compile(T.css("div").comments(deep=False)).extract("<div><!-- a --><span><!-- b --></span></div>")
+            [' a ']
+        """
+        spec: Dict[str, Any] = {}
+        if not deep:
+            spec["deep"] = False
+        return self._then({"comments": spec})
+
+    def doctype(self) -> "Expr":
+        """Extract the document's `<!DOCTYPE ...>` declaration (e.g., `"html"`), or `None` if absent.
+
+        Returns:
+            New `Expr` yielding the doctype string or `None`.
+
+        Examples:
+            >>> from oxide_parse import T, compile
+            >>> compile(T.doctype()).extract("<!DOCTYPE html><p>Hi</p>")
+            'html'
+        """
+        return self._then("doctype")
 
     def table(
         self,

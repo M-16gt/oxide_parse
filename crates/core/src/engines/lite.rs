@@ -208,6 +208,14 @@ impl<'d, 'a> ElemView for Elem<'d, 'a> {
         LiteDom { doc: self.doc }.walk_text(self.id, &HashSet::new(), |s| buf.push_str(s));
         buf.contains(needle)
     }
+
+    fn own_text(&self) -> String {
+        LiteDom { doc: self.doc }.direct_texts(&self.id).concat()
+    }
+
+    fn full_text(&self) -> String {
+        LiteDom { doc: self.doc }.text(&self.id)
+    }
 }
 
 impl<'d, 'a> LiteDom<'d, 'a> {
@@ -545,6 +553,64 @@ impl<'d, 'a> Dom for LiteDom<'d, 'a> {
     fn document_children(&self, out: &mut Vec<u32>) {
         self.elem_children(0, out);
     }
+
+    fn comments(&self, node: &u32, deep: bool) -> Vec<String> {
+        let base = self.doc.src.as_ptr() as usize;
+        if *node == 0 {
+            return tokenizer::scan_comments_in(self.doc.src, self.doc.xml_mode, deep, None);
+        }
+        let (tag_name, attrs) = match self.doc.node(*node).kind {
+            Kind::Element { name, attrs } => (name, attrs),
+            _ => return Vec::new(),
+        };
+        if !self.doc.xml_mode && is_void(tag_name) {
+            return Vec::new();
+        }
+        let after_attrs = if attrs.is_empty() {
+            tag_name.as_ptr() as usize - base + tag_name.len()
+        } else {
+            attrs.as_ptr() as usize - base + attrs.len()
+        };
+        let bytes = self.doc.src.as_bytes();
+        let mut inner_start = after_attrs.min(bytes.len());
+        while inner_start < bytes.len() && bytes[inner_start] != b'>' {
+            inner_start += 1;
+        }
+        if inner_start > 0 && inner_start <= bytes.len() && bytes[inner_start - 1] == b'/' && self.doc.xml_mode {
+            return Vec::new();
+        }
+        if inner_start < bytes.len() && bytes[inner_start] == b'>' {
+            inner_start += 1;
+        }
+        if inner_start > self.doc.src.len() || !self.doc.src.is_char_boundary(inner_start) {
+            return Vec::new();
+        }
+        let mut end_bound = self.doc.src.len();
+        let nx = self.doc.next_after(*node, 0);
+        if nx != NIL {
+            let cand_off = match self.doc.node(nx).kind {
+                Kind::Element { name, .. } => (name.as_ptr() as usize).saturating_sub(base + 1),
+                Kind::Text { text, .. } => (text.as_ptr() as usize).saturating_sub(base),
+                Kind::Document => end_bound,
+            };
+            if cand_off >= inner_start && cand_off <= end_bound && self.doc.src.is_char_boundary(cand_off) {
+                end_bound = cand_off;
+            }
+        }
+        tokenizer::scan_comments_in(&self.doc.src[inner_start..end_bound], self.doc.xml_mode, deep, Some(tag_name))
+    }
+
+    fn doc_comments(&self, deep: bool) -> Vec<String> {
+        tokenizer::scan_comments_in(self.doc.src, self.doc.xml_mode, deep, None)
+    }
+
+    fn doctype(&self) -> Option<String> {
+        if self.doc.xml_mode {
+            None
+        } else {
+            tokenizer::extract_doctype(self.doc.src)
+        }
+    }
 }
 
 /// Compile an IR expression for the lite engine.
@@ -600,6 +666,12 @@ impl Engine for Plan<Selector> {
     }
     fn repair(&self, sess: &mut Session, answers: &[(u64, indexmap::IndexMap<String, String>)]) -> Result<()> {
         self.repair_with(sess, answers, &|css| Selector::parse(css).map(|_| ()).map_err(|e| e.to_string()), &mut |plan, sess, doc, src| {
+            let parsed = LiteDoc::parse(src);
+            plan.rerun_dom(sess, doc, &parsed.dom())
+        })
+    }
+    fn reject_repairs(&self, sess: &mut Session, rejections: &[(u64, String)]) -> Result<()> {
+        self.reject_repairs_with(sess, rejections, &mut |plan, sess, doc, src| {
             let parsed = LiteDoc::parse(src);
             plan.rerun_dom(sess, doc, &parsed.dom())
         })
@@ -672,6 +744,12 @@ impl Engine for XmlPlan {
     }
     fn repair(&self, sess: &mut Session, answers: &[(u64, indexmap::IndexMap<String, String>)]) -> Result<()> {
         self.0.repair_with(sess, answers, &|css| Selector::parse(css).map(|_| ()).map_err(|e| e.to_string()), &mut |plan, sess, doc, src| {
+            let parsed = LiteDoc::parse_xml(src);
+            plan.rerun_dom(sess, doc, &parsed.dom())
+        })
+    }
+    fn reject_repairs(&self, sess: &mut Session, rejections: &[(u64, String)]) -> Result<()> {
+        self.0.reject_repairs_with(sess, rejections, &mut |plan, sess, doc, src| {
             let parsed = LiteDoc::parse_xml(src);
             plan.rerun_dom(sess, doc, &parsed.dom())
         })

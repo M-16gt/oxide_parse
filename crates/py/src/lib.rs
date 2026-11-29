@@ -1,4 +1,4 @@
-use oxide_parse_core::{available, compile_with, Engine, Error, Expr, FileStore, MemoryStore, Session as CoreSession, Store, Value};
+use oxide_parse_core::{available, compile_with_options, Engine, Error, Expr, FileStore, MemoryStore, Session as CoreSession, Store, Value};
 use pyo3::conversion::IntoPyObject;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyList, PyString, PyTuple};
@@ -100,8 +100,14 @@ struct PyPlan {
 #[pymethods]
 impl PyPlan {
     #[new]
-    #[pyo3(signature = (ir_json, backend = "html", adaptive_store = None, adaptive_state = None))]
-    fn new(ir_json: &str, backend: &str, adaptive_store: Option<&str>, adaptive_state: Option<&str>) -> PyResult<Self> {
+    #[pyo3(signature = (ir_json, backend = "html", adaptive_store = None, adaptive_state = None, engine_strict = false))]
+    fn new(
+        ir_json: &str,
+        backend: &str,
+        adaptive_store: Option<&str>,
+        adaptive_state: Option<&str>,
+        engine_strict: bool,
+    ) -> PyResult<Self> {
         let ir = Expr::from_json(ir_json).map_err(err)?;
         let store: Option<Arc<dyn Store>> = match (adaptive_store, adaptive_state) {
             (Some(path), state) => {
@@ -115,7 +121,7 @@ impl PyPlan {
             (None, Some(s)) => Some(Arc::new(MemoryStore::from_json(s).map_err(err)?)),
             (None, None) => None,
         };
-        let engine = compile_with(&ir, backend, store).map_err(err)?;
+        let engine = compile_with_options(&ir, backend, store, engine_strict).map_err(err)?;
         Ok(PyPlan { engine: Arc::from(engine) })
     }
 
@@ -124,8 +130,13 @@ impl PyPlan {
     }
 
     /// All remembered fingerprints of the `adaptive` selectors as a JSON string.
-    fn export_adaptive_store(&self) -> String {
-        self.engine.adaptive_store().export_json()
+    #[pyo3(signature = (versioned = false))]
+    fn export_adaptive_store(&self, versioned: bool) -> String {
+        if versioned {
+            self.engine.adaptive_store().export_versioned_json()
+        } else {
+            self.engine.adaptive_store().export_json()
+        }
     }
 
     /// Forget the fingerprints (and the `#healed` ones) of these keys, e.g. the keys whose selector was rewritten.
@@ -146,6 +157,11 @@ impl PyPlan {
     #[getter]
     fn backend(&self) -> &'static str {
         self.engine.backend()
+    }
+
+    #[getter]
+    fn fallback_reason(&self) -> Option<String> {
+        self.engine.fallback_reason().map(str::to_string)
     }
 
     fn ir_json(&self) -> PyResult<String> {
@@ -353,6 +369,18 @@ impl PySession {
     fn result<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let v = self.state.take_result().map_err(err)?;
         to_py(py, &v)
+    }
+
+    fn peek_result<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let v = self.state.peek_result().map_err(err)?;
+        to_py(py, &v)
+    }
+
+    fn reject_repairs(&mut self, py: Python<'_>, rejections: Vec<(u64, String)>) -> PyResult<()> {
+        let engine = &self.engine;
+        let state = &mut self.state;
+        py.allow_threads(|| engine.reject_repairs(state, &rejections))
+            .map_err(err)
     }
 }
 

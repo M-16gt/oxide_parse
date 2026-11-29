@@ -66,6 +66,12 @@ class Session:
     def result(self) -> Any:
         """Consume and return the final extracted Python value once `done()` is `True`."""
 
+    def peek_result(self) -> Any:
+        """Inspect the current extracted value without consuming the session."""
+
+    def reject_repairs(self, rejections: List[Tuple[int, str]]) -> None:
+        """Roll back accepted repairs `(repair_id, reason)` that failed post-repair validation."""
+
 
 class Plan:
     """Thread-safe compiled extraction plan executed in Rust with the GIL released."""
@@ -76,12 +82,17 @@ class Plan:
         backend: str = "html",
         adaptive_store: Optional[str] = None,
         adaptive_state: Optional[str] = None,
+        engine_strict: bool = False,
     ) -> None:
         """Compile a JSON IR string for `backend` (`auto`, `html`, `stream`, `lite`, `scraper`, `xml`, `json`)."""
 
     @property
     def backend(self) -> str:
         """Resolved execution engine name."""
+
+    @property
+    def fallback_reason(self) -> Optional[str]:
+        """Human-readable fallback reason when `auto` fell back to a DOM engine (`None` otherwise)."""
 
     def explain(self) -> str:
         """Return the multi-line execution plan (selectors, peephole rewrites, streaming capture table)."""
@@ -104,7 +115,7 @@ class Plan:
     def extract_batch(self, sources: Iterable[Source], threads: Optional[int] = None, collect_errors: bool = False) -> Tuple[List[Any], List[Tuple[int, str]]]:
         """Extract documents on a Rayon pool; with `collect_errors=True`, failed pages yield `(index, message)`."""
 
-    def export_adaptive_store(self) -> str:
+    def export_adaptive_store(self, versioned: bool = False) -> str:
         """Serialize all learned `adaptive` selector fingerprints as JSON."""
 
     def import_adaptive_store(self, state: str) -> int:

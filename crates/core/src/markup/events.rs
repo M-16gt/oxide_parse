@@ -340,6 +340,12 @@ impl<'a> Events<'a> {
         }
     }
 
+    /// Current tokenizer byte offset in the input document.
+    #[inline]
+    pub fn pos(&self) -> usize {
+        self.tok.pos()
+    }
+
     /// True when the document triggered cross-block formatting misnesting or stray table content
     /// ("garbage in tables") that requires DOM tree surgery (adoption agency / foster parenting).
     #[inline]

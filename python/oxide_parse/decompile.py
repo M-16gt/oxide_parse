@@ -18,7 +18,7 @@ _RENAME = {"if": "if_", "not": "not_", "and": "and_", "or": "or_", "starts_with"
 _STR_ARG = {"css", "xpath", "attr", "has_attr", "meta", "key", "at", "split", "join"}
 # Operations without arguments (whitelisted because output is executable Python source)
 _UNIT_OPS = {
-    "text", "own_texts", "main_content", "html", "inner_html", "parent", "children", "root", "index", "first", "last", "count", "exists",
+    "text", "own_texts", "doctype", "main_content", "html", "inner_html", "parent", "children", "root", "index", "first", "last", "count", "exists",
     "required", "non_empty", "strip", "lower", "upper", "int", "float", "bool", "parse_json", "not",
 }
 _EXPR_ARG = {"map", "flat_map", "filter", "default", "eq", "ne", "contains", "starts_with", "ends_with", "and", "or", "parse_html"}
@@ -102,6 +102,8 @@ def _op(o: Any, lvl: int) -> str:
         if arg.get("header_sep") is not None and arg.get("header_sep") != " / ":
             parts.append(f"header_sep={arg['header_sep']!r}")
         return ".table(" + ", ".join(parts) + ")"
+    if name == "comments":
+        return ".comments(deep=False)" if arg.get("deep") is False else ".comments()"
     if name == "unique":
         parts = []
         if arg.get("by") is not None:
@@ -161,8 +163,12 @@ def _op(o: Any, lvl: int) -> str:
         extra = f", values={arg['values']!r}" if arg.get("values") else ""
         return f".meta_tags({arg.get('prefixes', [])!r}{extra})"
     if name == "adaptive":
-        extra = f", threshold={arg['threshold']!r}" if arg.get("threshold") is not None else ""
-        return f".css({arg['css']!r}, adaptive={arg['key']!r}{extra})"
+        parts = [repr(arg["css"]), f"adaptive={arg['key']!r}"]
+        if arg.get("threshold") is not None:
+            parts.append(f"threshold={arg['threshold']!r}")
+        if arg.get("list") is not None:
+            parts.append(f"list={arg['list']!r}")
+        return ".css(" + ", ".join(parts) + ")"
     if name == "replace":
         return f".replace({arg['from']!r}, {arg['to']!r})"
     if name in ("regex", "regex_all"):

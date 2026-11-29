@@ -62,9 +62,17 @@ Tree projections transparently strip `html`/`head`/`body` wrapper containers, co
 
 The tokenizer does not expose `Comment`/`DOCTYPE` tokens or parse error positions, so those are excluded. Non-ground initial tokenizer states and double-escaped UTF-16 cases require separate adapters and are marked `UNSUPPORTED`.
 
-CSS exclusions are tracked in `UNSUPPORTED_CSS` (alongside cascadia extensions `!=` and `#=`). `stream` checks consult `Selector::stream_unsupported()`. Unexpected compile or runtime errors are never suppressed (e.g. CSS comments inside an otherwise supported selector remain a test error).
+CSS exclusions are tracked in `UNSUPPORTED_CSS`. `stream` checks consult `Selector::stream_unsupported()`. Unexpected compile or runtime errors are never suppressed (e.g. CSS comments inside an otherwise supported selector remain a test error).
 
-XPath excludes axes/functions documented as unsupported (`following::`, `preceding::`, `namespace::`, `id()`). Scientific-notation number literals are a libxml2 extension outside XPath 1.0.
+### CSS Selector Support Matrix
+
+| Category | Status | Selectors / Extensions | Notes |
+|---|---|---|---|
+| Standard CSS3/4 | Supported (`lite`, `scraper`, forward-only in `stream`) | Tag, `*`, `#id`, `.class`, `[attr]`, `[attr=v]`, `[attr~=v]`, `[attr\|=v]`, `[attr^=v]`, `[attr$=v]`, `[attr*=v]` (`i`/`s`), combinators (` `, `>`, `+`, `~`), `:root`, `:scope`, `:empty`, `:first-child`, `:last-child`, `:only-child`, `:first-of-type`, `:last-of-type`, `:only-of-type`, `:nth-child`, `:nth-last-child`, `:nth-of-type`, `:nth-last-of-type`, `:not(...)`, `:is(...)`, `:where(...)`, `:has(...)`, `:any-link`, `:link`, `:checked`, `:disabled`, `:enabled`, `:lang(...)` | `stream` rejects lookahead/sibling selectors (`+`, `~`, `:has`, `:last-*`, `:only-*`, `:nth-last-*`, `:empty`, `:parent`, `:contains*`, `:matches*`) |
+| Scraping / jQuery / Cascadia extensions | Supported (`lite`, DOM) | `:contains(...)`, `:containsOwn(...)`, `:haschild(...)`, `:matches(regex)`, `:matchesOwn(regex)`, `[attr!=v]`, `[attr#=(regex)]`, `:input`, `:header`, `:button`, `:text`, `:selected`, `:parent` | `[attr!=v]` and `[attr#=(regex)]` also work in `stream`; `scraper` crate does not implement these non-standard extensions |
+| Browser-runtime / dynamic state | Unsupported (compile error) | `:visited`, `:target`, `:hover`, `:active`, `:focus`, `:focus-visible`, `:focus-within`, `::before`, `::after`, `::first-line` | No live browser state, history, or layout box; use `.text()` / `.attr()` instead of Scrapy `::text` / `::attr(...)` |
+
+XPath 1.0 supports all core axes (`child`, `descendant`, `descendant-or-self`, `parent`, `ancestor`, `ancestor-or-self`, `self`, `following`, `following-sibling`, `preceding`, `preceding-sibling`, `attribute`, `namespace`), `id()`, `text()`, and `comment()`. Scientific-notation number literals remain excluded as a libxml2 extension outside XPath 1.0.
 
 `markup/events.rs` implements active formatting element reconstruction (Noah's Ark clause), inline adoption-agency Step 9 closing, and `<select>`/`<select in table>` scoping while preserving the `lite == stream` invariant. `KNOWN_DIFFERENCE` lists explicit test IDs for remaining DOM-reparenting `adoption agency` (`furthest_block`) and `foster parenting` cases on `lite`, secondary `<html>` attribute merging, and implicit empty `<head>` differences. Unreviewed divergences fail until investigated.
 

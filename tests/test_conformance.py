@@ -49,9 +49,7 @@ for _id in ("tables01:4", "tables01:7", "tables01:8", "tables01:9", "tables01:10
             "tests2:13", "tests2:15"):
     KNOWN_DIFFERENCES[f"html5lib_tree_oracle/{_id}"] = "Foster parenting of table content intentionally absent"
 UNSUPPORTED_CSS = {
-    "matches",
-    "input", "selected", "link", "visited", "target", "lang", "scope",
-    "containsown", "matchesown", "text", "header", "button", "parent", "haschild",
+    "visited", "target", "hover", "active", "focus", "focus-visible", "focus-within", "scope",
 }
 
 PROBE_SCHEMA = {
@@ -249,8 +247,6 @@ CSS_CASES = DATA.get("cascadia_css_cases", []) + [dict(c, html=DATA["sizzle_html
 
 
 def css_lite_plan(schema, selector):
-    if re.search(r"\[[^\]]*(?:!=|#=)", selector):
-        pytest.skip("Cascadia != / #= attribute extensions are outside the declared subset")
     try:
         return compile(schema, backend="lite")
     except OxideParseError as exc:
@@ -289,8 +285,8 @@ def test_css_scraper_oracle(case):
         sel = case["selector"]
         schema = {"n": T.css(sel).count(), "texts": T.css(sel).map(T.text())}
         lite = css_lite_plan(schema, sel)
-        if ":contains(" in sel:
-            pytest.skip("scraper does not implement the non-standard :contains extension; upstream count is checked separately")
+        if re.search(r"!=|#=|:(?:contains|containsown|haschild|matches|matchesown|input|header|button|text|parent|selected)\b", sel, re.IGNORECASE):
+            pytest.skip("scraper does not implement non-standard Cascadia/jQuery extensions; upstream count is checked separately")
         try:
             scraper_plan = compile(schema, backend="scraper")
         except OxideParseError as exc:
@@ -311,6 +307,10 @@ XPATH_HTML = '<html><head></head><body><div id="root"><ul><li data-n="10">First<
 XPATH_PATHS = [
     "/html/body/div/ul/li[2]/text()", "//li[last()]/@data-n", "//li[position() < 3]/text()",
     "//li[@class='active']/following-sibling::li[1]/text()", "//li[@class='active']/preceding-sibling::li[1]/text()",
+    "//li[@class='active']/following::*/text()", "//li[@class='active']/following::span[1]/@data-price",
+    "//span/preceding::li[1]/text()", "//span/preceding::*/text()",
+    "count(//div/namespace::*)", "string(//div/namespace::xml)", "name(//div/namespace::xml)",
+    "id('root')/p/text()", "id('root')/ul/li[2]/text()",
     "//li/ancestor::div[1]/@id", "//li[1]/text() | //li[3]/text()", "sum(//li/@data-n)",
     "normalize-space(//p)", "string-length(normalize-space(//p))", "translate(//span/@data-price, '$.', '')",
     "//li[@class='active']/parent::ul/child::li[1]/text()", "//div/descendant::li/@data-n",
@@ -328,8 +328,6 @@ def test_xpath_lxml(case, engine):
         xp = case["xpath"]
         if re.fullmatch(r"[-+]?\d+(?:\.\d+)?[eE][-+]?\d+", xp):
             pytest.skip("Scientific numeric literals are a libxml2 extension, outside XPath 1.0 Number grammar")
-        if re.search(r"\b(?:following|preceding|namespace)::|\bid\s*\(", xp):
-            pytest.skip("XPath feature excluded by the implementation guide")
         try:
             expected = etree.XPath(xp)(etree.HTML(XPATH_HTML))
         except (etree.XPathSyntaxError, etree.XPathEvalError) as exc:

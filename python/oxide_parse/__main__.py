@@ -77,11 +77,11 @@ def _load_schema(path: str) -> Any:
     return data, None
 
 
-def _plan(path: str, backend: str) -> Any:
+def _plan(path: str, backend: str, *, engine_strict: bool = False) -> Any:
     from .plan import Plan
 
     ir, schema = _load_schema(path)
-    return Plan.from_ir(ir, backend) if schema is None else Plan(schema, backend)
+    return Plan.from_ir(ir, backend, engine_strict=engine_strict) if schema is None else Plan(schema, backend, engine_strict=engine_strict)
 
 
 def _ir_of(path: str) -> dict:
@@ -109,9 +109,14 @@ def _cmd_markdown(a: argparse.Namespace) -> int:
 def _cmd_run(a: argparse.Namespace) -> int:
     from .formats import FORMATS
 
-    plan = _plan(a.schema, a.backend)
+    plan = _plan(a.schema, a.backend, engine_strict=getattr(a, "engine_strict", False))
     result = plan.extract(_read_text(a.html))
     print(f"engine: {plan.engine}", file=sys.stderr)
+    if plan.fallback_reason:
+        print(
+            f"warning: this schema cannot be streamed because {plan.fallback_reason} (using {plan.engine})",
+            file=sys.stderr,
+        )
     if a.explain:
         print(plan.explain(), file=sys.stderr)
     try:
@@ -131,14 +136,35 @@ def _cmd_decompile(a: argparse.Namespace) -> int:
 
 
 def _cmd_validate(a: argparse.Namespace) -> int:
-    from .plan import validate_ir
+    from .plan import Plan, validate_ir
 
-    errors = validate_ir(_ir_of(a.schema), a.backend)
+    ir = _ir_of(a.schema)
+    require_stream = getattr(a, "stream", False)
+    engine_strict = getattr(a, "engine_strict", False) or require_stream
+    target_backend = "stream" if require_stream and a.backend == "auto" else a.backend
+    errors = validate_ir(ir, target_backend, engine_strict=engine_strict)
     for e in errors:
-        print(e, file=sys.stderr)
-    if not errors:
-        print("ok", file=sys.stderr)
-    return 1 if errors else 0
+        msg = e
+        if (require_stream or target_backend == "stream") and "schema cannot be streamed:" in msg:
+            why = msg.split("schema cannot be streamed:", 1)[1].strip()
+            msg = f"this schema cannot be streamed because {why}"
+        print(msg, file=sys.stderr)
+    if errors:
+        return 1
+    if target_backend == "auto":
+        try:
+            plan = Plan.from_ir(ir, "auto")
+            if plan.fallback_reason:
+                why = plan.fallback_reason.removeprefix("schema cannot be streamed:").strip()
+                print(
+                    f"ok (note: this schema cannot be streamed because {why}; auto uses {plan.engine})",
+                    file=sys.stderr,
+                )
+                return 0
+        except Exception:
+            pass
+    print("ok", file=sys.stderr)
+    return 0
 
 
 def _cmd_migrate(a: argparse.Namespace) -> int:
@@ -256,6 +282,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("schema")
     s.add_argument("html", help="HTML file (- for stdin)")
     s.add_argument("--backend", default="auto", help="auto, html, lite, scraper, stream, xml (default auto)")
+    s.add_argument("--engine-strict", action="store_true", help="fail instead of falling back from stream to DOM on backend=auto")
     s.add_argument("--explain", action="store_true", help="print the execution plan to stderr")
     s.add_argument("--format", choices=("json", "yaml", "toml"), default="json")
     out(s)
@@ -268,6 +295,8 @@ def build_parser() -> argparse.ArgumentParser:
     s = add("validate", "check a schema (.json/.yaml/.toml/.py) and report every problem with its path (exit 1 if any)", _cmd_validate)
     s.add_argument("schema")
     s.add_argument("--backend", default="auto")
+    s.add_argument("--stream", action="store_true", help="fail if the schema cannot run on the single-pass stream engine")
+    s.add_argument("--engine-strict", action="store_true", help="fail instead of falling back from stream to DOM on backend=auto")
 
     s = add("migrate", "convert another tool's schema (Crawl4AI, flat selector map) to oxide_parse", _cmd_migrate)
     s.add_argument("file", help="JSON/YAML/TOML file")

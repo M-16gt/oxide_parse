@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Tuple
 # Field types: "str", "bool", "int", "uint", "posint", "float", "expr", "strlist", ("enum", (...)); trailing "?" allows null.
 # Unit operations are encoded as plain strings in "pipe": "text", "first", ...
 UNIT_OPS: Tuple[str, ...] = (
-    "parent", "children", "root", "first", "last", "text", "own_texts", "main_content", "html", "inner_html", "index", "count", "exists",
+    "parent", "children", "root", "first", "last", "text", "own_texts", "doctype", "main_content", "html", "inner_html", "index", "count", "exists",
     "required", "non_empty", "strip", "lower", "upper", "int", "float", "bool", "parse_json", "not",
 )  # fmt: skip
 # `{"name": <value>}` operations with a single scalar argument
@@ -28,10 +28,11 @@ EXPRLIST_OPS: Tuple[str, ...] = ("coalesce",)
 STRUCT_OPS: Dict[str, Dict[str, Tuple[Any, bool]]] = {
     "slice": {"start": ("int?", False), "stop": ("int?", False)},
     "text_opts": {"sep": ("str", False), "strip": ("bool", False), "without": ("str?", False), "br": ("str?", False), "deep": ("bool?", False)},
+    "comments": {"deep": ("bool?", False)},
     "table": {"mode": (("enum?", ("records", "grid", "split")), False), "strip": ("bool?", False), "header_sep": ("str?", False)},
     "markdown": {"without": ("str?", False)},
     "distill": {"keep": ("uint?", False), "max_text": ("uint?", False), "max_chars": ("uint?", False)},
-    "adaptive": {"css": ("str", True), "key": ("str", True), "threshold": ("float?", False)},
+    "adaptive": {"css": ("str", True), "key": ("str", True), "threshold": ("float?", False), "list": ("bool?", False)},
     "map_opts": {"body": ("expr", True), "on_error": (("enum", ("raise", "null", "skip")), False)},
     "resolve_url": {"base": ("expr?", False)},
     "js_json": {"var": ("str?", False)},

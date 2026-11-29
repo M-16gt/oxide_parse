@@ -229,6 +229,62 @@ impl<'a> Dom for HtmlDom<'a> {
             .filter_map(|c| c.value().as_text().map(|t| (&**t).to_owned()))
             .collect()
     }
+
+    fn comments(&self, node: &ElementRef<'a>, deep: bool) -> Vec<String> {
+        collect_scraper_comments(node, deep)
+    }
+
+    fn doc_comments(&self, deep: bool) -> Vec<String> {
+        let mut out = Vec::new();
+        if deep {
+            for n in self.html.tree.root().descendants() {
+                if let ::scraper::Node::Comment(cm) = n.value() {
+                    out.push((&*cm.comment).to_string());
+                }
+            }
+        } else {
+            for c in self.html.tree.root().children() {
+                if let ::scraper::Node::Comment(cm) = c.value() {
+                    out.push((&*cm.comment).to_string());
+                }
+            }
+        }
+        out
+    }
+
+    fn doctype(&self) -> Option<String> {
+        for c in self.html.tree.root().children() {
+            if let ::scraper::Node::Doctype(d) = c.value() {
+                let name = d.name.trim().to_ascii_lowercase();
+                if !d.public_id.is_empty() {
+                    return Some(format!("{name} PUBLIC \"{}\" \"{}\"", d.public_id, d.system_id));
+                }
+                if !d.system_id.is_empty() {
+                    return Some(format!("{name} SYSTEM \"{}\"", d.system_id));
+                }
+                return Some(name);
+            }
+        }
+        None
+    }
+}
+
+fn collect_scraper_comments(root: &ElementRef<'_>, deep: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    if deep {
+        for n in root.descendants() {
+            if let ::scraper::Node::Comment(cm) = n.value() {
+                out.push((&*cm.comment).to_string());
+            }
+        }
+    } else {
+        for c in root.children() {
+            if let ::scraper::Node::Comment(cm) = c.value() {
+                out.push((&*cm.comment).to_string());
+            }
+        }
+    }
+    out
 }
 
 /// Compile an IR expression for this engine.
@@ -287,6 +343,12 @@ impl Engine for Plan<Selector> {
     }
     fn repair(&self, sess: &mut Session, answers: &[(u64, indexmap::IndexMap<String, String>)]) -> Result<()> {
         self.repair_with(sess, answers, &|css| Selector::parse(css).map(|_| ()).map_err(|e| e.to_string()), &mut |plan, sess, doc, src| {
+            let parsed = HtmlDoc::parse(src);
+            plan.rerun_dom(sess, doc, &parsed.dom())
+        })
+    }
+    fn reject_repairs(&self, sess: &mut Session, rejections: &[(u64, String)]) -> Result<()> {
+        self.reject_repairs_with(sess, rejections, &mut |plan, sess, doc, src| {
             let parsed = HtmlDoc::parse(src);
             plan.rerun_dom(sess, doc, &parsed.dom())
         })

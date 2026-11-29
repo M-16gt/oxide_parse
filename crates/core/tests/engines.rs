@@ -109,7 +109,7 @@ fn engines_are_listed() {
 
 #[test]
 fn xpath_errors_are_reported_at_compile_time() {
-    for bad in ["//a[", "//a/@href/b", "//a/text()/b", "following::a", "//a[@x='"] {
+    for bad in ["//a[", "//a/@href/b", "//a/text()/b", "bogus::a", "//a[@x='"] {
         let ir = Expr::from_json(&format!(r#"{{"pipe":[{{"xpath":{}}}]}}"#, serde_json::to_string(bad).unwrap())).unwrap();
         assert!(compile(&ir, "lite").is_err(), "{bad} should not compile");
     }

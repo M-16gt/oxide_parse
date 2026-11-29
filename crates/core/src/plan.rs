@@ -47,6 +47,8 @@ pub(crate) enum COp {
     Text,
     TextOpts { sep: String, strip: bool, without: Option<usize>, br: Option<String>, deep: bool },
     OwnTexts,
+    Comments { deep: bool },
+    Doctype,
     Table { mode: u8, strip: bool, header_sep: String },
     Markdown { without: Option<usize> },
     Distill { keep: usize, max_text: usize, max_chars: usize },
@@ -303,6 +305,8 @@ impl<S> Plan<S> {
                 format!("text(sep={sep:?}, strip={strip}, without={without:?}, br={br:?}, deep={deep})")
             }
             COp::OwnTexts => "own_texts".into(),
+            COp::Comments { deep } => format!("comments(deep={deep})"),
+            COp::Doctype => "doctype".into(),
             COp::Table { mode, strip, .. } => format!("table(mode={mode}, strip={strip})"),
             COp::NonEmpty => "non_empty".into(),
             COp::Run(_) => "run".into(),
@@ -532,8 +536,23 @@ impl<D: Dom> Compiler<D> {
             }
             Expr::Pipe(ops) => {
                 let mut out = Vec::with_capacity(ops.len());
-                for op in ops {
-                    out.push(self.op(op)?);
+                for (idx, op) in ops.iter().enumerate() {
+                    let mut cop = self.op(op)?;
+                    if let (Op::Adaptive { list: None, .. }, COp::Adaptive { multi, .. }) = (op, &mut cop) {
+                        *multi = ops[idx + 1..].iter().any(|next_op| match next_op {
+                            Op::Map(_)
+                            | Op::MapOpts { .. }
+                            | Op::FlatMap(_)
+                            | Op::Filter(_)
+                            | Op::Unique { .. }
+                            | Op::Slice { .. }
+                            | Op::Count
+                            | Op::Last => true,
+                            Op::At(k) => *k > 0,
+                            _ => false,
+                        });
+                    }
+                    out.push(cop);
                 }
                 let out = self.peephole(out);
                 CExpr::Pipe(self.fuse_follow_tail(out))
@@ -545,14 +564,20 @@ impl<D: Dom> Compiler<D> {
         Ok(match op {
             Op::Css(s) => COp::Select(self.selector(s)?),
             Op::Xpath(s) => COp::XPath(self.xpath(s)?),
-            Op::Adaptive { css, key, threshold } => {
+            Op::Adaptive { css, key, threshold, list } => {
                 if !D::XPATH {
                     return Err(self.err(format!(
                         "adaptive matching needs an engine with node introspection (scraper or lite), not `{}`",
                         D::NAME
                     )));
                 }
-                COp::Adaptive { sel: self.selector(css)?, all: self.selector("*")?, key: key.clone(), threshold: threshold.unwrap_or(0.5), multi: false }
+                COp::Adaptive {
+                    sel: self.selector(css)?,
+                    all: self.selector("*")?,
+                    key: key.clone(),
+                    threshold: threshold.unwrap_or(0.5),
+                    multi: list.unwrap_or(false),
+                }
             }
             Op::Parent => COp::Parent,
             Op::Children => COp::Children,
@@ -572,6 +597,8 @@ impl<D: Dom> Compiler<D> {
                 COp::TextOpts { sep: sep.clone(), strip: *strip, without, br: br.clone(), deep: deep.unwrap_or(true) }
             }
             Op::OwnTexts => COp::OwnTexts,
+            Op::Comments { deep } => COp::Comments { deep: deep.unwrap_or(true) },
+            Op::Doctype => COp::Doctype,
             Op::Table { mode, strip, header_sep } => COp::Table {
                 mode: match mode.as_deref() {
                     None | Some("records") => 0,
@@ -940,6 +967,7 @@ impl<D: Dom> Compiler<D> {
                     COp::Text
                     | COp::TextOpts { .. }
                     | COp::OwnTexts
+                    | COp::Comments { .. }
                     | COp::Table { .. }
                     | COp::MainContent
                     | COp::Markdown { .. }

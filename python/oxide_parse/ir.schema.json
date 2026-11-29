@@ -88,6 +88,9 @@
           "const": "own_texts"
         },
         {
+          "const": "doctype"
+        },
+        {
           "const": "main_content"
         },
         {
@@ -492,6 +495,31 @@
         {
           "type": "object",
           "properties": {
+            "comments": {
+              "type": "object",
+              "properties": {
+                "deep": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "comments"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
             "table": {
               "type": "object",
               "properties": {
@@ -627,6 +655,16 @@
                   "anyOf": [
                     {
                       "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "list": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
                     },
                     {
                       "type": "null"

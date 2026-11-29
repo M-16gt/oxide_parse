@@ -63,6 +63,7 @@ fn text_spec(
 enum Take {
     TextOpts(TextSpec),
     OwnTexts,
+    Comments(bool),
     Text,
     Attr(String),
     HasAttr(String),
@@ -80,6 +81,7 @@ struct Cap {
 enum FieldKind {
     Lit(Value),
     Index,
+    Doctype,
     /// a pipeline that starts from `meta` (or a literal) and needs no document at all
     Pure,
     Cap(Cap),
@@ -103,6 +105,8 @@ enum Top {
     /// `T.meta_tags(...)` over the whole document (+ a value-only tail such as `["og:title"]`). Read from the `<head>`:
     /// the document is not read past the opening `<body>`.
     Meta { name: String, prefixes: Vec<String>, mode: u8, tail: Vec<COp> },
+    /// Document-level `T.comments(...)` across the whole document.
+    DocComments { name: String, deep: bool, tail: Vec<COp> },
     /// `mode`: what a failing record does (`map(..., on_error=...)`), same semantics as in the DOM engines
     List { name: String, item: usize, body: ListBody, tail: Vec<COp>, mode: OnError, has_sel_fields: bool },
 }
@@ -123,6 +127,10 @@ struct Program {
     needs_type_index: bool,
     /// some selector uses `:disabled` / `:enabled`: track `<legend>` siblings
     needs_legend: bool,
+    /// some field/top extracts HTML comments
+    needs_comments: bool,
+    /// some field reads `T.doctype()`
+    needs_doctype: bool,
     /// number of captures that must finish before an early exit is possible
     singles: usize,
 }
@@ -253,6 +261,7 @@ fn analyze_field(name: &str, e: &CExpr, in_item: bool, sels: &[Selector]) -> std
     }
     let (kind, rest): (FieldKind, &[COp]) = match ops.first() {
         Some(COp::Index) if in_item => (FieldKind::Index, &ops[1..]),
+        Some(COp::Doctype) => (FieldKind::Doctype, &ops[1..]),
         Some(COp::Select(i)) | Some(COp::SelectFirst(i)) => {
             let first_only = matches!(ops[0], COp::SelectFirst(_));
             check_sel(sels, *i)?;
@@ -260,6 +269,7 @@ fn analyze_field(name: &str, e: &CExpr, in_item: bool, sels: &[Selector]) -> std
             match ops.get(1) {
                 Some(COp::Text) => (cap(Take::Text), &ops[2..]),
                 Some(COp::OwnTexts) => (cap(Take::OwnTexts), &ops[2..]),
+                Some(COp::Comments { deep }) => (cap(Take::Comments(*deep)), &ops[2..]),
                 Some(COp::TextOpts { sep, strip, without, br, deep }) => {
                     (cap(Take::TextOpts(text_spec(sep, *strip, without, br, *deep, sels)?)), &ops[2..])
                 }
@@ -277,6 +287,7 @@ fn analyze_field(name: &str, e: &CExpr, in_item: bool, sels: &[Selector]) -> std
         }
         Some(COp::Text) if in_item => (FieldKind::Cap(Cap { src: Source::Own, take: Take::Text }), &ops[1..]),
         Some(COp::OwnTexts) if in_item => (FieldKind::Cap(Cap { src: Source::Own, take: Take::OwnTexts }), &ops[1..]),
+        Some(COp::Comments { deep }) if in_item => (FieldKind::Cap(Cap { src: Source::Own, take: Take::Comments(*deep) }), &ops[1..]),
         Some(COp::TextOpts { sep, strip, without, br, deep }) if in_item => (
             FieldKind::Cap(Cap { src: Source::Own, take: Take::TextOpts(text_spec(sep, *strip, without, br, *deep, sels)?) }),
             &ops[1..],
@@ -295,6 +306,11 @@ fn analyze_top(name: &str, e: &CExpr, sels: &[Selector]) -> std::result::Result<
             let tail = &ops[1..];
             check_tail(name, tail)?;
             return Ok(Top::Meta { name: name.to_string(), prefixes: prefixes.clone(), mode: *mode, tail: tail.to_vec() });
+        }
+        if let Some(COp::Comments { deep }) = ops.first() {
+            let tail = &ops[1..];
+            check_tail(name, tail)?;
+            return Ok(Top::DocComments { name: name.to_string(), deep: *deep, tail: tail.to_vec() });
         }
         let map: Option<(&CExpr, OnError)> = match ops.get(1) {
             Some(COp::Map(body)) => Some((body, OnError::Raise)),
@@ -354,7 +370,7 @@ fn analyze(base: &Plan<Selector>) -> std::result::Result<Program, String> {
                     note(c);
                 }
             }
-            Top::Meta { .. } => {}
+            Top::Meta { .. } | Top::DocComments { .. } => {}
             Top::List { item, body, .. } => {
                 note(&Cap { src: Source::Sel(*item), take: Take::Exists });
                 match body {
@@ -378,7 +394,7 @@ fn analyze(base: &Plan<Selector>) -> std::result::Result<Program, String> {
     let stoppable = tops.iter().all(|t| match t {
         Top::Field(f) => !is_count(f),
         Top::Meta { .. } => true,
-        Top::List { .. } => false,
+        Top::DocComments { .. } | Top::List { .. } => false,
     });
     let has_meta = tops.iter().any(|t| matches!(t, Top::Meta { .. }));
     let singles = tops
@@ -389,7 +405,7 @@ fn analyze(base: &Plan<Selector>) -> std::result::Result<Program, String> {
         let ops_have_url = |ops: &[COp]| ops.iter().any(|o| matches!(o, COp::ResolveUrl(None)));
         match t {
             Top::Field(f) => ops_have_url(&f.tail),
-            Top::Meta { tail, .. } => ops_have_url(tail),
+            Top::Meta { tail, .. } | Top::DocComments { tail, .. } => ops_have_url(tail),
             Top::List { body, tail, .. } => {
                 ops_have_url(tail)
                     || match body {
@@ -399,9 +415,31 @@ fn analyze(base: &Plan<Selector>) -> std::result::Result<Program, String> {
             }
         }
     });
+    let cap_is_comment = |f: &Field| matches!(&f.kind, FieldKind::Cap(c) if matches!(c.take, Take::Comments(_)));
+    let needs_comments = tops.iter().any(|t| match t {
+        Top::DocComments { .. } => true,
+        Top::Field(f) => cap_is_comment(f),
+        Top::Meta { .. } => false,
+        Top::List { body, .. } => match body {
+            ListBody::Record(fs) => fs.iter().any(cap_is_comment),
+            ListBody::Single(f) => cap_is_comment(f),
+        },
+    });
+    let needs_doctype = tops.iter().any(|t| matches!(t, Top::Field(f) if matches!(f.kind, FieldKind::Doctype)));
     let needs_type_index = used.iter().any(|&si| base.sels[si].uses_type_index());
     let needs_legend = used.iter().any(|&si| base.sels[si].uses_disabled());
-    Ok(Program { tops, used, stoppable, needs_base, has_meta, needs_type_index, needs_legend, singles })
+    Ok(Program {
+        tops,
+        used,
+        stoppable,
+        needs_base,
+        has_meta,
+        needs_type_index,
+        needs_legend,
+        needs_comments,
+        needs_doctype,
+        singles,
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -448,7 +486,6 @@ pub struct StreamPlan {
 }
 
 /// Outcome of a stream execution when `auto` fallback on DOM-reparenting quirks is enabled.
-#[cfg(feature = "engine-scraper")]
 pub(crate) enum StreamOutcome {
     Done(Value, Vec<ErrorInfo>),
     NeedsDomFallback,
@@ -478,7 +515,6 @@ impl StreamPlan {
 
     /// Run in `auto` mode, aborting early with [`StreamOutcome::NeedsDomFallback`] if the document
     /// triggers cross-block adoption agency or table foster parenting ("garbage in tables").
-    #[cfg(feature = "engine-scraper")]
     pub(crate) fn run_detailed_auto(&self, src: &str, meta: &Value) -> Result<StreamOutcome> {
         match self.run_detailed_inner::<true>(src, meta)? {
             Some((v, errs)) => Ok(StreamOutcome::Done(v, errs)),
@@ -491,6 +527,28 @@ impl StreamPlan {
         src: &str,
         meta: &Value,
     ) -> Result<Option<(Value, Vec<ErrorInfo>)>> {
+        if self.prog.needs_comments || self.prog.needs_doctype {
+            self.run_detailed_impl::<ABORT_ON_QUIRK, true>(src, meta)
+        } else {
+            self.run_detailed_impl::<ABORT_ON_QUIRK, false>(src, meta)
+        }
+    }
+
+    fn run_detailed_impl<const ABORT_ON_QUIRK: bool, const DOC_EXTRAS: bool>(
+        &self,
+        src: &str,
+        meta: &Value,
+    ) -> Result<Option<(Value, Vec<ErrorInfo>)>> {
+        let doctype = if DOC_EXTRAS && self.prog.needs_doctype {
+            tokenizer::extract_doctype(src)
+        } else {
+            None
+        };
+        let comment_spans = if DOC_EXTRAS && self.prog.needs_comments {
+            tokenizer::collect_comment_spans(src, false)
+        } else {
+            Vec::new()
+        };
         let mut r = Run {
             plan: self,
             stack: Vec::new(),
@@ -505,6 +563,7 @@ impl StreamPlan {
                 .map(|t| match t {
                     Top::Field(_) => TopState::Field(CapState::default()),
                     Top::Meta { .. } => TopState::Meta(IndexMap::new()),
+                    Top::DocComments { .. } => TopState::DocComments(Vec::new()),
                     Top::List { body, .. } => {
                         let stride = match body {
                             ListBody::Record(fs) => fs.len(),
@@ -519,11 +578,34 @@ impl StreamPlan {
             base_href: None,
             base_seen: false,
             seen_body: false,
+            doctype,
         };
+        let base_ptr = src.as_ptr() as usize;
+        let mut cm_idx = 0usize;
+        let mut cursor = 0usize;
         let mut events = Events::new(src);
         while let Some(ev) = events.next() {
             if ABORT_ON_QUIRK && events.needs_dom_reparent() {
                 return Ok(None);
+            }
+            if DOC_EXTRAS && !comment_spans.is_empty() {
+                let ev_pos = events.pos();
+                let flush_until = match ev {
+                    Event::Open { name, .. } => {
+                        let off = (name.as_ptr() as usize).saturating_sub(base_ptr + 1);
+                        if off >= cursor && off <= ev_pos { off } else { cursor }
+                    }
+                    Event::Text { text, .. } => {
+                        let off = (text.as_ptr() as usize).saturating_sub(base_ptr);
+                        if off >= cursor && off <= ev_pos { off } else { cursor }
+                    }
+                    Event::Close { .. } => ev_pos,
+                };
+                cursor = flush_until;
+                while cm_idx < comment_spans.len() && comment_spans[cm_idx].0 < flush_until {
+                    r.on_comment(comment_spans[cm_idx].1);
+                    cm_idx += 1;
+                }
             }
             match ev {
                 Event::Open { name, attrs } => r.on_open(name, attrs),
@@ -536,6 +618,12 @@ impl StreamPlan {
                     }
                 }
                 Event::Text { text, decode } => r.on_text(text, decode),
+            }
+        }
+        if DOC_EXTRAS && !comment_spans.is_empty() && !r.can_stop() {
+            while cm_idx < comment_spans.len() {
+                r.on_comment(comment_spans[cm_idx].1);
+                cm_idx += 1;
             }
         }
         if ABORT_ON_QUIRK && events.needs_dom_reparent() {
@@ -555,6 +643,7 @@ impl StreamPlan {
             let take = match &c.take {
                 Take::Text => "text".to_string(),
                 Take::OwnTexts => "own_texts".to_string(),
+                Take::Comments(deep) => format!("comments(deep={deep})"),
                 Take::TextOpts(s) => format!("text(sep={:?}, strip={}, br={:?}, without={:?}, deep={})", s.sep, s.strip, s.br, s.without, s.deep),
                 Take::Attr(a) => format!("attr({a:?})"),
                 Take::HasAttr(a) => format!("has_attr({a:?})"),
@@ -566,6 +655,7 @@ impl StreamPlan {
         let field = |f: &Field| match &f.kind {
             FieldKind::Lit(v) => format!("{}: lit {v:?}", f.name),
             FieldKind::Index => format!("{}: index", f.name),
+            FieldKind::Doctype => format!("{}: doctype", f.name),
             FieldKind::Pure => format!("{}: value-only pipeline ({} ops, from meta)", f.name, f.tail.len()),
             FieldKind::Cap(c) => format!("{}: {} (+{} value ops)", f.name, cap(c), f.tail.len()),
         };
@@ -574,6 +664,10 @@ impl StreamPlan {
                 Top::Field(f) => out.push_str(&format!("  {}\n", field(f))),
                 Top::Meta { name, prefixes, mode, tail } => out.push_str(&format!(
                     "  {name}: meta_tags({prefixes:?}, mode={mode}) read from the head (+{} value ops)\n",
+                    tail.len()
+                )),
+                Top::DocComments { name, deep, tail } => out.push_str(&format!(
+                    "  {name}: comments(deep={deep}) (+{} value ops)\n",
                     tail.len()
                 )),
                 Top::List { name, item, body, mode, .. } => {
@@ -625,6 +719,7 @@ impl ListState {
 enum TopState {
     Field(CapState),
     Meta(IndexMap<String, Value>),
+    DocComments(Vec<String>),
     List(ListState),
 }
 
@@ -641,6 +736,7 @@ struct Collector {
     /// `text(sep=..., br=...)`: the text nodes are kept apart (`None` = a `<br>`) and joined when the element closes
     spec: Option<TextSpec>,
     own_texts: bool,
+    comments_mode: Option<bool>,
     pieces: Vec<Option<String>>,
     /// depth of the `without` element whose subtree is being skipped
     skip: Option<usize>,
@@ -648,12 +744,13 @@ struct Collector {
 
 impl Collector {
     fn new(depth: usize, target: Target, take: &Take) -> Collector {
-        let (spec, own_texts) = match take {
-            Take::TextOpts(s) => (Some(s.clone()), false),
-            Take::OwnTexts => (None, true),
-            _ => (None, false),
+        let (spec, own_texts, comments_mode) = match take {
+            Take::TextOpts(s) => (Some(s.clone()), false, None),
+            Take::OwnTexts => (None, true, None),
+            Take::Comments(deep) => (None, false, Some(*deep)),
+            _ => (None, false, None),
         };
-        Collector { depth, target, buf: String::new(), spec, own_texts, pieces: Vec::new(), skip: None }
+        Collector { depth, target, buf: String::new(), spec, own_texts, comments_mode, pieces: Vec::new(), skip: None }
     }
 
     fn without(&self) -> Option<usize> {
@@ -771,7 +868,7 @@ fn apply_take(cap: &Cap, st: &mut CapState, attrs: &str) -> bool {
             st.count += 1;
             false
         }
-        Take::Text | Take::TextOpts(_) | Take::OwnTexts => {
+        Take::Text | Take::TextOpts(_) | Take::OwnTexts | Take::Comments(_) => {
             if st.done {
                 false
             } else {
@@ -905,6 +1002,7 @@ struct Run<'p, 'a> {
     base_seen: bool,
     /// `<body>` has opened: the `<head>` (and its `<base>`) is behind us
     seen_body: bool,
+    doctype: Option<String>,
 }
 
 impl<'p, 'a> Run<'p, 'a> {
@@ -988,7 +1086,7 @@ impl<'p, 'a> Run<'p, 'a> {
         }
         for (ti, top) in plan.prog.tops.iter().enumerate() {
             match top {
-                Top::Meta { .. } => {}
+                Top::Meta { .. } | Top::DocComments { .. } => {}
                 Top::Field(f) => {
                     if let FieldKind::Cap(cap) = &f.kind {
                         if let Source::Sel(si) = cap.src {
@@ -1100,6 +1198,29 @@ impl<'p, 'a> Run<'p, 'a> {
         }
     }
 
+    fn on_comment(&mut self, body: &str) {
+        let depth = self.stack.len();
+        let plan = self.plan;
+        for (top, st) in plan.prog.tops.iter().zip(self.state.iter_mut()) {
+            if let (Top::DocComments { deep, .. }, TopState::DocComments(list)) = (top, st) {
+                if *deep || depth == 0 {
+                    list.push(body.to_string());
+                }
+            }
+        }
+        for c in &mut self.collectors {
+            let Some(deep) = c.comments_mode else {
+                continue;
+            };
+            if c.skip.is_some() {
+                continue;
+            }
+            if deep || c.depth == depth {
+                c.pieces.push(Some(body.to_string()));
+            }
+        }
+    }
+
     fn on_text(&mut self, text: &'a str, decode: bool) {
         if self.collectors.is_empty() {
             return;
@@ -1109,7 +1230,7 @@ impl<'p, 'a> Run<'p, 'a> {
         let in_raw = !decode && self.stack.last().map_or(false, |f| f.name.eq_ignore_ascii_case("script") || f.name.eq_ignore_ascii_case("style"));
         let t: Cow<str> = if decode { entities::decode(text) } else { Cow::Borrowed(text) };
         for c in &mut self.collectors {
-            if (in_raw && c.depth < depth) || c.skip.is_some() {
+            if c.comments_mode.is_some() || (in_raw && c.depth < depth) || c.skip.is_some() {
                 continue;
             }
             if (c.own_texts || c.spec.as_ref().map_or(false, |s| !s.deep)) && c.depth != depth {
@@ -1132,7 +1253,7 @@ impl<'p, 'a> Run<'p, 'a> {
         }
         while let Some(pos) = self.collectors.iter().position(|c| c.depth == depth) {
             let c = self.collectors.swap_remove(pos);
-            let val = if c.own_texts {
+            let val = if c.own_texts || c.comments_mode.is_some() {
                 Value::List(c.pieces.into_iter().flatten().map(Value::Str).collect())
             } else {
                 Value::Str(match &c.spec {
@@ -1188,11 +1309,12 @@ impl<'p, 'a> Run<'p, 'a> {
         let raw = match &f.kind {
             FieldKind::Lit(v) => v.clone(),
             FieldKind::Index => idx.map(|i| Value::Int(i as i64)).unwrap_or(Value::Null),
+            FieldKind::Doctype => self.doctype.as_deref().map(|s| Value::Str(s.to_string())).unwrap_or(Value::Null),
             FieldKind::Pure => Value::Null,
             FieldKind::Cap(c) => match c.take {
                 Take::Count => Value::Int(st.count),
                 Take::Exists => Value::Bool(st.done),
-                Take::Text | Take::TextOpts(_) | Take::OwnTexts | Take::Attr(_) => st.val,
+                Take::Text | Take::TextOpts(_) | Take::OwnTexts | Take::Comments(_) | Take::Attr(_) => st.val,
                 // no matching element => `false` (same as the DOM engines), not null
                 Take::HasAttr(_) => {
                     if st.done {
@@ -1228,6 +1350,17 @@ impl<'p, 'a> Run<'p, 'a> {
                 }
                 (Top::Meta { name, tail, .. }, TopState::Meta(m)) => {
                     let raw = Value::Map(m);
+                    let v = if tail.is_empty() {
+                        raw
+                    } else {
+                        plan.tails
+                            .run_tail(&NoDom, tail, raw, meta, None, Vec::new(), self.base_href.as_deref(), &mut json_cache)
+                            .map_err(|e| e.prefixed(&[name.clone()]))?
+                    };
+                    out.insert(name.clone(), v);
+                }
+                (Top::DocComments { name, tail, .. }, TopState::DocComments(list)) => {
+                    let raw = Value::List(list.into_iter().map(Value::Str).collect());
                     let v = if tail.is_empty() {
                         raw
                     } else {

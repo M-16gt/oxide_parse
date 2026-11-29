@@ -82,6 +82,13 @@ pub enum Op {
     },
     /// Direct child text nodes of the first matched element as a list of strings.
     OwnTexts,
+    /// HTML/XML comments inside the current node (or document root): `deep=false` collects only direct child comments.
+    Comments {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deep: Option<bool>,
+    },
+    /// Document type declaration text (e.g. `"html"`), or `null` if absent.
+    Doctype,
     /// Expand an HTML `<table>` into `records`, `grid`, or `split` with full `rowspan`/`colspan` resolution.
     Table {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -113,12 +120,14 @@ pub enum Op {
     Meta(String),
     Index,
     /// `css` with recovery: if `css` matches nothing, relocate the element most similar to the one
-    /// remembered under `key` (see [`crate::adaptive`]). Meant for single elements.
+    /// remembered under `key` (see [`crate::adaptive`]).
     Adaptive {
         css: String,
         key: String,
         #[serde(default)]
         threshold: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        list: Option<bool>,
     },
     // collections
     Count,

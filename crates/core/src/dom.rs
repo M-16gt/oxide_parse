@@ -198,4 +198,16 @@ pub trait Dom {
     fn document_children(&self, out: &mut Vec<Self::Node>) {
         out.push(self.root());
     }
+    /// HTML/XML comments inside `node` (`deep = false` collects only direct child comments).
+    fn comments(&self, _node: &Self::Node, _deep: bool) -> Vec<String> {
+        Vec::new()
+    }
+    /// HTML/XML comments from the virtual document root (`deep = false` collects top-level comments).
+    fn doc_comments(&self, deep: bool) -> Vec<String> {
+        self.comments(&self.root(), deep)
+    }
+    /// Document type declaration text (e.g. `"html"`), if present.
+    fn doctype(&self) -> Option<String> {
+        None
+    }
 }

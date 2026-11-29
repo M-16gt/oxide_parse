@@ -27,7 +27,7 @@ SELECT
   .parent()  .children()  .root()
   .css(...)  chained: searches below the current nodes; `:scope > li` is the current element itself
 EXTRACT
-  .text()  .own_text()  .own_texts()  .html()  .inner_html()  .attr("href")  .has_attr("x")  .meta("key")  .count()  .exists()
+  .text()  .own_text()  .own_texts()  .comments()  T.doctype()  .html()  .inner_html()  .attr("href")  .has_attr("x")  .meta("key")  .count()  .exists()
   .text(" ", strip=True, without=".ad, script", br="\\n")   joined text pieces, skipped subtrees, <br> as newline
   .table("records" | "grid" | "split")  .main_content().markdown(without=".ad")  .distill(max_chars=8000)
   T.json_ld("Product", resolve_refs=True)  T.microdata("Product")  T.next_flight("key")  T.meta_tags()

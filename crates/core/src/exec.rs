@@ -232,6 +232,14 @@ fn canonical_paginate_key(params: &IndexMap<String, Value>) -> String {
 /// assert_eq!(sess.take_result().unwrap(), Value::Str("done".into()));
 /// # }
 /// ```
+#[derive(Debug, Clone)]
+struct LastRepairSnapshot {
+    checkpoint: Checkpoint,
+    store_json: String,
+    docs: Vec<(u64, String)>,
+    answers: Vec<(u64, IndexMap<String, String>)>,
+}
+
 #[derive(Debug)]
 pub struct Session {
     /// the root document's value; `Value::Pending(id)` marks a document still to be inserted
@@ -249,6 +257,7 @@ pub struct Session {
     next_id: u64,
     errors: Vec<ErrorInfo>,
     misses: Vec<AdaptiveMiss>,
+    last_repair: Option<LastRepairSnapshot>,
 }
 
 type Checkpoint = (IndexMap<String, String>, IndexMap<u64, RepairRequest>, HashSet<String>);
@@ -272,6 +281,7 @@ impl Session {
             next_id,
             errors: Vec::new(),
             misses: Vec::new(),
+            last_repair: None,
         };
         for mut r in reqs {
             r.origin = ROOT;
@@ -313,6 +323,23 @@ impl Session {
     /// No document left to fetch (open repairs do not count: they are optional).
     pub fn is_done(&self) -> bool {
         self.outstanding.is_empty()
+    }
+    /// Clone and inspect the current result without consuming the session (used by post-repair validation hooks).
+    pub fn peek_result(&self) -> Result<Value> {
+        if !self.outstanding.is_empty() {
+            return Err(Error::Session(format!(
+                "{} follow request(s) still pending",
+                self.outstanding.len()
+            )));
+        }
+        let mut tree = self
+            .tree
+            .as_ref()
+            .ok_or_else(|| Error::Session("result already taken".into()))?
+            .clone();
+        let mut results = self.results.clone();
+        fill(&mut tree, &mut results, 0)?;
+        Ok(tree)
     }
     pub fn take_result(&mut self) -> Result<Value> {
         if !self.outstanding.is_empty() {
@@ -860,7 +887,7 @@ impl<S: Send + Sync> Plan<S> {
     }
 
     /// Engine-independent part of `Engine::repair`: validate + record the answers, re-run the affected documents with
-    /// `reparse(source, doc)`; on an error the session's repair state is restored.
+    /// `reparse(source, doc)`; on a syntax or execution/type validation error, roll back the session + store.
     pub(crate) fn repair_with(
         &self,
         sess: &mut Session,
@@ -868,49 +895,155 @@ impl<S: Send + Sync> Plan<S> {
         validate: &dyn Fn(&str) -> std::result::Result<(), String>,
         rerun: &mut dyn FnMut(&Plan<S>, &mut Session, u64, &str) -> Result<()>,
     ) -> Result<()> {
-        // A model's selector that does not parse must not fail the extraction: the request stays open with the parser's
-        // message (`previous_error`), and the second invalid answer declines it.
+        // A selector that fails CSS parsing or fails extraction/type validation must not poison the store or
+        // crash extraction: it rolls back, leaves the request open with `previous_error`, and declines on 2nd strike.
         let mut ids = HashSet::new();
         for (id, _) in answers {
             if !sess.repairs.contains_key(id) || !ids.insert(*id) {
                 return Err(Error::Session(format!("unknown or already answered repair id {id}")));
             }
         }
-        let snapshot = sess.checkpoint();
         let mut valid: Vec<(u64, IndexMap<String, String>)> = Vec::new();
         for (rid, mapping) in answers {
-            let bad = mapping.iter().find_map(|(k, css)| validate(css.trim()).err().map(|m| (k.clone(), css.clone(), m)));
+            let bad = mapping.iter().find_map(|(k, css)| {
+                let t = css.trim();
+                if t.is_empty() {
+                    Some((k.clone(), css.clone(), "empty selector".to_string()))
+                } else {
+                    validate(t).err().map(|m| (k.clone(), css.clone(), m))
+                }
+            });
             match bad {
                 None => valid.push((*rid, mapping.clone())),
                 Some((k, css, msg)) => {
-                    let rep = sess
-                        .repairs
-                        .get_mut(rid)
-                        .ok_or_else(|| Error::Session(format!("unknown or already answered repair id {rid}")))?;
-                    rep.invalid_answers += 1;
-                    rep.previous_error = Some(format!("selector {css:?} for {k:?}: {msg}"));
-                    if rep.invalid_answers >= 2 {
-                        let doc = rep.doc.unwrap_or(ROOT);
-                        let key = rep.key.clone();
-                        sess.repairs.shift_remove(rid);
-                        sess.declined.insert(format!("{doc}|{key}"));
-                    }
+                    Self::record_repair_rejection(sess, *rid, format!("selector {css:?} for {k:?}: {msg}"))?;
                 }
             }
         }
-        let answers = &valid[..];
+        let non_empty: Vec<(u64, IndexMap<String, String>)> =
+            valid.iter().filter(|(_, m)| !m.is_empty()).cloned().collect();
+        let post_checkpoint = sess.checkpoint();
+        let store_before = self.store.export_json();
+        let err_counts: HashMap<u64, usize> = sess.docs.iter().map(|(id, d)| (*id, d.errors.len())).collect();
+        let mut doc_sources: Vec<(u64, String)> = Vec::new();
         let result = (|| -> Result<()> {
-            let docs = self.begin_repairs(sess, answers)?;
+            let docs = self.begin_repairs(sess, &valid)?;
             for d in docs {
                 let src = sess.source_of(d)?;
+                doc_sources.push((d, src.clone()));
                 rerun(self, sess, d, &src)?;
             }
             Ok(())
         })();
-        if result.is_err() {
-            sess.restore(snapshot);
+        let new_quarantined: Option<String> = if result.is_ok() && !non_empty.is_empty() {
+            doc_sources.iter().find_map(|(d, _)| {
+                let before = err_counts.get(d).copied().unwrap_or(0);
+                sess.docs.get(d).and_then(|rec| {
+                    if rec.errors.len() > before {
+                        let e = &rec.errors[before];
+                        Some(format!("repair validation failed at {}: {}", e.path, e.message))
+                    } else {
+                        None
+                    }
+                })
+            })
+        } else {
+            None
+        };
+        let validation_err = match (&result, new_quarantined) {
+            (Err(Error::Exec { path, msg }), _) => Some(format!("repair validation failed at {path}: {msg}")),
+            (Ok(()), Some(msg)) => Some(msg),
+            _ => None,
+        };
+        if let Some(reason) = validation_err {
+            sess.restore(post_checkpoint);
+            if let Ok(all) = adaptive::parse_store_json(&store_before) {
+                self.store.replace_all(all);
+            }
+            for (d, src) in &doc_sources {
+                let _ = rerun(self, sess, *d, src);
+                if let Some(rec) = sess.docs.get_mut(d) {
+                    rec.source = Some(src.clone());
+                }
+            }
+            for (rid, _) in &non_empty {
+                Self::record_repair_rejection(sess, *rid, reason.clone())?;
+            }
+            sess.last_repair = None;
+            return Ok(());
         }
-        result
+        if result.is_err() {
+            sess.restore(post_checkpoint);
+            if let Ok(all) = adaptive::parse_store_json(&store_before) {
+                self.store.replace_all(all);
+            }
+            return result;
+        }
+        if !non_empty.is_empty() {
+            sess.last_repair = Some(LastRepairSnapshot {
+                checkpoint: post_checkpoint,
+                store_json: store_before,
+                docs: doc_sources,
+                answers: non_empty,
+            });
+        }
+        Ok(())
+    }
+
+    fn record_repair_rejection(sess: &mut Session, rid: u64, reason: String) -> Result<()> {
+        let rep = sess
+            .repairs
+            .get_mut(&rid)
+            .ok_or_else(|| Error::Session(format!("unknown or already answered repair id {rid}")))?;
+        rep.invalid_answers += 1;
+        rep.previous_error = Some(reason);
+        if rep.invalid_answers >= 2 {
+            let doc = rep.doc.unwrap_or(ROOT);
+            let key = rep.key.clone();
+            sess.repairs.shift_remove(&rid);
+            sess.declined.insert(format!("{doc}|{key}"));
+        }
+        Ok(())
+    }
+
+    /// Roll back repairs from the most recent `repair()` batch that failed an external Python validator.
+    pub(crate) fn reject_repairs_with(
+        &self,
+        sess: &mut Session,
+        rejections: &[(u64, String)],
+        rerun: &mut dyn FnMut(&Plan<S>, &mut Session, u64, &str) -> Result<()>,
+    ) -> Result<()> {
+        if rejections.is_empty() {
+            return Ok(());
+        }
+        let Some(snap) = sess.last_repair.take() else {
+            return Err(Error::Session("no recent repair batch available to reject".into()));
+        };
+        let rejected_ids: HashSet<u64> = rejections.iter().map(|(id, _)| *id).collect();
+        let kept: Vec<(u64, IndexMap<String, String>)> = snap
+            .answers
+            .into_iter()
+            .filter(|(rid, _)| !rejected_ids.contains(rid))
+            .collect();
+        sess.restore(snap.checkpoint);
+        if let Ok(all) = adaptive::parse_store_json(&snap.store_json) {
+            self.store.replace_all(all);
+        }
+        if !kept.is_empty() {
+            let _ = self.begin_repairs(sess, &kept)?;
+        }
+        for (d, src) in &snap.docs {
+            rerun(self, sess, *d, src)?;
+            if let Some(rec) = sess.docs.get_mut(d) {
+                rec.source = Some(src.clone());
+            }
+        }
+        for (rid, reason) in rejections {
+            if sess.repairs.contains_key(rid) {
+                Self::record_repair_rejection(sess, *rid, reason.clone())?;
+            }
+        }
+        Ok(())
     }
 
     fn run<D: Dom<Sel = S>>(
@@ -2316,6 +2449,21 @@ impl<'a, D: Dom> Eval<'a, D> {
                     Val::V(Value::List(parts.into_iter().map(Value::Str).collect()))
                 }
             },
+            COp::Comments { deep } => match self.first_node("comments", &cur)? {
+                None => null(),
+                Some(n) => {
+                    let parts = if self.dom.node_key(&n) == self.dom.node_key(&self.root) {
+                        self.dom.doc_comments(*deep)
+                    } else {
+                        self.dom.comments(&n, *deep)
+                    };
+                    Val::V(Value::List(parts.into_iter().map(Value::Str).collect()))
+                }
+            },
+            COp::Doctype => Val::V(match self.dom.doctype() {
+                Some(d) => Value::Str(d),
+                None => Value::Null,
+            }),
             COp::Table {
                 mode,
                 strip,

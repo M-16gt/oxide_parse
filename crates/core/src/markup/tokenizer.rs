@@ -145,6 +145,10 @@ impl<'a> Tokenizer<'a> {
         }
     }
 
+    pub fn pos(&self) -> usize {
+        self.pos
+    }
+
     pub fn next_token(&mut self) -> Option<Token<'a>> {
         loop {
             let b = self.src.as_bytes();
@@ -456,6 +460,217 @@ pub fn find_attr<'a>(raw: &'a str, key: &str) -> Option<&'a str> {
     attrs(raw)
         .find(|(n, _)| n.eq_ignore_ascii_case(key))
         .map(|(_, v)| v.unwrap_or(""))
+}
+
+/// Parse a `<!DOCTYPE ...>` declaration outside raw-text / comment blocks into `"name"`,
+/// `"name PUBLIC \"...\" \"...\""`, or `"name SYSTEM \"...\""` matching html5ever's doctype fields.
+pub fn extract_doctype(src: &str) -> Option<String> {
+    let mut tok = Tokenizer::new(src);
+    loop {
+        let b = src.as_bytes();
+        let len = b.len();
+        if tok.pos >= len {
+            return None;
+        }
+        if b[tok.pos] == b'<' && tok.pos + 1 < len {
+            let c = b[tok.pos + 1];
+            if c == b'!' {
+                let p = tok.pos;
+                if b.len() >= p + 9 && b[p..p + 9].eq_ignore_ascii_case(b"<!doctype") {
+                    let end = memchr(b'>', &b[p..]).map(|o| p + o).unwrap_or(len);
+                    let body = src[p + 9..end].trim();
+                    let mut parts = body.split_whitespace();
+                    let name = parts.next().unwrap_or("").to_ascii_lowercase();
+                    if name.is_empty() {
+                        return Some(String::new());
+                    }
+                    let rest = body[body.find(|ch: char| ch.is_ascii_whitespace()).unwrap_or(body.len())..].trim();
+                    if let Some((pub_id, sys_id)) = parse_doctype_ids(rest) {
+                        if !pub_id.is_empty() {
+                            return Some(format!("{name} PUBLIC \"{pub_id}\" \"{sys_id}\""));
+                        }
+                        if !sys_id.is_empty() {
+                            return Some(format!("{name} SYSTEM \"{sys_id}\""));
+                        }
+                    }
+                    return Some(name);
+                }
+                tok.skip_declaration();
+                continue;
+            }
+            if c == b'?' {
+                tok.skip_declaration();
+                continue;
+            }
+        }
+        match tok.next_token()? {
+            Token::Start { .. } | Token::End { .. } => return None,
+            Token::Text { text, .. } => {
+                if !text.trim().is_empty() {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+fn parse_doctype_ids(rest: &str) -> Option<(String, String)> {
+    let b = rest.as_bytes();
+    if b.len() >= 6 && b[..6].eq_ignore_ascii_case(b"public") {
+        let after = rest[6..].trim_start();
+        let (pub_id, rem) = parse_doctype_quoted(after)?;
+        let sys_id = parse_doctype_quoted(rem.trim_start()).map(|(s, _)| s).unwrap_or_default();
+        return Some((pub_id, sys_id));
+    }
+    if b.len() >= 6 && b[..6].eq_ignore_ascii_case(b"system") {
+        let after = rest[6..].trim_start();
+        let (sys_id, _) = parse_doctype_quoted(after)?;
+        return Some((String::new(), sys_id));
+    }
+    None
+}
+
+fn parse_doctype_quoted(s: &str) -> Option<(String, &str)> {
+    let q = *s.as_bytes().first()?;
+    if q != b'"' && q != b'\'' {
+        return None;
+    }
+    let inner = &s[1..];
+    let end = inner.find(q as char)?;
+    Some((inner[..end].to_string(), &inner[end + 1..]))
+}
+
+/// Collect all `(byte_pos, comment_body)` pairs across `src`, honoring raw-text elements, script escape states,
+/// and abrupt HTML5 comments (`<!-->`, `<!--->`). Never runs during normal parsing.
+pub fn collect_comment_spans<'a>(src: &'a str, xml_mode: bool) -> Vec<(usize, &'a str)> {
+    let mut tok = if xml_mode { Tokenizer::new_xml(src) } else { Tokenizer::new(src) };
+    let mut out: Vec<(usize, &'a str)> = Vec::new();
+    let b = src.as_bytes();
+    let len = b.len();
+    loop {
+        if tok.pos >= len {
+            break;
+        }
+        if !xml_mode {
+            if let Some(name) = tok.raw_until.take() {
+                let end = find_end_tag(b, tok.pos, name.as_bytes());
+                if end > tok.pos {
+                    tok.pos = end;
+                }
+                continue;
+            }
+        }
+        if b[tok.pos] == b'<' && tok.pos + 1 < len {
+            let p = tok.pos;
+            let c = b[p + 1];
+            if b[p..].starts_with(b"<!--") {
+                let rest = &b[p + 4..];
+                let body: &'a str = if rest.starts_with(b">") {
+                    tok.pos = p + 5;
+                    ""
+                } else if rest.starts_with(b"->") {
+                    tok.pos = p + 6;
+                    ""
+                } else {
+                    match memmem::find(rest, b"-->") {
+                        Some(o) => {
+                            tok.pos = p + 4 + o + 3;
+                            &src[p + 4..p + 4 + o]
+                        }
+                        None => {
+                            tok.pos = len;
+                            &src[p + 4..]
+                        }
+                    }
+                };
+                out.push((p, body));
+                continue;
+            }
+            if (c == b'!' && !(xml_mode && b[p..].starts_with(b"<![CDATA["))) || c == b'?' {
+                tok.skip_declaration();
+                continue;
+            }
+        }
+        if tok.next_token().is_none() {
+            break;
+        }
+    }
+    out
+}
+
+/// Collect comment bodies from a markup slice (optionally stopping when `stop_tag` closes depth 0).
+pub fn scan_comments_in(src: &str, xml_mode: bool, deep: bool, stop_tag: Option<&str>) -> Vec<String> {
+    let mut tok = if xml_mode { Tokenizer::new_xml(src) } else { Tokenizer::new(src) };
+    let mut out: Vec<String> = Vec::new();
+    let mut depth = 0usize;
+    let b = src.as_bytes();
+    let len = b.len();
+    loop {
+        if tok.pos >= len {
+            break;
+        }
+        if !xml_mode {
+            if let Some(name) = tok.raw_until.take() {
+                let end = find_end_tag(b, tok.pos, name.as_bytes());
+                if end > tok.pos {
+                    tok.pos = end;
+                }
+                continue;
+            }
+        }
+        if b[tok.pos] == b'<' && tok.pos + 1 < len {
+            let p = tok.pos;
+            let c = b[p + 1];
+            if b[p..].starts_with(b"<!--") {
+                let rest = &b[p + 4..];
+                let body = if rest.starts_with(b">") {
+                    tok.pos = p + 5;
+                    ""
+                } else if rest.starts_with(b"->") {
+                    tok.pos = p + 6;
+                    ""
+                } else {
+                    match memmem::find(rest, b"-->") {
+                        Some(o) => {
+                            tok.pos = p + 4 + o + 3;
+                            &src[p + 4..p + 4 + o]
+                        }
+                        None => {
+                            tok.pos = len;
+                            &src[p + 4..]
+                        }
+                    }
+                };
+                if deep || depth == 0 {
+                    out.push(body.to_string());
+                }
+                continue;
+            }
+            if (c == b'!' && !(xml_mode && b[p..].starts_with(b"<![CDATA["))) || c == b'?' {
+                tok.skip_declaration();
+                continue;
+            }
+        }
+        match tok.next_token() {
+            None => break,
+            Some(Token::Start { name, self_closing, .. }) => {
+                if !self_closing && (xml_mode || !super::events::is_void(name)) {
+                    depth += 1;
+                }
+            }
+            Some(Token::End { name }) => {
+                if depth == 0 {
+                    if stop_tag.map_or(false, |s| name.eq_ignore_ascii_case(s)) {
+                        break;
+                    }
+                } else {
+                    depth -= 1;
+                }
+            }
+            Some(Token::Text { .. }) => {}
+        }
+    }
+    out
 }
 
 #[cfg(test)]

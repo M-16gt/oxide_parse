@@ -1,9 +1,10 @@
 //! XPath 1.0 lexer + parser (the subset that makes sense for HTML scraping).
 //!
 //! Supported: absolute/relative paths, `//`, `.`/`..`, `@attr`, axes `child descendant
-//! descendant-or-self parent ancestor ancestor-or-self self following-sibling preceding-sibling attribute`,
-//! node tests `name * text() node()`, predicates, `| and or = != < <= > >= + - * div mod`, function calls.
-//! `@attr` and `text()` steps are only allowed as the *last* step of a path (they yield strings).
+//! descendant-or-self parent ancestor ancestor-or-self self following following-sibling
+//! preceding preceding-sibling attribute namespace`,
+//! node tests `name * text() comment() node()`, predicates, `| and or = != < <= > >= + - * div mod`, function calls.
+//! `@attr`, `text()`, `comment()`, and `namespace::*` steps are only allowed as the *last* step of a path.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Axis {
@@ -14,9 +15,12 @@ pub enum Axis {
     Ancestor,
     AncestorOrSelf,
     SelfAxis,
+    Following,
     FollowingSibling,
+    Preceding,
     PrecedingSibling,
     Attribute,
+    Namespace,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -24,6 +28,7 @@ pub enum Test {
     Name(String),
     Any,
     Text,
+    Comment,
     Node,
     Never,
 }
@@ -38,7 +43,7 @@ pub struct Step {
 impl Step {
     /// Steps that produce strings instead of elements.
     pub fn is_terminal(&self) -> bool {
-        self.axis == Axis::Attribute || self.test == Test::Text
+        self.axis == Axis::Attribute || matches!(self.test, Test::Text | Test::Comment)
     }
 }
 
@@ -319,10 +324,12 @@ fn axis_from(name: &str) -> Result<Axis, String> {
         "ancestor" => Axis::Ancestor,
         "ancestor-or-self" => Axis::AncestorOrSelf,
         "self" => Axis::SelfAxis,
+        "following" => Axis::Following,
         "following-sibling" => Axis::FollowingSibling,
+        "preceding" => Axis::Preceding,
         "preceding-sibling" => Axis::PrecedingSibling,
         "attribute" => Axis::Attribute,
-        "following" | "preceding" | "namespace" => return Err(format!("axis `{name}` is not supported")),
+        "namespace" => Axis::Namespace,
         other => return Err(format!("unknown axis `{other}`")),
     })
 }
@@ -605,6 +612,7 @@ impl Parser {
                     self.expect(Tok::RParen)?;
                     match n.as_str() {
                         "text" => Test::Text,
+                        "comment" => Test::Comment,
                         "node" => Test::Node,
                         _ => Test::Never,
                     }
@@ -636,16 +644,28 @@ fn make_path(start: Start, steps: Vec<Step>) -> Result<Expr, String> {
     for (i, s) in steps.iter().enumerate() {
         if s.is_terminal() {
             if i != last {
-                return Err("`@attr` and `text()` steps are only supported as the last step of a path".into());
+                return Err("`@attr`, `text()`, and `comment()` steps are only supported as the last step of a path".into());
             }
             if !s.preds.is_empty() {
-                return Err("predicates on `@attr` / `text()` steps are not supported".into());
+                return Err("predicates on `@attr` / `text()` / `comment()` steps are not supported".into());
             }
             if s.axis == Axis::Attribute && !matches!(s.test, Test::Name(_) | Test::Any) {
                 return Err("attribute axis needs a name or `*`".into());
             }
-            if s.test == Test::Text && !matches!(s.axis, Axis::Child | Axis::Descendant | Axis::DescendantOrSelf) {
-                return Err("text() is only supported on the child/descendant axes".into());
+            if matches!(s.test, Test::Text | Test::Comment)
+                && !matches!(
+                    s.axis,
+                    Axis::Child
+                        | Axis::Descendant
+                        | Axis::DescendantOrSelf
+                        | Axis::Following
+                        | Axis::FollowingSibling
+                        | Axis::Preceding
+                        | Axis::PrecedingSibling
+                        | Axis::SelfAxis
+                )
+            {
+                return Err("text()/comment() is not supported on attribute/parent/ancestor/namespace axes".into());
             }
         }
     }

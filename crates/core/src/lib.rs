@@ -41,7 +41,7 @@ pub use markup::distill::{distill, distill_container, DistillOptions};
 
 pub use adaptive::{AdaptiveMiss, FileStore, MemoryStore, Store};
 pub use dom::{Dom, Walk};
-pub use engine::{available, compile, compile_with, Detailed, Engine, EngineInfo};
+pub use engine::{available, compile, compile_with, compile_with_options, Detailed, Engine, EngineInfo};
 pub use error::{Error, ErrorInfo, Result};
 pub use indexmap::IndexMap;
 pub use exec::{RepairRequest, Request, Session};

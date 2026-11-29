@@ -23,12 +23,14 @@ pub struct Node<'a> {
 
 pub struct Doc<'a> {
     pub nodes: Vec<Node<'a>>,
+    pub src: &'a str,
+    pub xml_mode: bool,
 }
 
 impl<'a> Doc<'a> {
     /// Node 0 is the virtual document node.
     pub fn parse(src: &'a str) -> Self {
-        let mut doc = Doc { nodes: Vec::with_capacity(src.len() / 24 + 8) };
+        let mut doc = Doc { nodes: Vec::with_capacity(src.len() / 24 + 8), src, xml_mode: false };
         doc.nodes.push(Node { kind: Kind::Document, parent: NIL, first_child: NIL, last_child: NIL, next: NIL, prev: NIL });
         let mut cur = 0u32;
         for ev in Events::new(src) {
@@ -50,7 +52,7 @@ impl<'a> Doc<'a> {
 
     /// Parse XML without HTML void-element or raw-text `<title>`/`<link>` quirks; honors `<tag/>` and CDATA.
     pub fn parse_xml(src: &'a str) -> Self {
-        let mut doc = Doc { nodes: Vec::with_capacity(src.len() / 24 + 8) };
+        let mut doc = Doc { nodes: Vec::with_capacity(src.len() / 24 + 8), src, xml_mode: true };
         doc.nodes.push(Node { kind: Kind::Document, parent: NIL, first_child: NIL, last_child: NIL, next: NIL, prev: NIL });
         let mut cur = 0u32;
         let mut tok = Tokenizer::new_xml(src);
