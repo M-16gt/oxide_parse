@@ -66,7 +66,7 @@ jobs:
         shell: bash
         run: |
           python -m pip install --only-binary=:all: --no-deps dist/*.whl
-          python -m pip install "oxide-parse[test,yaml,toml]"
+          python -m pip install --only-binary=lxml "oxide-parse[test,yaml,toml]"
           python -m pytest tests -q --tb=short
       - name: Test installed musllinux wheel in Alpine
         if: matrix.kind == 'musl'
@@ -100,7 +100,7 @@ jobs:
         shell: bash
         run: |
           sdists=(dist/*.tar.gz)
-          python -m pip install "${sdists[0]}[test,yaml,toml]"
+          python -m pip install --only-binary=lxml "${sdists[0]}[test,yaml,toml]"
           python -m pytest tests -q --tb=short
       - uses: actions/upload-artifact@v4
         with:
@@ -127,7 +127,7 @@ jobs:
         shell: bash
         run: |
           python -m pip install --no-deps dist/*.whl
-          python -m pip install "oxide-parse[test,yaml,toml]"
+          python -m pip install --only-binary=lxml "oxide-parse[test,yaml,toml]"
           python -m pytest tests -q --tb=short
 
   publish:

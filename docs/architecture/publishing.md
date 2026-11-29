@@ -33,8 +33,8 @@ Update the version in `pyproject.toml`, `python/oxide_parse/__init__.py`, Cargo 
 
 ```powershell
 git push origin main
-git tag v9.1.1
-git push origin v9.1.1
+git tag v9.1.2
+git push origin v9.1.2
 ```
 
 Publishing runs after all platform builds and test jobs pass.

@@ -1,5 +1,11 @@
 # Changelog
 
+## 9.1.2
+
+- Extends XPath and CSS selector support and improves HTML parsing conformance across engines.
+- Adds strict automatic engine fallback and reports fallback diagnostics through the Python API and CLI.
+- Improves adaptive relocation and validates repaired values before accepting selector changes.
+
 ## 9.1.1
 
 - Reduces overhead in HTML event processing and CSS matching in the `lite` and `stream` engines.

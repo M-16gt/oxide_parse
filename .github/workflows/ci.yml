@@ -38,7 +38,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: pip install maturin pytest pyyaml lxml
+      - run: pip install --only-binary=lxml maturin pytest pyyaml lxml
       - name: IR JSON Schema is up to date
         run: python scripts/gen_ir_schema.py --check
       - run: python -m pip install ".[toml]"
