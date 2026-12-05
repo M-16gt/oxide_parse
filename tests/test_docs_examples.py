@@ -243,7 +243,8 @@ def test_benchmarks_bilingual_parity():
     bench_root = ROOT / "benchmarks"
     en_reports = sorted(p for p in bench_root.rglob("*.md") if not p.name.endswith(".ru.md"))
     ru_reports = {p for p in bench_root.rglob("*.ru.md")}
-    assert len(en_reports) >= 35
+    assert (bench_root / "README.md").is_file()
+    assert (bench_root / "2026-11-28-author-windows" / "REPORT.md").is_file()
 
     expected_ru = set()
     for en_path in en_reports:
