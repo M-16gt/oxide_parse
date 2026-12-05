@@ -248,30 +248,30 @@ One warmup run, randomized order per round, GC run before timing, and all output
 
 OS background load, thermals, and CPU clocks were not pinned. `--quick` checks functionality on smaller catalogs.
 
-## Дополнительные замеры новых API
+## Additional Benchmarks for New APIs
 
-Медиана и IQR в мс. 21 замер на вариант, случайный порядок вариантов внутри раунда и проверка одинакового результата после каждого замера. Планы скомпилированы заранее. HTTP-ответы в тесте пагинации подаются из памяти.
+Median and IQR in ms. 21 runs per variant, randomized order within each round, and output parity verified after every run. Plans are precompiled. Pagination HTTP responses are served from memory.
 
-| Вход и операция | Вариант | Медиана | IQR |
+| Input and Operation | Variant | Median | IQR |
 |---|---|---:|---:|
-| 1000 HTML-элементов внутри JSON | parse_html | 1.225 | 0.280 |
-| 1000 HTML-элементов внутри JSON | Два плана JSON и HTML (auto) | 1.237 | 0.455 |
-| HTML → JSON, 30 страниц по 100 элементов, Link | follow(format="json") + paginate | 10.229 | 3.480 |
-| HTML → JSON, 30 страниц по 100 элементов, Link | Отдельные HTML- и JSON-планы | 10.928 | 3.681 |
-| 1000 элементов, HTML Windows-1251 | Автоопределение по meta charset | 0.787 | 0.117 |
-| 1000 элементов, HTML Windows-1251 | Явный encoding="cp1251" | 0.743 | 0.129 |
-| 1000 элементов, HTML Windows-1251 | Декодирование в Python перед extract | 0.735 | 0.099 |
+| 1000 HTML elements inside JSON | parse_html | 1.225 | 0.280 |
+| 1000 HTML elements inside JSON | Two JSON and HTML plans (auto) | 1.237 | 0.455 |
+| HTML -> JSON, 30 pages x 100 items, Link | follow(format="json") + paginate | 10.229 | 3.480 |
+| HTML -> JSON, 30 pages x 100 items, Link | Separate HTML and JSON plans | 10.928 | 3.681 |
+| 1000 elements, Windows-1251 HTML | Auto-detection via meta charset | 0.787 | 0.117 |
+| 1000 elements, Windows-1251 HTML | Explicit encoding="cp1251" | 0.743 | 0.129 |
+| 1000 elements, Windows-1251 HTML | Python decoding before extract | 0.735 | 0.099 |
 
-Новые API дают тот же результат, что и явная обвязка на этих входах. Разницы между медианами меньше межквартильного разброса.
+The new APIs produce the same result as the explicit wrapper on these inputs. Differences between medians are smaller than the interquartile range.
 
-## Проверка корректности
+## Correctness Verification
 
-- 24 новых теста по кейсам прошли.
-- Общий Python-прогон с установленным Crawl4AI 0.9.6: 1366 passed, 110 skipped, 13 xfailed. Живой Gemini-тест исключён из этого прогона.
-- Rust: 116 тестов, включая doctest. Отдельные сборки engine-scraper, engine-lite и fast прошли.
-- 15 групп, 26 вариантов нагрузки и 196 серий основного набора завершились с проверкой результатов.
+- 24 new case tests passed.
+- Full Python suite with Crawl4AI 0.9.6 installed: 1366 passed, 110 skipped, 13 xfailed. The live Gemini test was excluded from this run.
+- Rust: 116 tests including doctests. Separate `engine-scraper`, `engine-lite`, and `fast` builds passed.
+- 15 groups, 26 workload variants, and 196 series of the main suite completed with output validation.
 
-Основной набор воспроизводится на релизном колесе со всеми движками командой:
+The main suite is reproduced on the release wheel with all engines using:
 
 ```sh
 python -u benches/suite_v7/run_all_benchmarks.py --full --cooldown 2 --output benchmarks/local_run

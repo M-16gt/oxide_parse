@@ -4,6 +4,8 @@
 [![CI](https://github.com/M-16gt/oxide_parse/actions/workflows/ci.yml/badge.svg)](https://github.com/M-16gt/oxide_parse/actions/workflows/ci.yml)
 [![MIT license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
+English | [Russian](README.ru.md)
+
 Declarative HTML and JSON extraction engine in Rust with a Python API: you describe a schema with `T`, compile it to a JSON-serializable IR, and run it in a single streaming pass or over a DOM.
 
 Three things that set it apart:
@@ -139,7 +141,7 @@ The author runs Criterion on Windows against saved HTML pages and synthetic cata
 | Guides | [Quickstart](docs/guide/01_quickstart.md) · [DSL Cheatsheet](docs/guide/02_dsl_cheatsheet.md) · [Choosing Engine](docs/guide/03_choosing_engine.md) · [HTML + JSON](docs/guide/04_hybrid_html_json.md) · [Adaptive & Repair](docs/guide/05_adaptive_and_repair.md) · [Follow & Pagination](docs/guide/06_follow_and_crawling.md) · [RAG & Migration](docs/guide/07_llm_rag_markdown.md) |
 | AI prompts | [Generate Schema](docs/ai/prompt_generate_schema.md) · [Migrate Parser](docs/ai/prompt_migrate.md) · [Self-Healing Repair](docs/ai/prompt_self_healing.md) |
 | Reference | [Python API](docs/reference/python_api.md) · [IR Specification](docs/reference/ir_spec.md) · [CSS & XPath](docs/reference/selectors_and_xpath.md) · [CLI](docs/reference/cli.md) |
-| Core & tests | [Architecture](docs/architecture/overview.md) · [Conformance](docs/architecture/conformance.md) · [Benchmarks](docs/architecture/benchmarks.md) · [Publishing](docs/architecture/publishing.md) · [CHANGELOG](CHANGELOG.md) |
+| Core & tests | [Architecture](docs/architecture/overview.md) · [Conformance](docs/architecture/conformance.md) · [Benchmarks](docs/architecture/benchmarks.md) · [Publishing](docs/architecture/publishing.md) · [Commit Standard](docs/architecture/commit_standard.md) · [Contributing](CONTRIBUTING.md) · [CHANGELOG](CHANGELOG.md) |
 | LLM indexes | [llms.txt](llms.txt) · [llms-full.txt](llms-full.txt) · [CLAUDE.md](CLAUDE.md) |
 
 Report bugs in [GitHub Issues](https://github.com/M-16gt/oxide_parse/issues). Use the [security policy](SECURITY.md) to report vulnerabilities privately.

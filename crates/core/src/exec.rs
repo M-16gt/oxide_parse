@@ -3,14 +3,60 @@
 //! response back with [`Plan::resume_dom`] (a small state machine; sync and async drivers are trivial).
 use crate::adaptive::{self, AdaptiveMiss};
 use crate::dom::{Dom, Walk};
-use crate::error::{fmt_path, Error, ErrorInfo, Result};
+use crate::error::{Error, ErrorInfo, Result};
 use crate::ir::OnError;
 use crate::plan::{CExpr, COp, JsonSeg, Plan};
 use crate::value::Value;
 use crate::xpath::{self, XValue};
 use indexmap::IndexMap;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt::Write;
 use std::rc::Rc;
+
+#[derive(Clone)]
+enum PathSeg<'a> {
+    Key(&'a str),
+    Idx(usize),
+    Owned(String),
+}
+
+impl<'a> PathSeg<'a> {
+    fn to_string_seg(&self) -> String {
+        match self {
+            PathSeg::Key(k) => (*k).to_string(),
+            PathSeg::Idx(i) => format!("[{i}]"),
+            PathSeg::Owned(s) => s.clone(),
+        }
+    }
+}
+
+fn fmt_path_segs(segs: &[PathSeg<'_>]) -> String {
+    let mut s = String::from("$");
+    for g in segs {
+        match g {
+            PathSeg::Idx(i) => {
+                let _ = write!(s, "[{i}]");
+            }
+            PathSeg::Key(k) => {
+                if k.starts_with('[') {
+                    s.push_str(k);
+                } else {
+                    s.push('.');
+                    s.push_str(k);
+                }
+            }
+            PathSeg::Owned(o) => {
+                if o.starts_with('[') {
+                    s.push_str(o);
+                } else {
+                    s.push('.');
+                    s.push_str(o);
+                }
+            }
+        }
+    }
+    s
+}
 
 /// The document id of the root document in a [`Session`] (sub-documents use the id of the request that fetched them).
 const ROOT: u64 = u64::MAX;
@@ -1046,13 +1092,13 @@ impl<S: Send + Sync> Plan<S> {
         Ok(())
     }
 
-    fn run<D: Dom<Sel = S>>(
-        &self,
+    fn run<'r, D: Dom<Sel = S>>(
+        &'r self,
         which: &DocKind,
-        dom: &D,
-        meta: &Value,
+        dom: &'r D,
+        meta: &'r Value,
         next_id: &mut u64,
-        overrides: &HashMap<String, (String, S)>,
+        overrides: &'r HashMap<String, (String, S)>,
     ) -> Result<RunOut> {
         let mut ev = Eval {
             plan: self,
@@ -1088,7 +1134,7 @@ impl<S: Send + Sync> Plan<S> {
                 seen_before,
                 path,
             } => {
-                ev.path = path.clone();
+                ev.path = path.iter().cloned().map(PathSeg::Owned).collect();
                 ev.step_paginate(
                     *pager,
                     acc_before.clone(),
@@ -1122,12 +1168,12 @@ pub(crate) type JsonCache = Option<(String, Rc<serde_json::Value>)>;
 
 impl<S: Send + Sync> Plan<S> {
     /// Run value-only operations on an already computed value (used by the stream engine).
-    pub(crate) fn run_tail<D: Dom<Sel = S>>(
-        &self,
-        dom: &D,
-        ops: &[COp],
+    pub(crate) fn run_tail<'r, D: Dom<Sel = S>>(
+        &'r self,
+        dom: &'r D,
+        ops: &'r [COp],
         v: Value,
-        meta: &Value,
+        meta: &'r Value,
         idx: Option<usize>,
         path: Vec<String>,
         base_href: Option<&str>,
@@ -1140,7 +1186,7 @@ impl<S: Send + Sync> Plan<S> {
             meta,
             overrides: &no_overrides,
             root: dom.root(),
-            path,
+            path: path.into_iter().map(PathSeg::Owned).collect(),
             reqs: Vec::new(),
             next_id: 0,
             pending: Vec::new(),
@@ -1378,7 +1424,7 @@ struct Eval<'a, D: Dom> {
     /// selectors given by repairs (`key -> (css, compiled)`): they replace the compiled selector of an `adaptive` key
     overrides: &'a HashMap<String, (String, D::Sel)>,
     root: D::Node,
-    path: Vec<String>,
+    path: Vec<PathSeg<'a>>,
     reqs: Vec<Request>,
     next_id: u64,
     pending: Vec<PendingFp>,
@@ -1627,7 +1673,7 @@ type Nd<D> = <D as Dom>::Node;
 impl<'a, D: Dom> Eval<'a, D> {
     fn err<T>(&self, op: &str, msg: impl Into<String>) -> Result<T> {
         Err(Error::Exec {
-            path: fmt_path(&self.path),
+            path: fmt_path_segs(&self.path),
             msg: format!("{op}: {}", msg.into()),
         })
     }
@@ -1640,13 +1686,13 @@ impl<'a, D: Dom> Eval<'a, D> {
         }
     }
 
-    fn eval(&mut self, e: &CExpr, ctx: &Val<Nd<D>>, idx: Option<usize>) -> Result<Val<Nd<D>>> {
+    fn eval(&mut self, e: &'a CExpr, ctx: &Val<Nd<D>>, idx: Option<usize>) -> Result<Val<Nd<D>>> {
         match e {
             CExpr::Lit(v) => Ok(Val::V(v.clone())),
             CExpr::Object(fs) => {
                 let mut m = IndexMap::with_capacity(fs.len());
                 for (k, fe) in fs {
-                    self.path.push(k.clone());
+                    self.path.push(PathSeg::Key(k.as_str()));
                     let v = self.eval(fe, ctx, idx)?;
                     m.insert(k.clone(), self.finalize(v));
                     self.path.pop();
@@ -1656,7 +1702,7 @@ impl<'a, D: Dom> Eval<'a, D> {
             CExpr::List(es) => {
                 let mut l = Vec::with_capacity(es.len());
                 for (i, fe) in es.iter().enumerate() {
-                    self.path.push(format!("[{i}]"));
+                    self.path.push(PathSeg::Idx(i));
                     let v = self.eval(fe, ctx, idx)?;
                     l.push(self.finalize(v));
                     self.path.pop();
@@ -1677,7 +1723,7 @@ impl<'a, D: Dom> Eval<'a, D> {
                 if self.is_missing(&cur) {
                     // the pipeline produced nothing: do not let it teach the adaptive store anything
                     self.pending.truncate(mark);
-                } else {
+                } else if !self.pending.is_empty() {
                     self.record_samples(ops, &cur);
                 }
                 Ok(cur)
@@ -1687,7 +1733,7 @@ impl<'a, D: Dom> Eval<'a, D> {
 
     fn run_ops(
         &mut self,
-        ops: &[COp],
+        ops: &'a [COp],
         mut cur: Val<Nd<D>>,
         ctx: &Val<Nd<D>>,
         idx: Option<usize>,
@@ -1695,37 +1741,85 @@ impl<'a, D: Dom> Eval<'a, D> {
         let mark = self.pending.len();
         let mut i = 0usize;
         while i < ops.len() {
-            if let Some((body, mode)) = match ops.get(i + 1) {
-                Some(COp::Map(b)) => Some((b, OnError::Raise)),
-                Some(COp::MapSafe(b, m)) => Some((b, *m)),
-                _ => None,
-            } {
-                if let Some(target_res) = match &ops[i] {
-                    COp::ParseJson => Some(self.json_source(&cur)?.map(|doc| (doc, None))),
-                    COp::JsonPath(segs) => Some(self.json_source(&cur)?.map(|doc| (doc, Some(segs)))),
-                    _ => None,
-                } {
-                    cur = match target_res {
-                        None => null(),
-                        Some((doc, segs_opt)) => {
-                            let target = match segs_opt {
-                                None => Some(&*doc),
-                                Some(segs) => self.nav_json(&doc, segs)?,
+            if i + 1 < ops.len() {
+                if self.pending.is_empty() {
+                    enum Conversion {
+                        Float,
+                        Int,
+                        Strip,
+                    }
+                    let conversion = match ops.get(i + 1) {
+                        Some(COp::Float) => Some(Conversion::Float),
+                        Some(COp::Int) => Some(Conversion::Int),
+                        Some(COp::Strip) => Some(Conversion::Strip),
+                        _ => None,
+                    };
+                    if let Some(conversion) = conversion {
+                        let node = match &cur {
+                            Val::Node(n) if !self.dom.node_is_null(n) => Some(n),
+                            Val::Nodes(ns) => ns.first(),
+                            _ => None,
+                        };
+                        if let Some(n) = node {
+                            let convert = |s: &str| match conversion {
+                                Conversion::Float => parse_number(s)
+                                    .map(Value::Float)
+                                    .ok_or_else(|| ("float", format!("no number in {s:?}"))),
+                                Conversion::Int => parse_int(s).map(Value::Int).map_err(|m| ("int", m)),
+                                Conversion::Strip => Ok(Value::Str(s.trim().to_string())),
                             };
-                            match target {
-                                None => null(),
-                                Some(n) if n.is_null() => null(),
-                                Some(serde_json::Value::Array(arr)) => {
-                                    Val::V(Value::List(self.map_json_items(body, arr, mode)?))
+                            let result = match &ops[i] {
+                                COp::Text => Some(self.dom.with_text(n, |s| convert(s).map(Some))),
+                                COp::Attr(name) => {
+                                    Some(self.dom.with_attr(n, name, |s| s.map(convert).transpose()))
                                 }
-                                Some(other) => {
-                                    return self.err("map", format!("expected a collection, got {}", json_kind(other)))
+                                _ => None,
+                            };
+                            if let Some(result) = result {
+                                match result {
+                                    Ok(value) => {
+                                        cur = value.map_or_else(null, Val::V);
+                                        i += 2;
+                                        continue;
+                                    }
+                                    Err((op_name, message)) => return self.err(op_name, message),
                                 }
                             }
                         }
-                    };
-                    i += 2;
-                    continue;
+                    }
+                }
+                if let Some((body, mode)) = match ops.get(i + 1) {
+                    Some(COp::Map(b)) => Some((b, OnError::Raise)),
+                    Some(COp::MapSafe(b, m)) => Some((b, *m)),
+                    _ => None,
+                } {
+                    if let Some(target_res) = match &ops[i] {
+                        COp::ParseJson => Some(self.json_source(&cur)?.map(|doc| (doc, None))),
+                        COp::JsonPath(segs) => Some(self.json_source(&cur)?.map(|doc| (doc, Some(segs)))),
+                        _ => None,
+                    } {
+                        cur = match target_res {
+                            None => null(),
+                            Some((doc, segs_opt)) => {
+                                let target = match segs_opt {
+                                    None => Some(&*doc),
+                                    Some(segs) => self.nav_json(&doc, segs)?,
+                                };
+                                match target {
+                                    None => null(),
+                                    Some(n) if n.is_null() => null(),
+                                    Some(serde_json::Value::Array(arr)) => {
+                                        Val::V(Value::List(self.map_json_items(body, arr, mode)?))
+                                    }
+                                    Some(other) => {
+                                        return self.err("map", format!("expected a collection, got {}", json_kind(other)))
+                                    }
+                                }
+                            }
+                        };
+                        i += 2;
+                        continue;
+                    }
                 }
             }
             let op = &ops[i];
@@ -1771,14 +1865,14 @@ impl<'a, D: Dom> Eval<'a, D> {
 
     fn map_json_items(
         &mut self,
-        body: &CExpr,
+        body: &'a CExpr,
         items: &[serde_json::Value],
         mode: OnError,
     ) -> Result<Vec<Value>> {
         let mut out = Vec::with_capacity(items.len());
         for (i, it) in items.iter().enumerate() {
             let (plen, pmark, rmark) = (self.path.len(), self.pending.len(), self.reqs.len());
-            self.path.push(format!("[{i}]"));
+            self.path.push(PathSeg::Idx(i));
             match self.eval_json_item(body, it, Some(i)) {
                 Ok(r) => {
                     out.push(r);
@@ -1801,7 +1895,7 @@ impl<'a, D: Dom> Eval<'a, D> {
 
     fn eval_json_item(
         &mut self,
-        e: &CExpr,
+        e: &'a CExpr,
         item: &serde_json::Value,
         idx: Option<usize>,
     ) -> Result<Value> {
@@ -1810,7 +1904,7 @@ impl<'a, D: Dom> Eval<'a, D> {
             CExpr::Object(fs) => {
                 let mut m = IndexMap::with_capacity(fs.len());
                 for (k, fe) in fs {
-                    self.path.push(k.clone());
+                    self.path.push(PathSeg::Key(k.as_str()));
                     let v = self.eval_json_item(fe, item, idx)?;
                     m.insert(k.clone(), v);
                     self.path.pop();
@@ -1820,7 +1914,7 @@ impl<'a, D: Dom> Eval<'a, D> {
             CExpr::List(es) => {
                 let mut l = Vec::with_capacity(es.len());
                 for (i, fe) in es.iter().enumerate() {
-                    self.path.push(format!("[{i}]"));
+                    self.path.push(PathSeg::Idx(i));
                     let v = self.eval_json_item(fe, item, idx)?;
                     l.push(v);
                     self.path.pop();
@@ -2095,7 +2189,7 @@ impl<'a, D: Dom> Eval<'a, D> {
 
     fn map_items(
         &mut self,
-        body: &CExpr,
+        body: &'a CExpr,
         items: &[Val<Nd<D>>],
         mode: OnError,
     ) -> Result<Vec<Value>> {
@@ -2111,6 +2205,16 @@ impl<'a, D: Dom> Eval<'a, D> {
             (heads.iter().map(|h| &plan.sels[h.0]).collect(), heads.iter().map(|h| !h.1).collect())
         } else {
             (Vec::new(), Vec::new())
+        };
+        let template = match body {
+            CExpr::Object(fs) if items.len() >= 4 => {
+                let mut t = IndexMap::with_capacity(fs.len());
+                for (k, _) in fs {
+                    t.insert(k.clone(), Value::Null);
+                }
+                Some(t)
+            }
+            _ => None,
         };
         for (i, it) in items.iter().enumerate() {
             if self.groups_mode {
@@ -2136,10 +2240,35 @@ impl<'a, D: Dom> Eval<'a, D> {
                 }
             }
             let (plen, pmark, rmark) = (self.path.len(), self.pending.len(), self.reqs.len());
-            self.path.push(format!("[{i}]"));
-            match self.eval(body, it, Some(i)) {
-                Ok(r) => {
-                    out.push(self.finalize(r));
+            self.path.push(PathSeg::Idx(i));
+            let eval_res = if let (CExpr::Object(fs), Some(tpl)) = (body, &template) {
+                let mut m = tpl.clone();
+                let mut err = None;
+                for (fi, (k, fe)) in fs.iter().enumerate() {
+                    self.path.push(PathSeg::Key(k.as_str()));
+                    match self.eval(fe, it, Some(i)) {
+                        Ok(v) => {
+                            if let Some((_, slot)) = m.get_index_mut(fi) {
+                                *slot = self.finalize(v);
+                            }
+                            self.path.pop();
+                        }
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                match err {
+                    Some(e) => Err(e),
+                    None => Ok(Value::Map(m)),
+                }
+            } else {
+                self.eval(body, it, Some(i)).map(|r| self.finalize(r))
+            };
+            match eval_res {
+                Ok(v) => {
+                    out.push(v);
                     self.path.pop();
                 }
                 Err(Error::Exec { path, msg }) if mode != OnError::Raise => {
@@ -2217,7 +2346,7 @@ impl<'a, D: Dom> Eval<'a, D> {
     fn dedup_values(
         &mut self,
         values: Vec<Value>,
-        by: Option<&CExpr>,
+        by: Option<&'a CExpr>,
         keep_last: bool,
     ) -> Result<Vec<Value>> {
         let Some(expr) = by else {
@@ -2225,7 +2354,7 @@ impl<'a, D: Dom> Eval<'a, D> {
         };
         let mut keys: Vec<String> = Vec::with_capacity(values.len());
         for (i, v) in values.iter().enumerate() {
-            self.path.push(format!("[{i}]"));
+            self.path.push(PathSeg::Idx(i));
             let kv = self.eval(expr, &Val::V(v.clone()), Some(i))?;
             self.path.pop();
             let fin = self.finalize(kv);
@@ -2234,7 +2363,7 @@ impl<'a, D: Dom> Eval<'a, D> {
         Ok(crate::structured::dedup_with_keys(values, keys, keep_last))
     }
 
-    fn sub_value(&mut self, e: &CExpr, ctx: &Val<Nd<D>>, idx: Option<usize>) -> Result<Value> {
+    fn sub_value(&mut self, e: &'a CExpr, ctx: &Val<Nd<D>>, idx: Option<usize>) -> Result<Value> {
         let v = self.eval(e, ctx, idx)?;
         Ok(self.finalize(v))
     }
@@ -2243,7 +2372,7 @@ impl<'a, D: Dom> Eval<'a, D> {
 
     fn apply(
         &mut self,
-        op: &COp,
+        op: &'a COp,
         cur: Val<Nd<D>>,
         ctx: &Val<Nd<D>>,
         idx: Option<usize>,
@@ -2894,17 +3023,28 @@ impl<'a, D: Dom> Eval<'a, D> {
                     Val::V(Value::Map(m))
                 }
             },
-            COp::SelectFirst(i) => match self.select_into("css", &cur, *i, true)? {
-                Some(mut v) if !v.is_empty() => Val::Node(v.swap_remove(0)),
-                _ => null(),
+            COp::SelectFirst(i) => match &cur {
+                Val::Node(n) => match self.dom.select_first(n, &self.plan.sels[*i]) {
+                    Some(hit) => Val::Node(hit),
+                    None => null(),
+                },
+                _ => match self.select_into("css", &cur, *i, true)? {
+                    Some(mut v) if !v.is_empty() => Val::Node(v.swap_remove(0)),
+                    _ => null(),
+                },
             },
-            COp::SelectExists(i) => {
-                let found = self
-                    .select_into("css", &cur, *i, true)?
-                    .map(|v| !v.is_empty())
-                    .unwrap_or(false);
-                Val::V(Value::Bool(found))
-            }
+            COp::SelectExists(i) => match &cur {
+                Val::Node(n) => Val::V(Value::Bool(
+                    self.dom.select_first(n, &self.plan.sels[*i]).is_some(),
+                )),
+                _ => {
+                    let found = self
+                        .select_into("css", &cur, *i, true)?
+                        .map(|v| !v.is_empty())
+                        .unwrap_or(false);
+                    Val::V(Value::Bool(found))
+                }
+            },
             COp::Parent => match &cur {
                 Val::Node(n) => self.dom.parent(n).map(Val::Node).unwrap_or_else(null),
                 Val::Nodes(ns) => {
@@ -3115,7 +3255,7 @@ impl<'a, D: Dom> Eval<'a, D> {
                     Some(items) => {
                         let mut keep = Vec::new();
                         for (i, it) in items.into_iter().enumerate() {
-                            self.path.push(format!("[{i}]"));
+                            self.path.push(PathSeg::Idx(i));
                             let r = self.eval(pred, &it, Some(i))?;
                             self.path.pop();
                             if self.is_truthy(&r) {
@@ -3470,7 +3610,7 @@ impl<'a, D: Dom> Eval<'a, D> {
 
     fn finish_paginate(
         &mut self,
-        post: &[COp],
+        post: &'a [COp],
         mut combined: Vec<Value>,
         max_items: Option<usize>,
         ctx: &Val<Nd<D>>,
@@ -3614,7 +3754,7 @@ impl<'a, D: Dom> Eval<'a, D> {
                 acc: combined,
                 pages: pages_now,
                 seen,
-                path: self.path.clone(),
+                path: self.path.iter().map(PathSeg::to_string_seg).collect(),
             },
             origin: ROOT,
         });

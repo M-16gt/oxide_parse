@@ -16,20 +16,35 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List
 
-from competitors import SKIPPED, detect_libraries
-import suite_scenarios as sc
+try:
+    from competitors import SKIPPED, detect_libraries
+    import suite_scenarios as sc
+except ImportError:
+    from benches.suite_v7.competitors import SKIPPED, detect_libraries
+    from benches.suite_v7 import suite_scenarios as sc
 
 
-def format_markdown_report(meta: Dict[str, Any], sections: List[Dict[str, Any]]) -> str:
+def format_markdown_report(meta: Dict[str, Any], sections: List[Dict[str, Any]], lang: str = "en") -> str:
+    ru = lang == "ru"
     lines: List[str] = []
-    lines.append(f"# `oxide_parse` Full Benchmark Report — {meta['started_utc'][:10]}")
-    lines.append("")
-    lines.append("## Environment & Library Versions")
-    lines.append(f"- **OS / Platform:** `{meta['platform']}`")
-    lines.append(f"- **CPU / Cores:** `{meta['processor']}` ({meta['cpu_count']} logical cores)")
-    lines.append(f"- **Python:** `{meta['python']}`")
-    lines.append(f"- **Run parameters:** `repeat={meta['repeat']}`, `cooldown={meta['cooldown_sec']}s`")
-    lines.append("- **Detected libraries:**")
+    if ru:
+        lines.append(f"# Полный отчёт бенчмарков `oxide_parse` — {meta['started_utc'][:10]}")
+        lines.append("")
+        lines.append("## Окружение и версии библиотек")
+        lines.append(f"- **ОС / Платформа:** `{meta['platform']}`")
+        lines.append(f"- **Процессор / Ядра:** `{meta['processor']}` ({meta['cpu_count']} лог. ядер)")
+        lines.append(f"- **Python:** `{meta['python']}`")
+        lines.append(f"- **Параметры прогона:** `repeat={meta['repeat']}`, `cooldown={meta['cooldown_sec']}s`")
+        lines.append("- **Обнаруженные библиотеки:**")
+    else:
+        lines.append(f"# `oxide_parse` Full Benchmark Report — {meta['started_utc'][:10]}")
+        lines.append("")
+        lines.append("## Environment & Library Versions")
+        lines.append(f"- **OS / Platform:** `{meta['platform']}`")
+        lines.append(f"- **CPU / Cores:** `{meta['processor']}` ({meta['cpu_count']} logical cores)")
+        lines.append(f"- **Python:** `{meta['python']}`")
+        lines.append(f"- **Run parameters:** `repeat={meta['repeat']}`, `cooldown={meta['cooldown_sec']}s`")
+        lines.append("- **Detected libraries:**")
     for k, v in sorted(meta["libraries"].items()):
         lines.append(f"  - `{k}`: **{v}**")
     lines.append("")
@@ -37,13 +52,13 @@ def format_markdown_report(meta: Dict[str, Any], sections: List[Dict[str, Any]])
     # Summary Table for Scenario 01 if present
     cat_secs = [s for s in sections if s["scenario"] == "01_catalog_scaling"]
     if cat_secs:
-        lines.append("## 1. Summary Table: Catalog Scaling (Medians, ms)")
+        lines.append("## 1. Сводная таблица: масштабирование каталога (медианы, мс)" if ru else "## 1. Summary Table: Catalog Scaling (Medians, ms)")
         all_impls: List[str] = []
         for s in cat_secs:
             for k in s["timings"]:
                 if k not in all_impls:
                     all_impls.append(k)
-        header = "| Items | Noise | KiB | " + " | ".join(all_impls) + " |"
+        header = ("| Товаров | Шум | KiB | " if ru else "| Items | Noise | KiB | ") + " | ".join(all_impls) + " |"
         sep = "|---:|:---:|---:|" + "|".join(["---:"] * len(all_impls)) + "|"
         lines.append(header)
         lines.append(sep)
@@ -60,11 +75,18 @@ def format_markdown_report(meta: Dict[str, Any], sections: List[Dict[str, Any]])
             lines.append("| " + " | ".join(row) + " |")
         lines.append("")
 
-        lines.append("### `extract` vs `run_native` Comparison")
-        lines.append("")
-        lines.append("Median deltas estimate Python object construction overhead. `run_native` also counts output values and frees the Rust `Value`, so negative deltas can appear on noisy runs.")
-        lines.append("")
-        lines.append("| Items | Noise | Engine | extract (ms) | run_native (ms) | Delta (ms) |")
+        if ru:
+            lines.append("### Сопоставление `extract` и `run_native`")
+            lines.append("")
+            lines.append("Разница медиан оценивает накладные расходы на создание Python-объектов. `run_native` также подсчитывает выходные значения и освобождает Rust `Value`, поэтому при шумных прогонах возможны отрицательные значения разницы.")
+            lines.append("")
+            lines.append("| Товаров | Шум | Движок | extract (мс) | run_native (мс) | Разница (мс) |")
+        else:
+            lines.append("### `extract` vs `run_native` Comparison")
+            lines.append("")
+            lines.append("Median deltas estimate Python object construction overhead. `run_native` also counts output values and frees the Rust `Value`, so negative deltas can appear on noisy runs.")
+            lines.append("")
+            lines.append("| Items | Noise | Engine | extract (ms) | run_native (ms) | Delta (ms) |")
         lines.append("|---:|:---:|---|---:|---:|---:|")
         for s in cat_secs:
             for eng, b in s.get("native_breakdown", {}).items():
@@ -75,16 +97,19 @@ def format_markdown_report(meta: Dict[str, Any], sections: List[Dict[str, Any]])
         lines.append("")
 
     # Detailed Tables for all scenarios
-    lines.append("## 2. Scenario Results")
+    lines.append("## 2. Результаты по сценариям" if ru else "## 2. Scenario Results")
     for s in sections:
         if s["scenario"] == "01_catalog_scaling":
             continue
         lines.append(f"### {s['label']}")
-        lines.append("| Implementation | Median (ms) | Min (ms) | IQR (ms) | Max (ms) | Ratio vs Leader |")
+        if ru:
+            lines.append("| Реализация | Медиана (мс) | Мин (мс) | IQR (мс) | Макс (мс) | Отношение к лидеру |")
+        else:
+            lines.append("| Implementation | Median (ms) | Min (ms) | IQR (ms) | Max (ms) | Ratio vs Leader |")
         lines.append("|---|---:|---:|---:|---:|---:|")
         timings = s["timings"]
         if not timings:
-            lines.append("| *(no available libraries)* | — | — | — | — | — |")
+            lines.append("| *(нет доступных библиотек)* | — | — | — | — | — |" if ru else "| *(no available libraries)* | — | — | — | — | — |")
             continue
         best = min(v["median_ms"] for v in timings.values())
         for name, st in sorted(timings.items(), key=lambda kv: kv[1]["median_ms"]):
@@ -95,15 +120,34 @@ def format_markdown_report(meta: Dict[str, Any], sections: List[Dict[str, Any]])
             )
         lines.append("")
 
-    lines.extend(["", "## Skipped Implementations", ""])
+    lines.extend(["", "## Пропущенные реализации" if ru else "## Skipped Implementations", ""])
     for name, reason in meta.get("skipped", {}).items():
+        if ru and "Modest backend is deprecated" in reason:
+            reason = (
+                "Бэкенд Modest устарел начиная с selectolax 1.0 и не обновляется с 2021 года, "
+                "тогда как движок lexbor активно поддерживается. Используйте `LexborHTMLParser`."
+            )
         lines.append(f"- `{name}` — {reason}")
     if meta.get("errors"):
-        lines.extend(["", "## Scenario Errors", ""])
+        lines.extend(["", "## Ошибки сценариев" if ru else "## Scenario Errors", ""])
         for name, reason in meta["errors"].items():
             lines.append(f"- `{name}` — {reason}")
-    lines.extend(["", "One warmup run, randomized order per round, GC run before timing, and all outputs verified. Cooldown pauses run between scenario groups. Sizes are in UTF-8 bytes.",
-                  "", "OS background load, thermals, and CPU clocks were not pinned. `--quick` checks functionality on smaller catalogs.", ""])
+    if ru:
+        lines.extend([
+            "",
+            "Перед замерами выполняется один прогревочный прогон, порядок реализаций перемешивается в каждом раунде, перед таймером запускается GC, а все результаты проверяются. Между группами сценариев выдерживаются паузы охлаждения. Размеры указаны в байтах UTF-8.",
+            "",
+            "Фоновая нагрузка ОС, терморежим и частоты CPU не фиксировались. Режим `--quick` проверяет работу на меньших каталогах.",
+            "",
+        ])
+    else:
+        lines.extend([
+            "",
+            "One warmup run, randomized order per round, GC run before timing, and all outputs verified. Cooldown pauses run between scenario groups. Sizes are in UTF-8 bytes.",
+            "",
+            "OS background load, thermals, and CPU clocks were not pinned. `--quick` checks functionality on smaller catalogs.",
+            "",
+        ])
     return "\n".join(lines)
 
 
@@ -182,11 +226,13 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     results_path = out_dir / "results.json"
     report_path = out_dir / "BENCHMARK_REPORT.md"
+    report_ru_path = out_dir / "BENCHMARK_REPORT.ru.md"
 
     def save():
         meta["updated_utc"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
         results_path.write_text(json.dumps({"meta": meta, "sections": sections}, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        report_path.write_text(format_markdown_report(meta, sections), encoding="utf-8")
+        report_path.write_text(format_markdown_report(meta, sections, lang="en"), encoding="utf-8")
+        report_ru_path.write_text(format_markdown_report(meta, sections, lang="ru"), encoding="utf-8")
 
     for tag, fn in tasks:
         if not should_run(tag):

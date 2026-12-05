@@ -1,11 +1,11 @@
-# Полный отчет бенчмарков `oxide_parse` — 2026-11-17
+# `oxide_parse` Full Benchmark Report — 2026-11-17
 
-## Окружение и версии библиотек
-- **ОС / Платформа:** `Windows-11-10.0.26200-SP0`
-- **Процессор / Ядра:** `Intel64 Family 6 Model 190 Stepping 0, GenuineIntel` (4 лог. ядер)
+## Environment & Library Versions
+- **OS / Platform:** `Windows-11-10.0.26200-SP0`
+- **CPU / Cores:** `Intel64 Family 6 Model 190 Stepping 0, GenuineIntel` (4 logical cores)
 - **Python:** `3.13.7 (tags/v3.13.7:bcee1c3, Aug 14 2025, 14:15:11) [MSC v.1944 64 bit (AMD64)]`
-- **Параметры прогона:** `repeat=7`, `cooldown=1.0s`
-- **Обнаруженные библиотеки:**
+- **Run parameters:** `repeat=7`, `cooldown=1.0s`
+- **Detected libraries:**
   - `bs4`: **4.15.0**
   - `frostwork`: **0.2.2**
   - `lxml`: **6.1.3**
@@ -14,8 +14,8 @@
   - `scrapling`: **0.5.1**
   - `selectolax`: **1.0.2**
 
-## 1. Сводная таблица: Каталог товаров (Медианы, мс)
-| Товаров | Noise | KiB | oxide_parse [scraper] | oxide_parse [lite] | oxide_parse [stream] | selectolax [lexbor] | frostwork | lxml [direct] | parsel | scrapling | bs4 + lxml |
+## 1. Summary Table: Catalog Scaling (Medians, ms)
+| Items | Noise | KiB | oxide_parse [scraper] | oxide_parse [lite] | oxide_parse [stream] | selectolax [lexbor] | frostwork | lxml [direct] | parsel | scrapling | bs4 + lxml |
 |---:|:---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | 100 | False | 24.6 | 2.271 | 0.707 | **0.625** | 3.799 | 1.010 | 8.924 | 19.913 | 31.568 | 49.613 |
 | 100 | True | 61.0 | 4.824 | 1.149 | **1.054** | 4.854 | 1.474 | 11.790 | 22.261 | 29.202 | 99.450 |
@@ -24,11 +24,11 @@
 | 10000 | False | 2532.0 | 191.353 | 62.236 | **54.492** | 363.078 | 92.426 | 720.074 | 1621.609 | 2380.443 | 4262.665 |
 | 10000 | True | 6174.6 | 506.380 | 115.380 | **97.711** | 531.798 | 160.121 | 1152.197 | 2240.206 | 3025.813 | 10482.547 |
 
-### Сопоставление extract и run_native
+### `extract` vs `run_native` Comparison
 
-Разница медиан даёт приблизительную оценку накладных расходов Python. run_native дополнительно считает значения результата и освобождает Rust-результат. Отрицательная разница сохраняется и показывает вариативность измерений.
+Median deltas estimate Python object construction overhead. `run_native` also counts output values and frees the Rust `Value`, so negative deltas can appear on noisy runs.
 
-| Товаров | Noise | Движок | extract (мс) | run_native (мс) | Разница (мс) |
+| Items | Noise | Engine | extract (ms) | run_native (ms) | Delta (ms) |
 |---:|:---:|---|---:|---:|---:|
 | 100 | False | `scraper` | 1.669 | 1.682 | -0.013 |
 | 100 | False | `lite` | 0.625 | 0.831 | -0.206 |
@@ -49,9 +49,9 @@
 | 10000 | True | `lite` | 100.927 | 95.103 | 5.824 |
 | 10000 | True | `stream` | 135.464 | 124.010 | 11.455 |
 
-## 2. Результаты по всем специальным сценариям
+## 2. Scenario Results
 ### Hybrid HTML + __NEXT_DATA__ JSON (1000 items, 124.9 KiB)
-| Реализация | Медиана (мс) | Min (мс) | IQR (мс) | Max (мс) | Отставание от лидера |
+| Implementation | Median (ms) | Min (ms) | IQR (ms) | Max (ms) | Ratio vs Leader |
 |---|---:|---:|---:|---:|---:|
 | `selectolax + json.loads` | **2.166** | 1.970 | 2.369 | 6.476 | x1.00 |
 | `oxide_parse [lite]` | **4.830** | 3.609 | 2.395 | 6.999 | x2.23 |
@@ -60,7 +60,7 @@
 | `oxide_parse [scraper]` | **6.016** | 5.281 | 2.663 | 9.255 | x2.78 |
 
 ### Internal Profiler: Fast ASCII vs Localized Number Parsing (2000 items, run_native)
-| Реализация | Медиана (мс) | Min (мс) | IQR (мс) | Max (мс) | Отставание от лидера |
+| Implementation | Median (ms) | Min (ms) | IQR (ms) | Max (ms) | Ratio vs Leader |
 |---|---:|---:|---:|---:|---:|
 | `stream: fast ASCII ('$19.99')` | **3.560** | 3.176 | 0.807 | 4.268 | x1.00 |
 | `lite: fast ASCII ('$19.99')` | **3.989** | 3.783 | 0.712 | 4.755 | x1.12 |
@@ -70,7 +70,7 @@
 | `scraper: localized ('1 299,50 ₽')` | **13.418** | 12.331 | 4.232 | 21.300 | x3.77 |
 
 ### Internal Profiler: 2 Selectors vs 11 Selectors on 1000 noisy cards (run_native)
-| Реализация | Медиана (мс) | Min (мс) | IQR (мс) | Max (мс) | Отставание от лидера |
+| Implementation | Median (ms) | Min (ms) | IQR (ms) | Max (ms) | Ratio vs Leader |
 |---|---:|---:|---:|---:|---:|
 | `stream: 2 selectors (run_native)` | **5.845** | 4.848 | 2.422 | 28.518 | x1.00 |
 | `lite: 2 selectors (run_native)` | **7.269** | 6.761 | 3.477 | 13.746 | x1.24 |
@@ -80,10 +80,10 @@
 | `scraper: 11 selectors incl. 5 misses (run_native)` | **61.500** | 47.562 | 17.280 | 95.204 | x10.52 |
 
 
-## Пропущенные реализации
+## Skipped Implementations
 
 - `selectolax [modest]` — Modest backend is deprecated since selectolax 1.0. The engine has not been updated since 2021, while lexbor has been available since 2021 and is actively developed. Modest is outdated, not maintained, contains bugs and does not follow modern HTML5 standards. Please use lexbor backend instead: `from selectolax.lexbor import LexborHTMLParser`. The APIs are nearly identical, so in most projects swapping the import is all that's needed.
 
-Один прогрев, случайный порядок реализаций в каждом раунде, GC перед таймером. Каждый измеренный результат проверяется. Пауза cooldown выполняется между группами сценариев. Размеры представлены в байтах UTF-8.
+One warmup run, randomized order per round, GC run before timing, and all outputs verified. Cooldown pauses run between scenario groups. Sizes are in UTF-8 bytes.
 
-Нагрузка ОС, температура и частоты CPU не фиксировались. Quick предназначен для проверки работоспособности. Сравнение времени относится к конкретным схемам и размерам этого прогона.
+OS background load, thermals, and CPU clocks were not pinned. `--quick` checks functionality on smaller catalogs.

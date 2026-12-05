@@ -6,11 +6,17 @@
 //! `:nth-child :nth-last-child :nth-of-type :nth-last-of-type :not(...) :is(...) :where(...) :has(...) :contains(...)`,
 //! `:any-link :checked :disabled :enabled`.
 use super::entities;
+use super::tag::TagId;
 use std::borrow::Cow;
 
 /// What the matcher needs to know about an element.
 pub trait ElemView: Sized + Clone {
     fn name(&self) -> &str;
+    /// Interned HTML tag id if available (`None` in XML mode or engines without `TagId`).
+    #[inline]
+    fn tag_id(&self) -> Option<u8> {
+        None
+    }
     /// Decoded attribute value.
     fn attr(&self, key: &str) -> Option<Cow<'_, str>>;
     /// Fast presence check (avoids decoding values for `[attr]`).
@@ -183,14 +189,18 @@ enum TagSel {
     AnyPrefix(String),
     NoNs(String),
     AnyNs(String),
-    Exact(String),
+    Exact(Option<TagId>, String),
 }
 
 impl TagSel {
     #[inline]
-    fn matches(&self, name: &str) -> bool {
+    fn matches_with_id(&self, tid: Option<u8>, name: &str) -> bool {
         match self {
-            TagSel::Exact(want) => name.len() == want.len() && name.eq_ignore_ascii_case(want),
+            TagSel::Exact(want_tid, want) => match (want_tid, tid) {
+                (Some(wt), Some(ht)) => wt.0 == ht,
+                (None, Some(ht)) if ht != TagId::UNKNOWN.0 => false,
+                _ => name.len() == want.len() && name.eq_ignore_ascii_case(want),
+            },
             TagSel::NoNs(local) => !name.contains(':') && name.eq_ignore_ascii_case(local),
             TagSel::AnyNoNs => !name.contains(':'),
             TagSel::AnyNs(local) => {
@@ -201,6 +211,11 @@ impl TagSel {
                 .split_once(':')
                 .is_some_and(|(p, _)| p.eq_ignore_ascii_case(pfx)),
         }
+    }
+
+    #[inline]
+    fn matches(&self, name: &str) -> bool {
+        self.matches_with_id(None, name)
     }
 }
 
@@ -234,6 +249,14 @@ pub struct Selector {
     needs_id: bool,
     needs_class: bool,
     uses_disabled: bool,
+    single_tag: Option<TagId>,
+    tag_bloom: Option<u64>,
+    requires_attrs: bool,
+    required_anc_bloom: u64,
+    #[cfg_attr(not(feature = "engine-stream"), allow(dead_code))]
+    pure_anc_tag: Option<TagId>,
+    pure_class: Option<Box<str>>,
+    pure_tag: Option<TagId>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -670,15 +693,17 @@ impl<'s> P<'s> {
                 if self.eat(b'*') {
                     c.tag = Some(TagSel::AnyPrefix(first));
                 } else if self.peek().map_or(false, is_ident_start) {
-                    c.tag = Some(TagSel::Exact(format!(
-                        "{first}:{}",
-                        self.ident()?.to_ascii_lowercase()
-                    )));
+                    c.tag = Some(TagSel::Exact(
+                        None,
+                        format!("{first}:{}", self.ident()?.to_ascii_lowercase()),
+                    ));
                 } else {
                     return self.err("expected tag name or '*' after '|'");
                 }
             } else {
-                c.tag = Some(TagSel::Exact(first));
+                let tid = TagId::from_name(&first);
+                let opt = if tid == TagId::UNKNOWN { None } else { Some(tid) };
+                c.tag = Some(TagSel::Exact(opt, first));
             }
             any = true;
         }
@@ -862,6 +887,97 @@ impl Selector {
             .iter()
             .any(|c| !c.parts[0].compound.classes.is_empty());
         let uses_disabled = alts.iter().any(complex_uses_disabled);
+        let mut single_tag: Option<TagId> = None;
+        for (idx, c) in alts.iter().enumerate() {
+            match c.parts[0].compound.tag {
+                Some(TagSel::Exact(Some(tid), _)) => {
+                    if idx == 0 {
+                        single_tag = Some(tid);
+                    } else if single_tag != Some(tid) {
+                        single_tag = None;
+                        break;
+                    }
+                }
+                _ => {
+                    single_tag = None;
+                    break;
+                }
+            }
+        }
+        let tag_bloom = if alts
+            .iter()
+            .all(|c| matches!(c.parts[0].compound.tag, Some(TagSel::Exact(Some(_), _))))
+        {
+            let mut mask = 0u64;
+            for c in &alts {
+                if let Some(TagSel::Exact(Some(tid), _)) = c.parts[0].compound.tag {
+                    mask |= tid.bloom_bit();
+                }
+            }
+            Some(mask)
+        } else {
+            None
+        };
+        let requires_attrs = alts.iter().all(|c| compound_requires_attrs(&c.parts[0].compound));
+        let mut req_anc = u64::MAX;
+        for c in &alts {
+            let mut alt_req = 0u64;
+            let mut k = 0;
+            while k + 1 < c.parts.len() && matches!(c.parts[k].comb, Comb::Descendant | Comb::Child)
+            {
+                if let Some(TagSel::Exact(Some(tid), _)) = c.parts[k + 1].compound.tag {
+                    alt_req |= tid.bloom_bit();
+                }
+                k += 1;
+            }
+            req_anc &= alt_req;
+        }
+        let required_anc_bloom = if alts.is_empty() { 0 } else { req_anc };
+        let pure_anc_tag = if alts.len() == 1
+            && alts[0].parts.len() == 2
+            && alts[0].parts[0].comb == Comb::Descendant
+        {
+            let anc = &alts[0].parts[1].compound;
+            if anc.id.is_none()
+                && anc.classes.is_empty()
+                && anc.attrs.is_empty()
+                && anc.pseudos.is_empty()
+            {
+                match anc.tag {
+                    Some(TagSel::Exact(Some(tid), _)) if tid.has_exact_bloom_bit() => Some(tid),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let pure_class = if alts.len() == 1 && alts[0].parts.len() == 1 {
+            let c = &alts[0].parts[0].compound;
+            if c.tag.is_none()
+                && c.id.is_none()
+                && c.classes.len() == 1
+                && c.attrs.is_empty()
+                && c.pseudos.is_empty()
+            {
+                Some(c.classes[0].as_str().into())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let pure_tag = if let (Some(tid), true) = (single_tag, alts.len() == 1 && alts[0].parts.len() == 1) {
+            let c = &alts[0].parts[0].compound;
+            if c.id.is_none() && c.classes.is_empty() && c.attrs.is_empty() && c.pseudos.is_empty() {
+                Some(tid)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         Ok(Selector {
             alts,
             src: src.to_string(),
@@ -869,6 +985,13 @@ impl Selector {
             needs_id,
             needs_class,
             uses_disabled,
+            single_tag,
+            tag_bloom,
+            requires_attrs,
+            required_anc_bloom,
+            pure_anc_tag,
+            pure_class,
+            pure_tag,
         })
     }
 
@@ -889,9 +1012,76 @@ impl Selector {
         raw_id: Option<&str>,
         raw_class: Option<&str>,
     ) -> bool {
+        if let Some(want_cls) = self.pure_class.as_deref() {
+            return match raw_class {
+                Some(cls) if !cls.contains('&') => class_has_token(cls, want_cls),
+                Some(_) => match e.attr("class") {
+                    Some(cls) => class_has_token(&cls, want_cls),
+                    None => false,
+                },
+                None => false,
+            };
+        }
+        if let Some(want_tid) = self.pure_tag {
+            if let Some(ht) = e.tag_id() {
+                return want_tid.0 == ht;
+            }
+        }
         self.alts
             .iter()
             .any(|c| match_complex_fast(c, e, name, raw_id, raw_class))
+    }
+
+    /// Single-pass match of only the rightmost compound when the ancestor combinator is proven by `pure_anc_tag`.
+    #[cfg_attr(not(feature = "engine-stream"), allow(dead_code))]
+    #[inline]
+    pub(crate) fn matches_compound0_with_raw_id_class<E: ElemView>(
+        &self,
+        e: &E,
+        name: &str,
+        raw_id: Option<&str>,
+        raw_class: Option<&str>,
+    ) -> bool {
+        match_compound_fast(&self.alts[0].parts[0].compound, e, name, raw_id, raw_class)
+    }
+
+    #[cfg_attr(not(feature = "engine-stream"), allow(dead_code))]
+    #[inline]
+    pub(crate) fn pure_class(&self) -> Option<&str> {
+        self.pure_class.as_deref()
+    }
+
+    #[cfg_attr(not(feature = "engine-stream"), allow(dead_code))]
+    #[inline]
+    pub(crate) fn pure_tag(&self) -> Option<TagId> {
+        self.pure_tag
+    }
+
+    #[inline]
+    pub(crate) fn single_tag(&self) -> Option<TagId> {
+        self.single_tag
+    }
+
+    #[inline]
+    pub(crate) fn tag_bloom(&self) -> Option<u64> {
+        self.tag_bloom
+    }
+
+    #[inline]
+    pub(crate) fn requires_attrs(&self) -> bool {
+        self.requires_attrs
+    }
+
+    #[cfg_attr(not(feature = "engine-stream"), allow(dead_code))]
+    #[inline]
+    pub(crate) fn required_anc_bloom(&self) -> u64 {
+        self.required_anc_bloom
+    }
+
+    #[cfg_attr(not(feature = "engine-stream"), allow(dead_code))]
+    #[inline]
+    pub(crate) fn pure_anc_tag(&self) -> Option<TagId> {
+        self.pure_anc_tag
     }
 
     /// Cheap tag-only pre-filter from the rightmost compound of every alternative.
@@ -903,6 +1093,24 @@ impl Selector {
         self.alts
             .iter()
             .any(|c| c.parts[0].compound.tag.as_ref().map_or(true, |t| t.matches(name)))
+    }
+
+    #[inline]
+    pub(crate) fn may_match_tag_with_id(&self, tid: Option<TagId>, name: &str) -> bool {
+        if !self.all_have_tag {
+            return true;
+        }
+        if let (Some(mask), Some(t)) = (self.tag_bloom, tid) {
+            return (mask & t.bloom_bit()) != 0;
+        }
+        let tid_u8 = tid.map(|t| t.0);
+        self.alts.iter().any(|c| {
+            c.parts[0]
+                .compound
+                .tag
+                .as_ref()
+                .map_or(true, |t| t.matches_with_id(tid_u8, name))
+        })
     }
 
     /// Whether any rightmost alternative inspects `id` or `class`.
@@ -947,6 +1155,47 @@ impl Selector {
     }
 }
 
+#[inline]
+fn compound_requires_attrs(c: &Compound) -> bool {
+    c.id.is_some()
+        || !c.classes.is_empty()
+        || c.attrs.iter().any(|a| a.op != AttrOp::NotEq)
+        || c.pseudos.iter().any(|p| {
+            matches!(
+                p,
+                Pseudo::AnyLink | Pseudo::Link | Pseudo::Selected | Pseudo::Checked
+            )
+        })
+}
+
+#[inline]
+pub(crate) fn class_has_token(cls: &str, want: &str) -> bool {
+    let cb = cls.as_bytes();
+    let wb = want.as_bytes();
+    let wlen = wb.len();
+    if cb.len() < wlen || wlen == 0 {
+        return false;
+    }
+    if cb.len() == wlen {
+        return cb == wb;
+    }
+    let mut i = 0;
+    let n = cb.len();
+    while i < n {
+        while i < n && cb[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let start = i;
+        while i < n && !cb[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i - start == wlen && &cb[start..i] == wb {
+            return true;
+        }
+    }
+    false
+}
+
 fn hint_ok(c: &Compound, name: &str, id: Option<&str>, class: Option<&str>) -> bool {
     if let Some(t) = &c.tag {
         if !t.matches(name) {
@@ -965,7 +1214,7 @@ fn hint_ok(c: &Compound, name: &str, id: Option<&str>, class: Option<&str>) -> b
             None => return false,
             Some(cls) if !cls.contains('&') => {
                 for w in &c.classes {
-                    if !cls.split_ascii_whitespace().any(|x| x == w.as_str()) {
+                    if !class_has_token(cls, w.as_str()) {
                         return false;
                     }
                 }
@@ -1360,7 +1609,7 @@ fn match_compound_tail<E: ElemView>(c: &Compound, e: &E) -> bool {
 
 fn match_compound<E: ElemView>(c: &Compound, e: &E) -> bool {
     if let Some(t) = &c.tag {
-        if !t.matches(e.name()) {
+        if !t.matches_with_id(e.tag_id(), e.name()) {
             return false;
         }
     }
@@ -1376,7 +1625,7 @@ fn match_compound<E: ElemView>(c: &Compound, e: &E) -> bool {
             None => return false,
         };
         for want in &c.classes {
-            if !cls.split_ascii_whitespace().any(|x| x == want.as_str()) {
+            if !class_has_token(&cls, want.as_str()) {
                 return false;
             }
         }
@@ -1392,7 +1641,7 @@ fn match_compound_fast<E: ElemView>(
     raw_class: Option<&str>,
 ) -> bool {
     if let Some(t) = &c.tag {
-        if !t.matches(name) {
+        if !t.matches_with_id(e.tag_id(), name) {
             return false;
         }
     }
@@ -1414,7 +1663,7 @@ fn match_compound_fast<E: ElemView>(
         match raw_class {
             Some(cls) if !cls.contains('&') => {
                 for want in &c.classes {
-                    if !cls.split_ascii_whitespace().any(|x| x == want.as_str()) {
+                    if !class_has_token(cls, want.as_str()) {
                         return false;
                     }
                 }
@@ -1424,7 +1673,7 @@ fn match_compound_fast<E: ElemView>(
                     return false;
                 };
                 for want in &c.classes {
-                    if !cls.split_ascii_whitespace().any(|x| x == want.as_str()) {
+                    if !class_has_token(&cls, want.as_str()) {
                         return false;
                     }
                 }

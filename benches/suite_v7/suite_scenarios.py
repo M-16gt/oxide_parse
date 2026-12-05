@@ -755,7 +755,7 @@ def run_08_batch_parallel(repeat: int) -> Dict[str, Any]:
 
     return {
         "scenario": "08_batch_parallel",
-        "label": f"Batch 32 docs x 500 noisy products ({sum(len(d.encode("utf-8")) for d in docs)/1024:.0f} KiB total)",
+        "label": f"Batch 32 docs x 500 noisy products ({sum(len(d.encode('utf-8')) for d in docs)/1024:.0f} KiB total)",
         "bytes": sum(len(d.encode("utf-8")) for d in docs),
         "timings": measure_interleaved(cases, repeat=repeat),
     }

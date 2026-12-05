@@ -113,6 +113,158 @@ def compare(row: dict, expected, actual):
     assert equal, f"{key}: expected {expected!r}, actual {actual!r}"
 
 
+def render_conformance_report(
+    payload: dict,
+    grouped: dict,
+    report_dir: Path,
+    stress: dict | None = None,
+    lang: str = "en",
+) -> str:
+    ru = lang == "ru"
+    if ru:
+        lines = [
+            "# Отчёт о соответствии стандартам",
+            "",
+            f"Сгенерирован (UTC): {payload['created_utc']}.",
+            "",
+            "Строгие проверки сохраняют эталонные ожидания upstream. Расхождения и проверенные архитектурные различия зафиксированы ниже.",
+            "",
+            "Процент прохождения показывает долю строгих PASS рядом с долей KNOWN_DIFFERENCE от суммы (строгие проверки + известные расхождения).",
+            "",
+            "| Группа | PASS | FAIL | ERROR | UNSUPPORTED | KNOWN_DIFFERENCE | Доля PASS (known diff) |",
+            "|---|---:|---:|---:|---:|---:|---:|",
+        ]
+    else:
+        lines = [
+            "# Conformance report",
+            "",
+            f"Generated UTC {payload['created_utc']}.",
+            "",
+            "Strict comparisons retain upstream expectations. Failures and reviewed architecture differences are recorded below.",
+            "",
+            "Pass rates show strict PASS percentage alongside any KNOWN_DIFFERENCE share of the total (strict + known diff).",
+            "",
+            "| Group | PASS | FAIL | ERROR | UNSUPPORTED | KNOWN_DIFFERENCE | Pass % (known diff) |",
+            "|---|---:|---:|---:|---:|---:|---:|",
+        ]
+    for group, rows in grouped.items():
+        counts = Counter(r["status"] for r in rows)
+        total = sum(counts[k] for k in ("PASS", "FAIL", "ERROR"))
+        kd = counts["KNOWN_DIFFERENCE"]
+        denom_with_kd = total + kd
+        if total:
+            strict_pct = 100 * counts["PASS"] / total
+            if kd:
+                kd_pct = 100 * kd / denom_with_kd
+                overall_pct = 100 * counts["PASS"] / denom_with_kd
+                if ru:
+                    pct = f"{strict_pct:.1f}% ({kd}/{denom_with_kd} изв. расх., {kd_pct:.1f}%; {overall_pct:.1f}% всего)"
+                else:
+                    pct = f"{strict_pct:.1f}% ({kd}/{denom_with_kd} known diff, {kd_pct:.1f}%; {overall_pct:.1f}% overall)"
+            else:
+                pct = f"{strict_pct:.1f}%"
+        else:
+            pct = "n/a"
+        lines.append(
+            f"| {group} | "
+            + " | ".join(str(counts[k]) for k in ("PASS", "FAIL", "ERROR", "UNSUPPORTED", "KNOWN_DIFFERENCE"))
+            + f" | {pct} |"
+        )
+    if ru:
+        lines += [
+            "",
+            "## Область покрытия и ограничения",
+            "",
+            "- Проверки HTML-дерева проецируют контейнеры html/head/body, комментарии и doctype. Сравнивается остальная структура; это не полная сертификация HTML5.",
+            "- Фикстуры fragment-context и scripting-flag помечены отдельно. Инварианты lite/stream по-прежнему запускают вход как отдельные документы.",
+            "- Проверки токенизатора проецируют токены Comment/DOCTYPE и объединяют смежные токены Character. Позиции ошибок парсинга библиотекой не раскрываются.",
+            "- CSS использует всю таблицу cascadia selectorTests и 15 начальных неизменяемых проверок Sizzle. Динамические JS-тесты, NWMatcher/Qwery и WPT domxpath не импортировались.",
+            "- XPath использует зафиксированные файлы выражений libxml2 и явные тесты общих HTML-путей против lxml. Тесты контекста XML-документов сохранены только как исходные данные.",
+            "- Отсутствующие возможности upstream явно помечаются как UNSUPPORTED. Неожиданные ошибки компиляции или извлечения помечаются как ERROR и проваливают pytest.",
+            "- Скалярные числа XPath допускают относительную погрешность 1e-14 (кроме знака нуля); сравнения lite/stream используют каноническое побайтовое равенство JSON.",
+            "- Происхождение данных и индекс файлов результатов см. в python_results.json. Файлы python_<group>.json и native_*.json содержат каждый вход, селектор/выражение, ожидаемое и фактическое значения и ошибку.",
+            "",
+            "## Воспроизведение",
+        ]
+    else:
+        lines += [
+            "",
+            "## Scope and limitations",
+            "",
+            "- HTML tree checks project away html/head/body containers, comments and doctypes. Other structure is compared; this is not full HTML5 certification.",
+            "- Fragment-context and scripting-flag fixtures are separately labelled. lite/stream invariants still run their input as standalone documents.",
+            "- Tokenizer checks project away Comment/DOCTYPE tokens and merge adjacent Character tokens. Parse-error positions are not exposed by the library.",
+            "- CSS uses the entire cascadia selectorTests table and 15 initial immutable Sizzle assertions. Dynamic JS tests, NWMatcher/Qwery and WPT domxpath are not imported.",
+            "- XPath uses pinned libxml2 expression files plus explicit shared-HTML path tests against lxml. XML document-context tests are retained as source data only.",
+            "- Missing upstream features are explicit UNSUPPORTED results. Unexpected compile/extract failures are ERROR and fail pytest.",
+            "- Scalar XPath numbers use relative tolerance 1e-14 (except signed zero); lite/stream comparisons use canonical JSON byte equality.",
+            "- See python_results.json for provenance and result-file index. python_<group>.json and native_*.json contain every input, selector/expression, expected value, actual value and error.",
+            "",
+            "## Reproduce",
+        ]
+    lines += [
+        "",
+        "```powershell",
+        "$env:CONFORMANCE_REPORT_DIR = '" + report_dir.as_posix() + "'",
+        "cargo test -p oxide_parse-core --features full --test conformance -- --nocapture",
+        "uv run --extra bench pytest tests/test_conformance.py -q --tb=short",
+        "```",
+        "",
+    ]
+    if stress is not None:
+        if ru:
+            lines += [
+                "## Стресс-тест на реальном документе",
+                "",
+                f"Источник {stress['source']}, {stress['bytes']:,} байт. {stress['timing_note']}",
+                "",
+                "| Движок | Медиана (мс) | Статус |",
+                "|---|---:|---|",
+            ]
+        else:
+            lines += [
+                "## Real-document stress",
+                "",
+                f"Source {stress['source']}, {stress['bytes']:,} bytes. {stress['timing_note']}",
+                "",
+                "| Engine | Median ms | Status |",
+                "|---|---:|---|",
+            ]
+        for result in stress["results"]:
+            lines.append(f"| {result['engine']} | {result.get('median_ms', 'n/a')} | {result['status']} |")
+        lines += ["", "```json", json.dumps(stress.get("comparisons", []), indent=2), "```", ""]
+    locations = {
+        "tree": "crates/core/src/markup/events.rs, tokenizer.rs, arena.rs",
+        "tokenizer": "crates/core/src/markup/tokenizer.rs, entities.rs",
+        "css": "crates/core/src/markup/css.rs, engines/lite.rs, engines/stream.rs",
+        "xpath": "crates/core/src/xpath/parser.rs, xpath/mod.rs",
+        "invariant": "crates/core/src/engines/stream.rs (compare with engines/lite.rs)",
+    }
+    for group, rows in grouped.items():
+        failures = [r for r in rows if r["status"] in {"FAIL", "ERROR"}]
+        if not failures:
+            continue
+        default_area = "см. вход и падающую операцию ниже" if ru else "See the input and failing operation below"
+        area = next((v for k, v in locations.items() if k in group), default_area)
+        if ru:
+            lines += [
+                f"## {group}",
+                "",
+                f"Проверьте `{area}`. Расхождений: {len(failures)}. Ниже показаны первые 12 воспроизведений; все случаи сохранены в JSON.",
+                "",
+            ]
+        else:
+            lines += [
+                f"## {group}",
+                "",
+                f"Inspect `{area}`. {len(failures)} failures. First 12 reproductions follow; JSON contains all cases.",
+                "",
+            ]
+        for row in failures[:12]:
+            lines += [f"### {row['id']}", "", "```json", json.dumps(row, ensure_ascii=True, indent=2), "```", ""]
+    return "\n".join(lines)
+
+
 @pytest.fixture(scope="session", autouse=True)
 def write_report():
     ROWS.clear()
@@ -147,59 +299,16 @@ def write_report():
     (REPORT_DIR / "python_results.json").write_text(json.dumps(payload, ensure_ascii=True, indent=2) + "\n", encoding="utf8")
     for path in sorted(REPORT_DIR.glob("native_*.json")):
         grouped[path.stem] = json.loads(path.read_text(encoding="utf8"))
-    lines = ["# Conformance report", "", f"Generated UTC {payload['created_utc']}.", "",
-             "Strict comparisons retain upstream expectations. Failures and reviewed architecture differences are recorded below.", "",
-             "Pass rates show strict PASS percentage alongside any KNOWN_DIFFERENCE share of the total (strict + known diff).", "",
-             "| Group | PASS | FAIL | ERROR | UNSUPPORTED | KNOWN_DIFFERENCE | Pass % (known diff) |",
-             "|---|---:|---:|---:|---:|---:|---:|"]
-    for group, rows in grouped.items():
-        counts = Counter(r["status"] for r in rows)
-        total = sum(counts[k] for k in ("PASS", "FAIL", "ERROR"))
-        kd = counts["KNOWN_DIFFERENCE"]
-        denom_with_kd = total + kd
-        if total:
-            strict_pct = 100 * counts["PASS"] / total
-            if kd:
-                kd_pct = 100 * kd / denom_with_kd
-                overall_pct = 100 * counts["PASS"] / denom_with_kd
-                pct = f"{strict_pct:.1f}% ({kd}/{denom_with_kd} known diff, {kd_pct:.1f}%; {overall_pct:.1f}% overall)"
-            else:
-                pct = f"{strict_pct:.1f}%"
-        else:
-            pct = "n/a"
-        lines.append(f"| {group} | " + " | ".join(str(counts[k]) for k in ("PASS", "FAIL", "ERROR", "UNSUPPORTED", "KNOWN_DIFFERENCE")) + f" | {pct} |")
-    lines += ["", "## Scope and limitations", "",
-              "- HTML tree checks project away html/head/body containers, comments and doctypes. Other structure is compared; this is not full HTML5 certification.",
-              "- Fragment-context and scripting-flag fixtures are separately labelled. lite/stream invariants still run their input as standalone documents.",
-              "- Tokenizer checks project away Comment/DOCTYPE tokens and merge adjacent Character tokens. Parse-error positions are not exposed by the library.",
-              "- CSS uses the entire cascadia selectorTests table and 15 initial immutable Sizzle assertions. Dynamic JS tests, NWMatcher/Qwery and WPT domxpath are not imported.",
-              "- XPath uses pinned libxml2 expression files plus explicit shared-HTML path tests against lxml. XML document-context tests are retained as source data only.",
-              "- Missing upstream features are explicit UNSUPPORTED results. Unexpected compile/extract failures are ERROR and fail pytest.",
-              "- Scalar XPath numbers use relative tolerance 1e-14 (except signed zero); lite/stream comparisons use canonical JSON byte equality.",
-              "- See python_results.json for provenance and result-file index. python_<group>.json and native_*.json contain every input, selector/expression, expected value, actual value and error.", "",
-              "## Reproduce", "", "```powershell", "$env:CONFORMANCE_REPORT_DIR = '" + REPORT_DIR.as_posix() + "'",
-              "cargo test -p oxide_parse-core --features full --test conformance -- --nocapture",
-              "uv run --extra bench pytest tests/test_conformance.py -q --tb=short", "```", ""]
     stress_path = REPORT_DIR / "stress.json"
-    if stress_path.exists():
-        stress = json.loads(stress_path.read_text(encoding="utf8"))
-        lines += ["## Real-document stress", "", f"Source {stress['source']}, {stress['bytes']:,} bytes. {stress['timing_note']}", "",
-                  "| Engine | Median ms | Status |", "|---|---:|---|"]
-        for result in stress["results"]:
-            lines.append(f"| {result['engine']} | {result.get('median_ms', 'n/a')} | {result['status']} |")
-        lines += ["", "```json", json.dumps(stress.get("comparisons", []), indent=2), "```", ""]
-    locations = {"tree": "crates/core/src/markup/events.rs, tokenizer.rs, arena.rs", "tokenizer": "crates/core/src/markup/tokenizer.rs, entities.rs",
-                 "css": "crates/core/src/markup/css.rs, engines/lite.rs, engines/stream.rs", "xpath": "crates/core/src/xpath/parser.rs, xpath/mod.rs",
-                 "invariant": "crates/core/src/engines/stream.rs (compare with engines/lite.rs)"}
-    for group, rows in grouped.items():
-        failures = [r for r in rows if r["status"] in {"FAIL", "ERROR"}]
-        if not failures:
-            continue
-        area = next((v for k, v in locations.items() if k in group), "See the input and failing operation below")
-        lines += [f"## {group}", "", f"Inspect `{area}`. {len(failures)} failures. First 12 reproductions follow; JSON contains all cases.", ""]
-        for row in failures[:12]:
-            lines += [f"### {row['id']}", "", "```json", json.dumps(row, ensure_ascii=True, indent=2), "```", ""]
-    (REPORT_DIR / "REPORT.md").write_text("\n".join(lines), encoding="utf8")
+    stress = json.loads(stress_path.read_text(encoding="utf8")) if stress_path.exists() else None
+    (REPORT_DIR / "REPORT.md").write_text(
+        render_conformance_report(payload, grouped, REPORT_DIR, stress=stress, lang="en"),
+        encoding="utf8",
+    )
+    (REPORT_DIR / "REPORT.ru.md").write_text(
+        render_conformance_report(payload, grouped, REPORT_DIR, stress=stress, lang="ru"),
+        encoding="utf8",
+    )
 
 
 @pytest.fixture(scope="module")

@@ -1,5 +1,11 @@
 # Changelog
 
+## 9.1.3
+
+- Reduces allocation and selector-matching overhead in the HTML engines and executor.
+- Expands conformance checks and adds English and Russian documentation and benchmark reports.
+- Runs baseline and current Criterion measurements back to back by workload group.
+
 ## 9.1.2
 
 - Extends XPath and CSS selector support and improves HTML parsing conformance across engines.

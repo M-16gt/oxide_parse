@@ -38,9 +38,10 @@ uv run --extra bench python -u benches/suite_v7/run_all_benchmarks.py --full --c
 uv run --extra bench python -u benches/suite_v7/run_all_benchmarks.py --filter adaptive,xpath,bottleneck
 ```
 
-The output directory receives two files:
+The output directory receives three files:
 - `results.json` — raw timings, package versions, machine/extension metadata, skips, and errors.
-- `BENCHMARK_REPORT.md` — formatted Markdown summary with comparison tables.
+- `BENCHMARK_REPORT.md` — formatted English Markdown summary with comparison tables.
+- `BENCHMARK_REPORT.ru.md` — formatted Russian Markdown summary with identical tables and metrics.
 
 ---
 

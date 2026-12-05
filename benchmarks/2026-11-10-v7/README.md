@@ -1,28 +1,28 @@
-# oxide_parse v7 против v6: парный замер
+# oxide_parse v7 vs v6: paired benchmark
 
-ПК: Intel N97, 4 ядра / 4 потока, 16 ГБ RAM. Обе версии измерены заново на одном ПК в одном прогоне.
+PC: Intel N97, 4 cores / 4 threads, 16 GB RAM. Both versions were measured anew on the same PC in a single run.
 
-ОС: Windows-11-10.0.26200-SP0. Python: 3.13.7 (tags/v3.13.7:bcee1c3, Aug 14 2025, 14:15:11) [MSC v.1944 64 bit (AMD64)].
+OS: Windows-11-10.0.26200-SP0. Python: 3.13.7 (tags/v3.13.7:bcee1c3, Aug 14 2025, 14:15:11) [MSC v.1944 64 bit (AMD64)].
 
-## Методика
+## Methodology
 
-100, 1000 и 10000 товаров, каждый размер с noise и без. HTML и схема одинаковы у обеих версий. Noise добавляет 110 байт неиспользуемой разметки на товар.
+100, 1000, and 10000 products, each size with and without noise. HTML and schema are identical for both versions. Noise adds 110 bytes of unused markup per product.
 
-v6 — сохранённый установленный release/full из коммита a110cf3; его SHA-256 совпадает с модулем из предыдущего отчёта v6. v7 — новая сборка release/full с теми же настройками. Каждый пакет загружается в отдельный постоянный процесс того же Python. Во время таймера активен только один процесс; компиляция параллельно не выполнялась.
+v6 is the saved installed release/full from commit a110cf3; its SHA-256 matches the module from the previous v6 report. v7 is a fresh release/full build with the same settings. Each package is loaded into a separate persistent process of the same Python. Only one process is active during the timer; no compilation ran in parallel.
 
-Один прогрев на комбинацию. Семь глобальных раундов: в каждом перемешиваются шесть сценариев, затем группы реализаций. Для каждого движка вызовы v6/v7 соседние, порядок случайный; внешние библиотеки измеряются один раз в каждом раунде сценария. Перед каждым вызовом пауза 0.25 с. Это снижает зависимость от фиксированного порядка, но не устраняет троттлинг и нагрузку Windows.
+One warmup per combination. Seven global rounds: in each round, the six scenarios are shuffled, then the implementation groups. For each engine, v6/v7 calls are adjacent in random order; external libraries are measured once per scenario round. There is a 0.25 s pause before each call. This reduces dependence on fixed ordering, but does not eliminate throttling or Windows load.
 
-Замер внутри worker: parse + extract + создание Python-объектов. Планы скомпилированы заранее. Импорты, HTML, сборка, IPC, gc.collect(), проверка и удаление результата вне таймера. GC включён. После каждого вызова проверяются все поля всех товаров по независимо сформированному ожидаемому объекту.
+Measured inside the worker: parse + extract + Python object creation. Plans are compiled in advance. Imports, HTML, build, IPC, gc.collect(), verification, and result deletion are outside the timer. GC is enabled. After each call, all fields of all products are checked against an independently constructed expected object.
 
-Всего 420 измерений: 252 для oxide_parse (2 версии × 3 движка × 6 сценариев × 7 повторов) и 168 для внешних библиотек. Прогревы не включены.
+Total 420 measurements: 252 for oxide_parse (2 versions × 3 engines × 6 scenarios × 7 repeats) and 168 for external libraries. Warmups are excluded.
 
-## v6 и v7: медианы времени, мс
+## v6 and v7: time medians, ms
 
-На 10000 товаров заметного прироста lite и stream по медианам этого прогона нет: различия около 0–2%, с изменением направления в разных сценариях. Для scraper медиана ниже примерно на 5% без noise и на 10% с noise. На 1000 товаров медианы v7 ниже у всех трёх движков, но перекрытие диапазонов и всего семь повторов не позволяют обещать устойчивое ускорение такой величины.
+At 10000 products there is no noticeable gain for lite and stream by the medians of this run: differences are about 0–2%, changing direction across scenarios. For scraper, the median is lower by about 5% without noise and 10% with noise. At 1000 products, v7 medians are lower for all three engines, but overlapping ranges and only seven repeats do not warrant claiming a consistent speedup of that magnitude.
 
-Важный выброс: один вызов v6/scraper на 10000 товаров без noise занял 4607 мс при медиане 175 мс. Вызов сохранён в данных и не исключён. Причина не измерялась; приписывать его коду v6 нельзя. Парные отношения также приведены ниже, но местами отличаются от отношений медиан и выигрывают лишь в 4–5 из 7 пар.
+Important outlier: one v6/scraper call on 10000 products without noise took 4607 ms with a median of 175 ms. The call is retained in the data and not excluded. The cause was not measured; it cannot be attributed to v6 code. Paired ratios are also shown below, but in places differ from the ratio of medians and win in only 4–5 of 7 pairs.
 
-| Товаров | Noise | lite v6 | lite v7 | stream v6 | stream v7 | scraper v6 | scraper v7 |
+| Products | Noise | lite v6 | lite v7 | stream v6 | stream v7 | scraper v6 | scraper v7 |
 |---:|:---:|---:|---:|---:|---:|---:|---:|
 | 100 | False | 0.731 | 0.695 | 0.447 | 0.475 | 1.777 | 1.845 |
 | 100 | True | 0.929 | 0.800 | 0.735 | 0.720 | 3.089 | 2.660 |
@@ -31,11 +31,11 @@ v6 — сохранённый установленный release/full из ко�
 | 10000 | False | 65.200 | 63.675 | 47.750 | 48.210 | 174.923 | 165.903 |
 | 10000 | True | 75.553 | 76.227 | 53.752 | 53.435 | 277.265 | 248.744 |
 
-## Парное ускорение: v6/v7
+## Paired speedup: v6/v7
 
-Медиана семи отношений соседних замеров v6/v7. Больше 1 — v7 быстрее. В скобках число пар, в которых v7 быстрее, из 7. Это отличается от отношения двух отдельных медиан.
+Median of seven ratios of adjacent v6/v7 measurements. Greater than 1 means v7 is faster. In parentheses is the number of pairs out of 7 where v7 is faster. This differs from the ratio of two separate medians.
 
-| Товаров | Noise | lite | stream | scraper |
+| Products | Noise | lite | stream | scraper |
 |---:|:---:|---:|---:|---:|
 | 100 | False | 1.056x (6/7) | 1.036x (4/7) | 0.951x (2/7) |
 | 100 | True | 1.161x (5/7) | 1.020x (5/7) | 1.191x (6/7) |
@@ -44,9 +44,9 @@ v6 — сохранённый установленный release/full из ко�
 | 10000 | False | 1.032x (5/7) | 1.063x (4/7) | 1.171x (4/7) |
 | 10000 | True | 1.056x (4/7) | 1.014x (4/7) | 1.242x (5/7) |
 
-## Внешние библиотеки: медианы, мс
+## External libraries: medians, ms
 
-| Товаров | Noise | selectolax | parsel | bs4+lxml | bs4+html.parser |
+| Products | Noise | selectolax | parsel | bs4+lxml | bs4+html.parser |
 |---:|:---:|---:|---:|---:|---:|
 | 100 | False | 3.156 | 14.988 | 38.101 | 39.861 |
 | 100 | True | 4.404 | 18.065 | 69.736 | 78.948 |
@@ -55,9 +55,9 @@ v6 — сохранённый установленный release/full из ко�
 | 10000 | False | 322.120 | 1486.991 | 3703.535 | 3896.323 |
 | 10000 | True | 361.062 | 2006.847 | 6231.343 | 7504.303 |
 
-## Разброс, мс
+## Spread, ms
 
-| Товаров | Noise | Версия / реализация | Min | Медиана | Max |
+| Products | Noise | Version / implementation | Min | Median | Max |
 |---:|:---:|---|---:|---:|---:|
 | 100 | False | v6: oxide_parse [lite] | 0.613 | 0.731 | 0.784 |
 | 100 | False | v6: oxide_parse [stream] | 0.413 | 0.447 | 1.074 |
@@ -120,20 +120,20 @@ v6 — сохранённый установленный release/full из ко�
 | 10000 | True | v7: bs4 + lxml | 5972.247 | 6231.343 | 7144.097 |
 | 10000 | True | v7: bs4 + html.parser | 6467.687 | 7504.303 | 8020.207 |
 
-## Ограничения
+## Limitations
 
-Это один прогон синтетической схемы на рабочем ПК. Температура, частоты, планировщик и фоновые процессы не фиксировались. Из небольших различий и 7 повторов нельзя делать вывод о статистически доказанном ускорении. Числа из старого отчёта v6 напрямую не используются для оценки прироста: базовая v6 измерена повторно рядом с v7.
+This is a single run of a synthetic schema on a workstation PC. Temperature, frequencies, scheduler, and background processes were not pinned. With small differences and 7 repeats, one cannot conclude a statistically proven speedup. Numbers from the old v6 report are not used directly to assess gains: baseline v6 was re-measured alongside v7.
 
-Тест извлекает список карточек. Ускорение раннего завершения stream для схем только из одиночных полей и асимптотика adaptive отдельно этим тестом не измеряются. JSON и XPath также не входят в эту HTML/CSS-схему.
+The test extracts a list of cards. Early-exit speedup of stream for single-field-only schemas and adaptive asymptotics are not measured separately by this test. JSON and XPath are also outside this HTML/CSS schema.
 
-## Проверки и воспроизведение
+## Checks and reproduction
 
-39 Rust-тестов, 21 Python-тест, mypy, семь примеров. В архиве исправлен отсутствующий импорт трейта Store в Rust-тесте; настройки release/full и одинаковая форма результата бенчмарка сохранены.
+39 Rust tests, 21 Python tests, mypy, seven examples. A missing Store trait import in a Rust test was fixed in the archive; release/full settings and identical benchmark result shape were preserved.
 
 ```powershell
 uv run python -u benches/bench_compare.py --baseline PATH_TO_V6 --candidate PATH_TO_V7 --sizes 100 1000 10000 --repeat 7 --cooldown 0.25 --output benchmarks/new-comparison/results.json
 ```
 
-PATH_TO_V6 и PATH_TO_V7 — каталоги с самостоятельной папкой oxide_parse, содержащей Python-файлы и соответствующий release .pyd. Для воспроизведения нужны сохранённые пакеты обеих версий; они не добавлены в Git. results.json содержит хеши пакетов/нативных модулей/исходников, версии зависимостей, все результаты и фактический порядок вызовов. run.log содержит прогресс.
+PATH_TO_V6 and PATH_TO_V7 are directories with a standalone oxide_parse folder containing Python files and the corresponding release .pyd. Reproduction requires saved packages for both versions; they are not committed to Git. results.json contains package/native module/source hashes, dependency versions, all results, and the actual call order. run.log contains progress.
 
-Версии внешних библиотек: beautifulsoup4 4.15.0, lxml 6.1.3, parsel 1.12.1, selectolax 1.0.2.
+External library versions: beautifulsoup4 4.15.0, lxml 6.1.3, parsel 1.12.1, selectolax 1.0.2.

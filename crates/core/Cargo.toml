@@ -1,6 +1,6 @@
 [package]
 name = "oxide_parse-core"
-version = "9.1.2"
+version = "9.1.3"
 edition = "2021"
 description = "Declarative extraction engine: IR -> compiled plan -> fast execution over pluggable engines"
 license = "MIT"

@@ -9,7 +9,9 @@ Rules (also in docs/index.md):
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import io
+import json
 import pathlib
 import re
 import subprocess
@@ -18,12 +20,31 @@ import sys
 import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-FILES = [ROOT / "README.md", *sorted((ROOT / "docs" / "guide").glob("*.md"))]
+FILES = [
+    ROOT / "README.md",
+    ROOT / "README.ru.md",
+    *sorted((ROOT / "docs" / "guide").glob("*.md")),
+    *sorted((ROOT / "docs" / "ru" / "guide").glob("*.md")),
+]
 FENCE = re.compile(r"^```([\w-]*)[^\n]*\n(.*?)^```[ \t]*$", re.S | re.M)
 MD_LINK = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
+CYRILLIC = re.compile(r"[\u0400-\u04FF]")
+
+STANDALONE_RU_PAIRS = [
+    ("README.md", "README.ru.md"),
+    ("CONTRIBUTING.md", "CONTRIBUTING.ru.md"),
+    ("CHANGELOG.md", "CHANGELOG.ru.md"),
+    ("SECURITY.md", "SECURITY.ru.md"),
+    ("CODE_OF_CONDUCT.md", "CODE_OF_CONDUCT.ru.md"),
+    ("CLAUDE.md", "CLAUDE.ru.md"),
+    ("fuzz/README.md", "fuzz/README.ru.md"),
+    ("crates/core/benches/corpus/README.md", "crates/core/benches/corpus/README.ru.md"),
+    ("benches/suite_v7/README_BENCHMARKS.md", "benches/suite_v7/README_BENCHMARKS.ru.md"),
+]
 
 EXPECTED_DOC_FILES = [
     "README.md",
+    "CONTRIBUTING.md",
     "CHANGELOG.md",
     "CLAUDE.md",
     "llms.txt",
@@ -47,6 +68,7 @@ EXPECTED_DOC_FILES = [
     "docs/architecture/conformance.md",
     "docs/architecture/benchmarks.md",
     "docs/architecture/publishing.md",
+    "docs/architecture/commit_standard.md",
     "docs/archive/audit_v7_v8.md",
 ]
 
@@ -87,9 +109,37 @@ def test_examples_run(path: pathlib.Path):
     assert ran, f"{path.name}: no runnable python blocks"
 
 
+def _strip_fences(text: str) -> str:
+    return FENCE.sub("", text)
+
+
+def _heading_levels(text: str) -> list[int]:
+    return [len(m.group(1)) for m in re.finditer(r"^(#{1,6})\s+", _strip_fences(text), re.M)]
+
+
+def _fence_langs(text: str) -> list[str]:
+    return [lang for lang, _, _ in blocks(text)]
+
+
+def _table_line_count(text: str) -> int:
+    return sum(1 for line in _strip_fences(text).splitlines() if re.match(r"^\s*\|.*\|\s*$", line))
+
+
+def _assert_structural_parity(en_path: pathlib.Path, ru_path: pathlib.Path) -> None:
+    en_txt = en_path.read_text(encoding="utf-8")
+    ru_txt = ru_path.read_text(encoding="utf-8")
+    rel_en = en_path.relative_to(ROOT).as_posix()
+    rel_ru = ru_path.relative_to(ROOT).as_posix()
+    assert CYRILLIC.search(ru_txt), f"{rel_ru}: expected Russian Cyrillic text"
+    assert _heading_levels(en_txt) == _heading_levels(ru_txt), f"heading mismatch: {rel_en} vs {rel_ru}"
+    assert _fence_langs(en_txt) == _fence_langs(ru_txt), f"fenced block mismatch: {rel_en} vs {rel_ru}"
+    assert _table_line_count(en_txt) == _table_line_count(ru_txt), f"table line count mismatch: {rel_en} vs {rel_ru}"
+
+
 def test_readme_length_limit():
-    lines = (ROOT / "README.md").read_text(encoding="utf-8").splitlines()
-    assert len(lines) <= 280, f"README.md has {len(lines)} lines (limit: 280)"
+    for rel in ("README.md", "README.ru.md"):
+        lines = (ROOT / rel).read_text(encoding="utf-8").splitlines()
+        assert len(lines) <= 280, f"{rel} has {len(lines)} lines (limit: 280)"
 
 
 def test_docs_tree_complete():
@@ -98,7 +148,26 @@ def test_docs_tree_complete():
 
 
 def test_relative_markdown_links():
-    doc_files = [ROOT / "README.md", *sorted((ROOT / "docs").rglob("*.md"))]
+    doc_files = [
+        ROOT / "README.md",
+        ROOT / "README.ru.md",
+        ROOT / "CONTRIBUTING.md",
+        ROOT / "CONTRIBUTING.ru.md",
+        ROOT / "SECURITY.md",
+        ROOT / "SECURITY.ru.md",
+        ROOT / "CODE_OF_CONDUCT.md",
+        ROOT / "CODE_OF_CONDUCT.ru.md",
+        ROOT / "CLAUDE.md",
+        ROOT / "CLAUDE.ru.md",
+        ROOT / "fuzz" / "README.md",
+        ROOT / "fuzz" / "README.ru.md",
+        ROOT / "crates" / "core" / "benches" / "corpus" / "README.md",
+        ROOT / "crates" / "core" / "benches" / "corpus" / "README.ru.md",
+        ROOT / "benches" / "suite_v7" / "README_BENCHMARKS.md",
+        ROOT / "benches" / "suite_v7" / "README_BENCHMARKS.ru.md",
+        *sorted((ROOT / "docs").rglob("*.md")),
+        *sorted((ROOT / "benchmarks").rglob("*.md")),
+    ]
     broken = []
     for doc in doc_files:
         text = FENCE.sub("", doc.read_text(encoding="utf-8"))
@@ -127,22 +196,140 @@ def test_llms_txt_up_to_date():
 
 
 def test_docs_and_llms_are_english_only():
-    cyrillic = re.compile(r"[\u0400-\u04FF]")
     targets = [
         ROOT / "README.md",
+        ROOT / "CONTRIBUTING.md",
+        ROOT / "SECURITY.md",
+        ROOT / "CODE_OF_CONDUCT.md",
+        ROOT / "CHANGELOG.md",
         ROOT / "CLAUDE.md",
         ROOT / "llms.txt",
         ROOT / "llms-full.txt",
+        ROOT / "fuzz" / "README.md",
+        ROOT / "crates" / "core" / "benches" / "corpus" / "README.md",
         ROOT / "benches" / "suite_v7" / "README_BENCHMARKS.md",
-        *sorted(p for p in (ROOT / "docs").rglob("*.md") if "archive" not in p.parts),
+        *sorted(p for p in (ROOT / "docs").rglob("*.md") if "archive" not in p.parts and "ru" not in p.parts),
+        *sorted(p for p in (ROOT / "benchmarks").rglob("*.md") if not p.name.endswith(".ru.md")),
     ]
     hits = []
     for path in targets:
         for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            if cyrillic.search(line):
+            if CYRILLIC.search(line):
                 hits.append(f"{path.relative_to(ROOT)}:{lineno}: {line.strip()}")
                 break
     assert not hits, f"non-English Cyrillic text found in docs: {hits}"
+
+
+def test_ru_docs_mirror_and_structural_parity():
+    docs_root = ROOT / "docs"
+    ru_root = docs_root / "ru"
+    en_docs = {p.relative_to(docs_root): p for p in docs_root.rglob("*.md") if "ru" not in p.parts}
+    ru_docs = {p.relative_to(ru_root): p for p in ru_root.rglob("*.md")}
+
+    missing_ru = sorted(rel.as_posix() for rel in en_docs.keys() - ru_docs.keys())
+    extra_ru = sorted(rel.as_posix() for rel in ru_docs.keys() - en_docs.keys())
+    assert not missing_ru, f"missing Russian doc mirrors: {missing_ru}"
+    assert not extra_ru, f"unexpected orphan files in docs/ru/: {extra_ru}"
+
+    for rel in sorted(en_docs):
+        _assert_structural_parity(en_docs[rel], ru_docs[rel])
+    for en_rel, ru_rel in STANDALONE_RU_PAIRS:
+        en_p, ru_p = ROOT / en_rel, ROOT / ru_rel
+        assert en_p.is_file() and ru_p.is_file(), f"missing pair: {en_rel} / {ru_rel}"
+        _assert_structural_parity(en_p, ru_p)
+
+
+def test_benchmarks_bilingual_parity():
+    bench_root = ROOT / "benchmarks"
+    en_reports = sorted(p for p in bench_root.rglob("*.md") if not p.name.endswith(".ru.md"))
+    ru_reports = {p for p in bench_root.rglob("*.ru.md")}
+    assert len(en_reports) >= 35
+
+    expected_ru = set()
+    for en_path in en_reports:
+        ru_path = en_path.with_name(f"{en_path.stem}.ru.md")
+        assert ru_path.is_file(), f"missing Russian benchmark report: {ru_path.relative_to(ROOT)}"
+        expected_ru.add(ru_path)
+        assert not CYRILLIC.search(en_path.read_text(encoding="utf-8")), f"Cyrillic in EN report: {en_path}"
+        _assert_structural_parity(en_path, ru_path)
+
+    orphan_ru = sorted(p.relative_to(ROOT).as_posix() for p in ru_reports - expected_ru)
+    assert not orphan_ru, f"orphan .ru.md files in benchmarks/: {orphan_ru}"
+
+
+def test_bilingual_benchmark_report_generators(tmp_path: pathlib.Path):
+    # 1. Criterion report script outputs both REPORT.md (EN) and REPORT.ru.md (RU)
+    crit_dir = tmp_path / "criterion"
+    for rel in ("early_exit_without_full_parse/iterators", "full_saved_html/lite/iterators"):
+        est = crit_dir / rel / "new" / "estimates.json"
+        est.parent.mkdir(parents=True, exist_ok=True)
+        est.write_text(
+            json.dumps({"median": {"point_estimate": 4200.0, "confidence_interval": {"lower_bound": 4000.0, "upper_bound": 4400.0}}}),
+            encoding="utf-8",
+        )
+    out_en = tmp_path / "out" / "REPORT.md"
+    res = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "benchmark_report.py"), str(crit_dir), "--output", str(out_en)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert res.returncode == 0, res.stderr or res.stdout
+    out_ru = out_en.with_name("REPORT.ru.md")
+    assert out_en.is_file() and out_ru.is_file()
+    en_txt = out_en.read_text(encoding="utf-8")
+    ru_txt = out_ru.read_text(encoding="utf-8")
+    assert not CYRILLIC.search(en_txt)
+    assert CYRILLIC.search(ru_txt)
+    assert _table_line_count(en_txt) == _table_line_count(ru_txt)
+
+    # 2. suite_v7 report formatter generates matching EN and RU reports
+    spec = importlib.util.spec_from_file_location("run_all_benchmarks", ROOT / "benches" / "suite_v7" / "run_all_benchmarks.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    suite_dir = str((ROOT / "benches" / "suite_v7").resolve())
+    added = suite_dir not in sys.path
+    if added:
+        sys.path.insert(0, suite_dir)
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        if added and suite_dir in sys.path:
+            sys.path.remove(suite_dir)
+
+    meta = {
+        "started_utc": "2026-12-05T00:00:00+00:00",
+        "platform": "TestOS",
+        "processor": "TestCPU",
+        "cpu_count": 4,
+        "python": "3.13.0",
+        "repeat": 3,
+        "cooldown_sec": 0.0,
+        "libraries": {"oxide_parse": "9.1.2"},
+        "skipped": {"selectolax [modest]": "Modest backend is deprecated since selectolax 1.0."},
+        "errors": {},
+    }
+    sections = [
+        {
+            "scenario": "01_catalog_scaling",
+            "n_products": 100,
+            "noise": False,
+            "bytes": 10240,
+            "timings": {"oxide_parse [stream]": {"median_ms": 0.5}},
+            "native_breakdown": {"stream": {"total_ms": 0.5, "rust_native_ms": 0.4, "difference_ms": 0.1}},
+        },
+        {
+            "scenario": "02_early_exit",
+            "label": "Early-Exit Test",
+            "timings": {"oxide_parse [stream]": {"median_ms": 0.08, "min_ms": 0.07, "iqr_ms": 0.01, "max_ms": 0.09}},
+        },
+    ]
+    suite_en = mod.format_markdown_report(meta, sections, lang="en")
+    suite_ru = mod.format_markdown_report(meta, sections, lang="ru")
+    assert not CYRILLIC.search(suite_en)
+    assert CYRILLIC.search(suite_ru)
+    assert _heading_levels(suite_en) == _heading_levels(suite_ru)
+    assert _table_line_count(suite_en) == _table_line_count(suite_ru)
 
 
 def test_public_docstrings_have_examples_and_doctests_pass():

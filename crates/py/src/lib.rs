@@ -39,12 +39,48 @@ fn borrow_source<'a>(obj: &'a Bound<'_, PyAny>) -> PyResult<Cow<'a, str>> {
     )))
 }
 
+const SMALL_KEYS_CAP: usize = 24;
+
 /// Cache of the (interned) key strings created while converting one result: 10 000 records share the same
-/// handful of `PyString`s instead of interning "price" 10 000 times.
-type KeyCache<'a, 'py> = std::collections::HashMap<&'a str, Bound<'py, PyString>>;
+/// handful of `PyString`s instead of interning "price" 10 000 times, without SipHash overhead for <= 24 keys.
+enum KeyCache<'a, 'py> {
+    Small(Vec<(&'a str, Bound<'py, PyString>)>),
+    Map(std::collections::HashMap<&'a str, Bound<'py, PyString>>),
+}
+
+impl<'a, 'py> KeyCache<'a, 'py> {
+    #[inline]
+    fn new() -> Self {
+        KeyCache::Small(Vec::with_capacity(16))
+    }
+
+    #[inline]
+    fn get_or_intern(&mut self, py: Python<'py>, k: &'a str) -> Bound<'py, PyString> {
+        match self {
+            KeyCache::Small(v) => {
+                for (ek, ev) in v.iter() {
+                    if *ek == k {
+                        return ev.clone();
+                    }
+                }
+                let py_s = PyString::intern(py, k);
+                if v.len() < SMALL_KEYS_CAP {
+                    v.push((k, py_s.clone()));
+                } else {
+                    let mut m: std::collections::HashMap<&'a str, Bound<'py, PyString>> =
+                        v.drain(..).collect();
+                    m.insert(k, py_s.clone());
+                    *self = KeyCache::Map(m);
+                }
+                py_s
+            }
+            KeyCache::Map(m) => m.entry(k).or_insert_with(|| PyString::intern(py, k)).clone(),
+        }
+    }
+}
 
 fn to_py<'py>(py: Python<'py>, v: &Value) -> PyResult<Bound<'py, PyAny>> {
-    let mut keys: KeyCache<'_, 'py> = KeyCache::with_capacity(16);
+    let mut keys = KeyCache::new();
     to_py_cached(py, v, &mut keys)
 }
 
@@ -66,8 +102,8 @@ fn to_py_cached<'a, 'py>(py: Python<'py>, v: &'a Value, keys: &mut KeyCache<'a, 
             let d = PyDict::new(py);
             for (k, x) in m {
                 let val = to_py_cached(py, x, keys)?;
-                let key = keys.entry(k.as_str()).or_insert_with(|| PyString::intern(py, k));
-                d.set_item(&*key, val)?;
+                let key = keys.get_or_intern(py, k.as_str());
+                d.set_item(&key, val)?;
             }
             d.into_any()
         }
@@ -221,7 +257,7 @@ impl PyPlan {
         });
         let mut items = Vec::with_capacity(results.len());
         let mut errors: Vec<(usize, String)> = Vec::new();
-        let mut keys: KeyCache<'_, 'py> = KeyCache::with_capacity(16);
+        let mut keys = KeyCache::new();
         for (i, r) in results.iter().enumerate() {
             match r {
                 Ok(v) => items.push(to_py_cached(py, v, &mut keys)?),
@@ -246,7 +282,7 @@ impl PyPlan {
             .allow_threads(|| slices.par_iter().map(|s| engine.extract(s.as_ref(), Value::Null)).collect::<Result<Vec<_>, Error>>())
             .map_err(err)?;
         let mut items = Vec::with_capacity(results.len());
-        let mut keys: KeyCache<'_, 'py> = KeyCache::with_capacity(16);
+        let mut keys = KeyCache::new();
         for v in &results {
             items.push(to_py_cached(py, v, &mut keys)?);
         }

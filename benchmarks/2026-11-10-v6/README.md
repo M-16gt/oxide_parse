@@ -1,25 +1,25 @@
-# Локальный бенчмарк oxide_parse v6 — 10 ноября 2026
+# Local benchmark oxide_parse v6 — November 10, 2026
 
-ПК: Intel N97, 4 ядра / 4 потока, 16 ГБ RAM (15.75 GiB по данным Windows).
-ОС: Windows-11-10.0.26200-SP0. Python: 3.13.7 (tags/v3.13.7:bcee1c3, Aug 14 2025, 14:15:11) [MSC v.1944 64 bit (AMD64)].
+PC: Intel N97, 4 cores / 4 threads, 16 GB RAM (15.75 GiB per Windows).
+OS: Windows-11-10.0.26200-SP0. Python: 3.13.7 (tags/v3.13.7:bcee1c3, Aug 14 2025, 14:15:11) [MSC v.1944 64 bit (AMD64)].
 
-Замерены 100, 1000 и 10000 товаров, каждый размер с noise и без. Noise добавляет 110 байт неиспользуемой разметки после каждого товара. Все реализации извлекают одинаковый объект с заголовком страницы и полным списком товаров. Равенство результатов проверяется на прогреве и после каждого замера.
+Measured 100, 1000, and 10000 products, each size with and without noise. Noise adds 110 bytes of unused markup after each product. All implementations extract the same object with the page title and full product list. Result equality is verified during warmup and after every measurement.
 
-Один прогрев и семь измерений на реализацию в каждом сценарии. Порядок реализаций перемешивается перед каждым раундом с seed=20261108. Сценарии выполняются последовательно. GC включён; gc.collect() вызывается перед каждым измерением вне таймера. Проверка результата и освобождение возвращённого объекта выполняются после остановки таймера.
+One warmup and seven measurements per implementation in each scenario. Implementation order is shuffled before each round with seed=20261108. Scenarios run sequentially. GC is enabled; gc.collect() is called before each measurement outside the timer. Result validation and freeing of the returned object are performed after stopping the timer.
 
-Время включает разбор HTML, извлечение и создание Python-результата одного документа. Планы oxide_parse компилируются заранее. Генерация HTML, импорт, компиляция планов и проверка результата в измерения не входят. Здесь измеряется Python API. Чистый Rust и extract_many требуют отдельных замеров.
+Time includes HTML parsing, extraction, and creating the Python result for a single document. oxide_parse plans are compiled in advance. HTML generation, imports, plan compilation, and result validation are excluded from the measurements. This measures the Python API. Pure Rust and extract_many require separate benchmarks.
 
-Сборка настроена как release + full. SHA-256 загруженного расширения: `ce843d351d0d32a400b2447ffad7a008ded06a621b4a445bfc6d9ac9148bb794`. Измерялся рабочий код v6 до коммита, базовый коммит: `69c565b57dfdd3bb7f4ba824b89564b44b8b9987`. Хеши исходников и все отдельные измерения сохранены в results.json.
+Build is configured as release + full. SHA-256 of the loaded extension: `ce843d351d0d32a400b2447ffad7a008ded06a621b4a445bfc6d9ac9148bb794`. Measured working v6 code prior to commit; base commit: `69c565b57dfdd3bb7f4ba824b89564b44b8b9987`. Source hashes and all individual measurements are saved in results.json.
 
-Это один полный прогон на рабочем ПК под Windows. Нагрузка ОС, температура CPU и планировщик не изолированы. Для оценки разброса приведены min/max. Результаты относятся к этой синтетической схеме и могут отличаться на других страницах.
+This is a single full run on a workstation PC under Windows. OS load, CPU temperature, and scheduler are not isolated. Min/max values are provided to assess variance. Results apply to this synthetic schema and may differ on other pages.
 
-## Медианы, миллисекунды
+## Medians, milliseconds
 
-Stream оказался самым быстрым во всех шести сценариях. На 10000 товаров он быстрее lite в 1.43 раза без noise и в 1.40 раза с noise.
+Stream was the fastest across all six scenarios. At 10000 products it is faster than lite by 1.43x without noise and 1.40x with noise.
 
-В этом прогоне 10000 товаров с noise обработались быстрее, чем без noise, в том числе у selectolax, parsel и bs4. Это показывает влияние меняющихся условий запуска; из этих двух сценариев нельзя заключить, что добавление noise ускоряет парсер. Для оценки эффекта noise нужны дополнительные чередующиеся прогоны в более стабильных условиях.
+In this run, 10000 products with noise were processed faster than without noise, including by selectolax, parsel, and bs4. This reflects changing run conditions; one cannot conclude from these two scenarios that adding noise speeds up the parser. Evaluating the effect of noise requires additional interleaved runs under more stable conditions.
 
-| Товаров | Noise | KiB | lite | stream | scraper | selectolax | parsel | bs4+lxml | bs4+html.parser |
+| Products | Noise | KiB | lite | stream | scraper | selectolax | parsel | bs4+lxml | bs4+html.parser |
 |---:|:---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | 100 | False | 19.347 | 0.771 | 0.517 | 1.652 | 4.286 | 21.004 | 50.221 | 52.170 |
 | 100 | True | 30.089 | 0.868 | 0.658 | 6.287 | 5.013 | 16.514 | 64.668 | 71.756 |
@@ -28,11 +28,11 @@ Stream оказался самым быстрым во всех шести сц�
 | 10000 | False | 2015.060 | 110.219 | 77.309 | 244.790 | 465.774 | 2081.998 | 5897.177 | 6603.183 |
 | 10000 | True | 3089.278 | 86.311 | 61.663 | 266.923 | 377.909 | 1744.584 | 6461.718 | 7381.433 |
 
-## Сравнение с прошлым замером v3
+## Comparison with previous v3 benchmark
 
-Отношение v3/v6: больше 1 означает ускорение v6. Прогоны выполнены в разные дни; изменения фоновой нагрузки могут влиять на сравнение.
+v3/v6 ratio: greater than 1 means v6 is faster. Runs were performed on different days; changes in background load may affect the comparison.
 
-| Товаров | Noise | lite | stream | scraper | selectolax (контроль) |
+| Products | Noise | lite | stream | scraper | selectolax (control) |
 |---:|:---:|---:|---:|---:|---:|
 | 100 | False | 1.13x | 2.00x | 1.03x | 0.82x |
 | 100 | True | 1.19x | 1.79x | 0.42x | 0.71x |
@@ -41,9 +41,9 @@ Stream оказался самым быстрым во всех шести сц�
 | 10000 | False | 0.70x | 1.29x | 0.68x | 0.66x |
 | 10000 | True | 1.10x | 2.14x | 1.07x | 1.13x |
 
-## Диапазоны измерений, миллисекунды
+## Measurement ranges, milliseconds
 
-| Товаров | Noise | Реализация | Min | Медиана | Max |
+| Products | Noise | Implementation | Min | Median | Max |
 |---:|:---:|---|---:|---:|---:|
 | 100 | False | oxide_parse [lite] | 0.668 | 0.771 | 1.715 |
 | 100 | False | oxide_parse [stream] | 0.485 | 0.517 | 1.609 |
@@ -88,7 +88,7 @@ Stream оказался самым быстрым во всех шести сц�
 | 10000 | True | bs4 + lxml | 5680.964 | 6461.718 | 7182.355 |
 | 10000 | True | bs4 + html.parser | 6811.810 | 7381.433 | 8211.559 |
 
-## Версии библиотек
+## Library versions
 
 - oxide-parse 0.1.0
 - beautifulsoup4 4.15.0
@@ -96,11 +96,11 @@ Stream оказался самым быстрым во всех шести сц�
 - parsel 1.12.1
 - selectolax 1.0.2
 
-## Повторение
+## Reproduction
 
 ```powershell
 uv sync
 uv run python -u benches/bench_suite.py --sizes 100 1000 10000 --repeat 7 --output benchmarks/new-run/results.json
 ```
 
-results.json содержит 294 отдельных измерения, порядки вызовов, версии, параметры запуска и хеши кода. run.log содержит вывод прогона.
+results.json contains 294 individual measurements, call orders, versions, run parameters, and code hashes. run.log contains the run output.

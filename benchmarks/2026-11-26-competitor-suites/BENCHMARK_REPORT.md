@@ -1,11 +1,11 @@
-# Полный отчет бенчмарков `oxide_parse` — 2026-11-26
+# `oxide_parse` Full Benchmark Report — 2026-11-26
 
-## Окружение и версии библиотек
-- **ОС / Платформа:** `Windows-11-10.0.26200-SP0`
-- **Процессор / Ядра:** `Intel64 Family 6 Model 190 Stepping 0, GenuineIntel` (4 лог. ядер)
+## Environment & Library Versions
+- **OS / Platform:** `Windows-11-10.0.26200-SP0`
+- **CPU / Cores:** `Intel64 Family 6 Model 190 Stepping 0, GenuineIntel` (4 logical cores)
 - **Python:** `3.13.7 (tags/v3.13.7:bcee1c3, Aug 14 2025, 14:15:11) [MSC v.1944 64 bit (AMD64)]`
-- **Параметры прогона:** `repeat=5`, `cooldown=0.5s`
-- **Обнаруженные библиотеки:**
+- **Run parameters:** `repeat=5`, `cooldown=0.5s`
+- **Detected libraries:**
   - `bs4`: **4.15.0**
   - `crawl4ai`: **local-strategy**
   - `frostwork`: **0.2.2**
@@ -17,9 +17,9 @@
   - `scrapling`: **0.5.1**
   - `selectolax`: **1.0.2**
 
-## 2. Результаты по всем специальным сценариям
+## 2. Scenario Results
 ### HTML -> Markdown for RAG (300 blocks, 103.5 KiB)
-| Реализация | Медиана (мс) | Min (мс) | IQR (мс) | Max (мс) | Отставание от лидера |
+| Implementation | Median (ms) | Min (ms) | IQR (ms) | Max (ms) | Ratio vs Leader |
 |---|---:|---:|---:|---:|---:|
 | `oxide_parse [lite]` | **1.299** | 1.143 | 0.148 | 2.363 | x1.00 |
 | `oxide_parse [scraper]` | **5.780** | 4.923 | 2.164 | 9.882 | x4.45 |
@@ -27,7 +27,7 @@
 | `markdownify` | **165.929** | 151.305 | 25.120 | 208.987 | x127.74 |
 
 ### Scrapling Bench: 5000 Nested Elements (408.5 KiB)
-| Реализация | Медиана (мс) | Min (мс) | IQR (мс) | Max (мс) | Отставание от лидера |
+| Implementation | Median (ms) | Min (ms) | IQR (ms) | Max (ms) | Ratio vs Leader |
 |---|---:|---:|---:|---:|---:|
 | `oxide_parse [lite]` | **7.331** | 5.226 | 0.865 | 8.200 | x1.00 |
 | `oxide_parse [stream]` | **7.464** | 5.047 | 2.891 | 8.896 | x1.02 |
@@ -40,14 +40,14 @@
 | `bs4 + lxml` | **557.566** | 489.065 | 107.587 | 1504.964 | x76.05 |
 
 ### Scrapling Bench: find_similar vs adaptive list on 500 cards (52.2 KiB)
-| Реализация | Медиана (мс) | Min (мс) | IQR (мс) | Max (мс) | Отставание от лидера |
+| Implementation | Median (ms) | Min (ms) | IQR (ms) | Max (ms) | Ratio vs Leader |
 |---|---:|---:|---:|---:|---:|
 | `oxide_parse [lite] (adaptive list)` | **8.610** | 7.594 | 0.364 | 9.968 | x1.00 |
 | `oxide_parse [scraper] (adaptive list)` | **10.379** | 8.630 | 2.068 | 17.535 | x1.21 |
 | `scrapling [find_similar]` | **48.261** | 46.677 | 14.326 | 75.409 | x5.60 |
 
 ### Selectolax Bench: Strip script/style + body text + 800 links (83.9 KiB)
-| Реализация | Медиана (мс) | Min (мс) | IQR (мс) | Max (мс) | Отставание от лидера |
+| Implementation | Median (ms) | Min (ms) | IQR (ms) | Max (ms) | Ratio vs Leader |
 |---|---:|---:|---:|---:|---:|
 | `oxide_parse [stream]` | **1.097** | 0.996 | 2.011 | 3.884 | x1.00 |
 | `oxide_parse [lite]` | **1.273** | 1.115 | 0.153 | 3.089 | x1.16 |
@@ -58,7 +58,7 @@
 | `bs4 + lxml` | **97.628** | 91.337 | 7.129 | 102.408 | x88.95 |
 
 ### Frostwork Bench: Grouped Page (header + 2000 offers, 334.2 KiB)
-| Реализация | Медиана (мс) | Min (мс) | IQR (мс) | Max (мс) | Отставание от лидера |
+| Implementation | Median (ms) | Min (ms) | IQR (ms) | Max (ms) | Ratio vs Leader |
 |---|---:|---:|---:|---:|---:|
 | `oxide_parse [stream]` | **8.274** | 7.386 | 2.266 | 10.603 | x1.00 |
 | `oxide_parse [lite]` | **13.161** | 9.809 | 0.316 | 13.681 | x1.59 |
@@ -69,7 +69,7 @@
 | `scrapling` | **346.783** | 273.623 | 89.991 | 414.063 | x41.91 |
 
 ### Frostwork Bench: first_only Early Exit (1591 KiB)
-| Реализация | Медиана (мс) | Min (мс) | IQR (мс) | Max (мс) | Отставание от лидера |
+| Implementation | Median (ms) | Min (ms) | IQR (ms) | Max (ms) | Ratio vs Leader |
 |---|---:|---:|---:|---:|---:|
 | `frostwork [first_only]` | **0.335** | 0.257 | 0.228 | 1.875 | x1.00 |
 | `oxide_parse [stream]` | **1.787** | 1.145 | 0.469 | 3.287 | x5.33 |
@@ -79,7 +79,7 @@
 | `parsel` | **244.615** | 218.865 | 26.483 | 249.042 | x729.98 |
 
 ### Parsel/Scrapy Quotes Bench (500 quotes with nested tags, 153.0 KiB)
-| Реализация | Медиана (мс) | Min (мс) | IQR (мс) | Max (мс) | Отставание от лидера |
+| Implementation | Median (ms) | Min (ms) | IQR (ms) | Max (ms) | Ratio vs Leader |
 |---|---:|---:|---:|---:|---:|
 | `oxide_parse [lite]` | **4.022** | 3.469 | 0.571 | 4.248 | x1.00 |
 | `frostwork` | **4.594** | 4.240 | 1.240 | 5.970 | x1.14 |
@@ -91,7 +91,7 @@
 | `bs4 + lxml` | **272.403** | 271.216 | 1.745 | 305.771 | x67.73 |
 
 ### Crawl4AI Nested E-commerce Catalog (30x4 products, 92.9 KiB)
-| Реализация | Медиана (мс) | Min (мс) | IQR (мс) | Max (мс) | Отставание от лидера |
+| Implementation | Median (ms) | Min (ms) | IQR (ms) | Max (ms) | Ratio vs Leader |
 |---|---:|---:|---:|---:|---:|
 | `oxide_parse [lite]` | **3.958** | 3.706 | 0.314 | 5.196 | x1.00 |
 | `oxide_parse [scraper]` | **9.244** | 7.889 | 0.663 | 13.423 | x2.34 |
@@ -101,9 +101,9 @@
 | `crawl4ai [JsonCss]` | **334.872** | 253.897 | 90.839 | 389.298 | x84.61 |
 
 
-## Пропущенные реализации
+## Skipped Implementations
 
 
-Один прогрев, случайный порядок реализаций в каждом раунде, GC перед таймером. Каждый измеренный результат проверяется. Пауза cooldown выполняется между группами сценариев. Размеры представлены в байтах UTF-8.
+One warmup run, randomized order per round, GC run before timing, and all outputs verified. Cooldown pauses run between scenario groups. Sizes are in UTF-8 bytes.
 
-Нагрузка ОС, температура и частоты CPU не фиксировались. Quick предназначен для проверки работоспособности. Сравнение времени относится к конкретным схемам и размерам этого прогона.
+OS background load, thermals, and CPU clocks were not pinned. `--quick` checks functionality on smaller catalogs.

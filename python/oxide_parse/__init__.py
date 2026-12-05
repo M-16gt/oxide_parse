@@ -94,4 +94,4 @@ __all__ = [
     "validate_ir",
     "ir_schema",
 ]
-__version__ = "9.1.2"
+__version__ = "9.1.3"

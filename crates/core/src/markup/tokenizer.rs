@@ -28,8 +28,39 @@ pub struct Tokenizer<'a> {
     xml_mode: bool,
 }
 
+const C_WS: u8 = 1;
+const C_TAG_END: u8 = 2;
+const C_ATTR_END: u8 = 4;
+const C_MARKUP_START: u8 = 8;
+
+const BYTE_CLASS: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        let b = i as u8;
+        let ws = matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c);
+        let mut flags = 0u8;
+        if ws {
+            flags |= C_WS | C_TAG_END | C_ATTR_END;
+        }
+        if b == b'>' || b == b'/' {
+            flags |= C_TAG_END;
+        }
+        if b == b'=' || b == b'/' {
+            flags |= C_ATTR_END;
+        }
+        if b.is_ascii_alphabetic() || b == b'/' || b == b'!' || b == b'?' {
+            flags |= C_MARKUP_START;
+        }
+        t[i] = flags;
+        i += 1;
+    }
+    t
+};
+
+#[inline(always)]
 fn is_ws(c: u8) -> bool {
-    matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0c)
+    BYTE_CLASS[c as usize] & C_WS != 0
 }
 
 #[inline]
@@ -192,20 +223,18 @@ impl<'a> Tokenizer<'a> {
                     continue;
                 }
                 let is_tag_start = c.is_ascii_alphabetic() || (self.xml_mode && c == b'_');
-                let is_end_start = self.pos + 2 < len
-                    && (b[self.pos + 2].is_ascii_alphabetic()
-                        || (self.xml_mode && b[self.pos + 2] == b'_'));
-                if c == b'/' && is_end_start {
-                    return Some(self.end_tag());
+                if is_tag_start {
+                    return Some(self.start_tag());
                 }
                 if c == b'/' && self.pos + 2 < len {
+                    let next_c = b[self.pos + 2];
+                    if next_c.is_ascii_alphabetic() || (self.xml_mode && next_c == b'_') {
+                        return Some(self.end_tag());
+                    }
                     self.pos = memchr(b'>', &b[self.pos + 2..])
                         .map(|o| self.pos + 2 + o + 1)
                         .unwrap_or(len);
                     continue;
-                }
-                if is_tag_start {
-                    return Some(self.start_tag());
                 }
                 if c == b'!' || c == b'?' {
                     self.skip_declaration();
@@ -231,7 +260,9 @@ impl<'a> Tokenizer<'a> {
                 }
                 Some(off) => {
                     let j = i + off;
-                    let starts_markup = matches!(b.get(j + 1), Some(&c) if c.is_ascii_alphabetic() || c == b'/' || c == b'!' || c == b'?');
+                    let starts_markup = b
+                        .get(j + 1)
+                        .is_some_and(|&c| BYTE_CLASS[c as usize] & C_MARKUP_START != 0);
                     if starts_markup {
                         i = j;
                         break;
@@ -282,7 +313,7 @@ impl<'a> Tokenizer<'a> {
         let len = b.len();
         let name_start = self.pos + 1;
         let mut i = name_start;
-        while i < len && !is_ws(b[i]) && b[i] != b'>' && b[i] != b'/' {
+        while i < len && BYTE_CLASS[b[i] as usize] & C_TAG_END == 0 {
             i += 1;
         }
         let name = &self.src[name_start..i];
@@ -297,18 +328,27 @@ impl<'a> Tokenizer<'a> {
                     }
                     Some(off) => {
                         let hit = i + off;
-                        let mut k = hit;
-                        while k > i {
-                            k -= 1;
-                            if !is_ws(b[k]) {
-                                prev_sig = b[k];
-                                break;
-                            }
-                        }
                         let c = b[hit];
                         if c == b'>' {
                             i = hit;
                             break;
+                        }
+                        if hit > i {
+                            let prev = b[hit - 1];
+                            if prev == b'=' {
+                                prev_sig = b'=';
+                            } else if !is_ws(prev) {
+                                prev_sig = prev;
+                            } else {
+                                let mut k = hit - 1;
+                                while k > i {
+                                    k -= 1;
+                                    if !is_ws(b[k]) {
+                                        prev_sig = b[k];
+                                        break;
+                                    }
+                                }
+                            }
                         }
                         if prev_sig == b'=' {
                             match memchr(c, &b[hit + 1..]) {
@@ -331,17 +371,23 @@ impl<'a> Tokenizer<'a> {
         }
         let attrs = &self.src[attrs_start..i];
         self.pos = if i < len { i + 1 } else { len };
-        let trimmed = attrs.trim_end();
-        let self_closing = if self.xml_mode {
-            trimmed.ends_with('/')
+        let self_closing = if attrs.is_empty() {
+            false
         } else {
-            trimmed.ends_with('/')
-                && (trimmed.len() == 1 || {
-                    let before = trimmed.as_bytes()[trimmed.len() - 2];
-                    is_ws(before) || before == b'"' || before == b'\''
-                })
+            let ab = attrs.as_bytes();
+            let mut tend = ab.len();
+            while tend > 0 && is_ws(ab[tend - 1]) {
+                tend -= 1;
+            }
+            tend > 0
+                && ab[tend - 1] == b'/'
+                && (self.xml_mode
+                    || tend == 1
+                    || is_ws(ab[tend - 2])
+                    || ab[tend - 2] == b'"'
+                    || ab[tend - 2] == b'\'')
         };
-        if !self.xml_mode {
+        if !self.xml_mode && name.len() >= 3 {
             if !self_closing && is_foreign_name(name) {
                 self.foreign += 1;
             }
@@ -362,11 +408,11 @@ impl<'a> Tokenizer<'a> {
         let b = self.src.as_bytes();
         let name_start = self.pos + 2;
         let mut i = name_start;
-        while i < b.len() && !is_ws(b[i]) && b[i] != b'>' && b[i] != b'/' {
+        while i < b.len() && BYTE_CLASS[b[i] as usize] & C_TAG_END == 0 {
             i += 1;
         }
         let name = &self.src[name_start..i];
-        if self.foreign > 0 && is_foreign_name(name) {
+        if self.foreign > 0 && name.len() >= 3 && is_foreign_name(name) {
             self.foreign -= 1;
         }
         if i < b.len() && b[i] == b'>' {
@@ -415,7 +461,7 @@ impl<'a> Iterator for Attrs<'a> {
                 return None;
             }
             let start = self.i;
-            while self.i < len && !is_ws(b[self.i]) && b[self.i] != b'=' && b[self.i] != b'/' {
+            while self.i < len && BYTE_CLASS[b[self.i] as usize] & C_ATTR_END == 0 {
                 self.i += 1;
             }
             if self.i == start {
@@ -423,6 +469,15 @@ impl<'a> Iterator for Attrs<'a> {
                 continue;
             }
             let name = &self.src[start..self.i];
+            if self.i + 1 < len && b[self.i] == b'=' {
+                let q = b[self.i + 1];
+                if q == b'"' || q == b'\'' {
+                    let vs = self.i + 2;
+                    let ve = memchr(q, &b[vs..]).map(|o| vs + o).unwrap_or(len);
+                    self.i = if ve < len { ve + 1 } else { len };
+                    return Some((name, Some(&self.src[vs..ve])));
+                }
+            }
             let mut j = self.i;
             while j < len && is_ws(b[j]) {
                 j += 1;
@@ -457,8 +512,11 @@ impl<'a> Iterator for Attrs<'a> {
 
 /// Raw value of attribute `key` (case-insensitive). A valueless attribute is `Some("")`.
 pub fn find_attr<'a>(raw: &'a str, key: &str) -> Option<&'a str> {
+    if raw.len() < key.len() {
+        return None;
+    }
     attrs(raw)
-        .find(|(n, _)| n.eq_ignore_ascii_case(key))
+        .find(|(n, _)| n.len() == key.len() && n.eq_ignore_ascii_case(key))
         .map(|(_, v)| v.unwrap_or(""))
 }
 

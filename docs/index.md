@@ -1,5 +1,7 @@
 # `oxide_parse` Documentation
 
+English | [Russian](ru/index.md)
+
 Organized by task: guides with runnable examples, ready-to-use LLM prompts, concise references, and core internals.
 
 ## Where to Start
@@ -48,6 +50,7 @@ Organized by task: guides with runnable examples, ready-to-use LLM prompts, conc
 | [architecture/conformance.md](architecture/conformance.md) | Conformance suites: html5lib, cascadia, Sizzle, libxml2 |
 | [architecture/benchmarks.md](architecture/benchmarks.md) | Benchmark methodology and bottleneck analysis |
 | [architecture/publishing.md](architecture/publishing.md) | Cross-platform wheel builds and PyPI publishing |
+| [architecture/commit_standard.md](architecture/commit_standard.md) | Commit message layout, types, scopes, and verification block rules |
 | [CHANGELOG.md](../CHANGELOG.md) | Release history |
 | [archive/audit_v7_v8.md](archive/audit_v7_v8.md) | Archived v7-v8 audit notes |
 | [archive/roadmap_v7_v8.md](archive/roadmap_v7_v8.md) | Archived v7-v9 roadmap notes |

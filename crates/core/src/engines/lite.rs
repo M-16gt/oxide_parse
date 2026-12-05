@@ -11,6 +11,7 @@ use crate::ir::Expr;
 use crate::markup::arena::{Doc, Kind, NIL};
 use crate::markup::css::{ElemView, Selector};
 use crate::markup::events::is_void;
+use crate::markup::tag::TagId;
 use crate::markup::{entities, tokenizer};
 use crate::plan::Plan;
 use crate::value::Value;
@@ -60,6 +61,15 @@ impl<'d, 'a> ElemView for Elem<'d, 'a> {
         match self.doc.node(self.id).kind {
             Kind::Element { name, .. } => name,
             _ => "",
+        }
+    }
+
+    #[inline]
+    fn tag_id(&self) -> Option<u8> {
+        if self.doc.xml_mode {
+            None
+        } else {
+            Some(self.doc.tags[self.id as usize])
         }
     }
 
@@ -273,6 +283,30 @@ impl<'d, 'a> LiteDom<'d, 'a> {
     /// Text nodes below `root` in document order, skipping `<script>` and `<style>` descendant subtrees and emitting
     /// `decode: false` nodes (such as XML CDATA and direct rawtext children) verbatim.
     fn walk_text<F: FnMut(&str)>(&self, root: u32, skip: &HashSet<usize>, mut f: F) {
+        if skip.is_empty() && !self.doc.xml_mode {
+            let mut idx = root as usize + 1;
+            let end = self.doc.subtree_end(root);
+            let tags = &self.doc.tags;
+            let nodes = &self.doc.nodes;
+            while idx < end {
+                let t = tags[idx];
+                if t == TagId::TEXT.0 {
+                    if let Kind::Text { text, decode } = nodes[idx].kind {
+                        if decode {
+                            f(&entities::decode(text));
+                        } else {
+                            f(text);
+                        }
+                    }
+                    idx += 1;
+                } else if t == TagId::SCRIPT.0 || t == TagId::STYLE.0 {
+                    idx = self.doc.subtree_end(idx as u32);
+                } else {
+                    idx += 1;
+                }
+            }
+            return;
+        }
         let mut cur = self.doc.next_preorder(root, root);
         while cur != NIL {
             match self.doc.node(cur).kind {
@@ -295,6 +329,120 @@ impl<'d, 'a> LiteDom<'d, 'a> {
                 Kind::Document => {}
             }
             cur = self.doc.next_preorder(cur, root);
+        }
+    }
+
+    #[inline]
+    fn text_cow(&self, node: u32) -> Cow<'a, str> {
+        let n = self.doc.node(node);
+        if n.first_child == NIL {
+            return Cow::Borrowed("");
+        }
+        if n.first_child == n.last_child {
+            if let Kind::Text { text, decode } = self.doc.node(n.first_child).kind {
+                return if decode {
+                    entities::decode(text)
+                } else {
+                    Cow::Borrowed(text)
+                };
+            }
+        }
+        let mut out = String::new();
+        self.walk_text(node, &HashSet::new(), |s| out.push_str(s));
+        Cow::Owned(out)
+    }
+
+    #[inline]
+    fn attr_cow(&self, node: u32, name: &str) -> Option<Cow<'a, str>> {
+        match self.doc.node(node).kind {
+            Kind::Element { attrs, .. } => tokenizer::find_attr(attrs, name).map(entities::decode_attr),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn select_visit(&self, root: u32, sel: &Selector, mut on_match: impl FnMut(u32) -> bool) {
+        let start = root as usize + 1;
+        let end = self.doc.subtree_end(root);
+        if start >= end {
+            return;
+        }
+        let tags = &self.doc.tags;
+        let nodes = &self.doc.nodes;
+        let req_attrs = sel.requires_attrs();
+        if !self.doc.xml_mode {
+            if let Some(tid) = sel.single_tag() {
+                for off in memchr::memchr_iter(tid.0, &tags[start..end]) {
+                    let id = (start + off) as u32;
+                    if req_attrs {
+                        if let Kind::Element { attrs, .. } = nodes[id as usize].kind {
+                            if attrs.is_empty() {
+                                continue;
+                            }
+                        }
+                    }
+                    if sel.matches(&Elem { doc: self.doc, id, scope: root }) && on_match(id) {
+                        return;
+                    }
+                }
+                return;
+            }
+            if let Some(bloom) = sel.tag_bloom() {
+                for idx in start..end {
+                    let t = tags[idx];
+                    if t < TagId::UNKNOWN.0 || (bloom & TagId(t).bloom_bit()) == 0 {
+                        continue;
+                    }
+                    if req_attrs {
+                        if let Kind::Element { attrs, .. } = nodes[idx].kind {
+                            if attrs.is_empty() {
+                                continue;
+                            }
+                        }
+                    }
+                    let id = idx as u32;
+                    if sel.matches(&Elem { doc: self.doc, id, scope: root }) && on_match(id) {
+                        return;
+                    }
+                }
+                return;
+            }
+            for idx in start..end {
+                let t = tags[idx];
+                if t < TagId::UNKNOWN.0 {
+                    continue;
+                }
+                if let Kind::Element { name, attrs } = nodes[idx].kind {
+                    if req_attrs && attrs.is_empty() {
+                        continue;
+                    }
+                    let id = idx as u32;
+                    if sel.may_match_tag_with_id(Some(TagId(t)), name)
+                        && sel.matches(&Elem { doc: self.doc, id, scope: root })
+                        && on_match(id)
+                    {
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+        for idx in start..end {
+            if tags[idx] < TagId::UNKNOWN.0 {
+                continue;
+            }
+            if let Kind::Element { name, attrs } = nodes[idx].kind {
+                if req_attrs && attrs.is_empty() {
+                    continue;
+                }
+                let id = idx as u32;
+                if sel.may_match_tag(name)
+                    && sel.matches(&Elem { doc: self.doc, id, scope: root })
+                    && on_match(id)
+                {
+                    return;
+                }
+            }
         }
     }
 
@@ -324,19 +472,19 @@ impl<'d, 'a> Dom for LiteDom<'d, 'a> {
     }
 
     fn select(&self, node: &u32, sel: &Selector, first_only: bool, out: &mut Vec<u32>) {
-        let root = *node;
-        let mut cur = self.doc.next_preorder(root, root);
-        while cur != NIL {
-            if let Kind::Element { name, .. } = self.doc.node(cur).kind {
-                if sel.may_match_tag(name) && sel.matches(&Elem { doc: self.doc, id: cur, scope: root }) {
-                    out.push(cur);
-                    if first_only {
-                        return;
-                    }
-                }
-            }
-            cur = self.doc.next_preorder(cur, root);
-        }
+        self.select_visit(*node, sel, |id| {
+            out.push(id);
+            first_only
+        });
+    }
+
+    fn select_first(&self, node: &u32, sel: &Selector) -> Option<u32> {
+        let mut hit = None;
+        self.select_visit(*node, sel, |id| {
+            hit = Some(id);
+            true
+        });
+        hit
     }
 
     const MULTI_SELECT: bool = true;
@@ -362,20 +510,35 @@ impl<'d, 'a> Dom for LiteDom<'d, 'a> {
             }
             return;
         }
+        let root = *node;
+        let start = root as usize + 1;
+        let end = self.doc.subtree_end(root);
+        if start >= end {
+            return;
+        }
         // bit k set = selector k still collects
         let mut active: u64 = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
         let want_id = sels.iter().any(|s| s.hint_needs().0);
         let want_class = sels.iter().any(|s| s.hint_needs().1);
-        let root = *node;
-        let mut cur = self.doc.next_preorder(root, root);
-        while cur != NIL && active != 0 {
-            if let Kind::Element { name, attrs } = self.doc.node(cur).kind {
+        let tags = &self.doc.tags;
+        let nodes = &self.doc.nodes;
+        let xml = self.doc.xml_mode;
+        for idx in start..end {
+            if active == 0 {
+                break;
+            }
+            let t = tags[idx];
+            if t < TagId::UNKNOWN.0 {
+                continue;
+            }
+            if let Kind::Element { name, attrs } = nodes[idx].kind {
+                let tid = if xml { None } else { Some(TagId(t)) };
                 let mut candidates: u64 = 0;
                 let mut bits = active;
                 while bits != 0 {
                     let k = bits.trailing_zeros() as usize;
                     bits &= bits - 1;
-                    if sels[k].may_match_tag(name) {
+                    if sels[k].may_match_tag_with_id(tid, name) {
                         candidates |= 1u64 << k;
                     }
                 }
@@ -398,6 +561,7 @@ impl<'d, 'a> Dom for LiteDom<'d, 'a> {
                             }
                         }
                     }
+                    let cur = idx as u32;
                     let view = Elem { doc: self.doc, id: cur, scope: root };
                     let mut cbits = candidates;
                     while cbits != 0 {
@@ -413,14 +577,21 @@ impl<'d, 'a> Dom for LiteDom<'d, 'a> {
                     }
                 }
             }
-            cur = self.doc.next_preorder(cur, root);
         }
     }
 
     fn text(&self, node: &u32) -> String {
-        let mut out = String::new();
-        self.walk_text(*node, &HashSet::new(), |s| out.push_str(s));
-        out
+        self.text_cow(*node).into_owned()
+    }
+
+    fn with_text<R>(&self, node: &u32, f: impl FnOnce(&str) -> R) -> R {
+        let s = self.text_cow(*node);
+        f(&s)
+    }
+
+    fn with_attr<R>(&self, node: &u32, name: &str, f: impl FnOnce(Option<&str>) -> R) -> R {
+        let a = self.attr_cow(*node, name);
+        f(a.as_deref())
     }
 
     fn text_parts(&self, node: &u32, skip: &HashSet<usize>, out: &mut Vec<String>) {

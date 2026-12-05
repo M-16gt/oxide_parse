@@ -1,13 +1,13 @@
-# Парный замер oxide_parse v8.2.1 и v8.3
+# Paired Benchmark of oxide_parse v8.2.1 and v8.3
 
-v8.2.1 взята из коммита `36112e0`. v8.3 взята из рабочей копии с исправлениями.
-Обе сборки release/full, Windows x64, Rust 1.99.1 и один CPython 3.13.7.
+v8.2.1 is taken from commit `36112e0`. v8.3 is taken from the working copy with fixes.
+Both builds are release/full, Windows x64, Rust 1.99.1, and a single CPython 3.13.7.
 
-Для каждого сценария выполнены 16 раундов. В половине раундов порядок был ABBA, в половине BAAB, где A — v8.2.1, B — v8.3. Порядок сценариев перемешивался. Два наблюдения каждой версии усреднялись внутри раунда. Время включает извлечение и создание Python-результата. Старт процессов, компиляция плана, генерация HTML, сборка мусора и проверка результатов вне таймера.
+For each scenario, 16 rounds were executed. Half of the rounds used ABBA order and half used BAAB, where A is v8.2.1 and B is v8.3. Scenario order was shuffled. Two observations of each version were averaged within a round. Time includes extraction and Python result creation. Process startup, plan compilation, HTML generation, garbage collection, and result verification are outside the timer.
 
-Входные байты и результаты попарно сверены по SHA-256. Бинарные расширения имеют разные хэши. Конфигурация не фиксировала частоты CPU или фоновую нагрузку.
+Input bytes and results were pairwise verified by SHA-256. Binary extensions have different hashes. The configuration did not lock CPU frequencies or background load.
 
-| Сценарий / движок | v8.2.1, мс | v8.3, мс | Изменение времени, медиана пар | Средние 50% пар | v8.3 быстрее |
+| Scenario / engine | v8.2.1, ms | v8.3, ms | Time change, pair median | Middle 50% of pairs | v8.3 faster |
 |---|---:|---:|---:|---:|---:|
 | catalog-100-noise-0/lite | 0.526 | 0.514 | -1.7% | -4.6% … +1.7% | 10/16 |
 | catalog-100-noise-0/scraper | 1.634 | 1.655 | -0.2% | -5.0% … +4.6% | 9/16 |
@@ -35,8 +35,8 @@ v8.2.1 взята из коммита `36112e0`. v8.3 взята из рабоч
 | text-without/scraper | 10.935 | 12.019 | +7.9% | +4.4% … +14.8% | 2/16 |
 | text-without/stream | — | 2.540 | — | — | — |
 
-Отрицательный процент означает сокращение времени. Изменения вычисляются внутри каждого раунда, поэтому могут отличаться от отношения двух показанных медиан. Интервал средних 50% описывает разброс измерений.
+A negative percentage means a time reduction. Changes are computed within each round, so they may differ from the ratio of the two displayed medians. The middle 50% interval describes measurement spread.
 
-Для `text-without` бэкенд `auto` переключился с `scraper` на `stream`. В v8.2.1 явный `stream` эту схему отклоняет.
+For `text-without`, the `auto` backend switched from `scraper` to `stream`. In v8.2.1, explicit `stream` rejects this schema.
 
-Сырые измерения и код замера сохранены локально в .migration/paired-v8_3/.
+Raw measurements and benchmark code are saved locally in .migration/paired-v8_3/.

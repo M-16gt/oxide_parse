@@ -11,4 +11,5 @@ pub mod distill;
 pub mod entities;
 pub mod events;
 mod html_entities;
+pub(crate) mod tag;
 pub mod tokenizer;

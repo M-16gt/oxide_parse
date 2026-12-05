@@ -1,42 +1,42 @@
-# v8.2.1 — сборка, тесты и замеры
+# v8.2.1 — Build, Tests, and Benchmarks
 
-Код обновлён из `oxide_parse_v8_2_1.zip`. Release/full, Windows x86_64, Python 3.13.7.
+Code updated from `oxide_parse_v8_2_1.zip`. Release/full, Windows x86_64, Python 3.13.7.
 
-## Проверки
+## Checks
 
 - Rust — 94 passed, 0 failed.
 - Python — 1194 passed, 196 skipped, 13 xfailed.
-- Полный бенчмарк — 9 сценариев, 18 секций, 7 повторов, ошибок нет.
-- WHATWG 15.24 MiB — три междвижковых сравнения PASS.
+- Full benchmark — 9 scenarios, 18 sections, 7 repeats, no errors.
+- WHATWG 15.24 MiB — three cross-engine comparisons PASS.
 
-Сохранён ранее проверенный фикс `JsJson` в `stream::text_like_op`, отсутствовавший в архиве.
-Новый Rust-тест наследования базы `follow` исправлен под существующий контракт
-вычисления `request` от контекста схемы — выбор ссылки перенесён внутрь `request`.
-Проверки URL, pending-запроса и результата дочерней страницы сохранены.
+Kept the previously verified `JsJson` fix in `stream::text_like_op`, which was missing from the archive.
+The new Rust `follow` base inheritance test was updated to match the existing contract
+for evaluating `request` from the schema context — link selection was moved inside `request`.
+Checks for URL, pending request, and child page result were preserved.
 
-## Изменение поведения URL
+## URL Behavior Change
 
-`meta["base_url"]` задаёт URL страницы. Относительный `<base href>` разрешается от него,
-затем ссылка разрешается от полученной базы. Абсолютный `<base href>` определяет базу.
-Явный `url(base)` имеет наивысший приоритет, согласно архиву v8.2.1.
+`meta["base_url"]` sets the page URL. A relative `<base href>` is resolved against it,
+then the link is resolved against the resulting base. An absolute `<base href>` determines the base.
+An explicit `url(base)` has the highest priority, according to the v8.2.1 archive.
 
-## Сравнение с последним v8.1
+## Comparison with Latest v8.1
 
-Медианы parse + extract + создание Python-объектов, мс
+Medians of parse + extract + Python object creation, ms
 
-| Товаров | Шум | lite v8.1 → v8.2.1 | stream v8.1 → v8.2.1 |
+| Items | Noise | lite v8.1 → v8.2.1 | stream v8.1 → v8.2.1 |
 |---:|:---:|---:|---:|
-| 100 | нет | 0.707 → 0.556 | 0.625 → 0.572 |
-| 100 | да | 1.149 → 0.839 | 1.054 → 0.749 |
-| 1000 | нет | 6.679 → 6.277 | 6.032 → 4.871 |
-| 1000 | да | 9.780 → 8.753 | 8.726 → 7.437 |
-| 10000 | нет | 62.236 → 50.222 | 54.492 → 42.130 |
-| 10000 | да | 115.380 → 91.444 | 97.711 → 74.462 |
+| 100 | no | 0.707 → 0.556 | 0.625 → 0.572 |
+| 100 | yes | 1.149 → 0.839 | 1.054 → 0.749 |
+| 1000 | no | 6.679 → 6.277 | 6.032 → 4.871 |
+| 1000 | yes | 9.780 → 8.753 | 8.726 → 7.437 |
+| 10000 | no | 62.236 → 50.222 | 54.492 → 42.130 |
+| 10000 | yes | 115.380 → 91.444 | 97.711 → 74.462 |
 
-На 10000 товаров время уменьшилось на 19–24%. Это отдельные запуски на ПК,
-температура и фоновая нагрузка не контролировались. Скрипты и входные данные те же.
-Полные медианы, min и IQR сохранены в `BENCHMARK_REPORT.md` и `results.json`.
+On 10000 items, time decreased by 19–24%. These are separate runs on a PC;
+temperature and background load were not controlled. Scripts and input data are the same.
+Full medians, min, and IQR are saved in `BENCHMARK_REPORT.md` and `results.json`.
 
-WHATWG, медиана трёх повторов — stream 131.915 мс, lite 212.743 мс,
-scraper 749.941 мс, selectolax 408.664 мс. Полный результат в соседней папке
-`2026-11-17-v8_2_1-conformance/stress.json` вместе со сводкой conformance.
+WHATWG, median of three repeats — stream 131.915 ms, lite 212.743 ms,
+scraper 749.941 ms, selectolax 408.664 ms. Full result in the sibling folder
+`2026-11-17-v8_2_1-conformance/stress.json` along with the conformance summary.

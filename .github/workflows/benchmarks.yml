@@ -57,8 +57,10 @@ jobs:
             reference_target="$RUNNER_TEMP/oxide-parse-reference-target"
             (cd benchmark-base && CARGO_TARGET_DIR="$reference_target" "${bench[@]}" --no-run)
             "${bench[@]}" --no-run
-            (cd benchmark-base && CARGO_TARGET_DIR="$reference_target" "${bench[@]}" -- "${options[@]}" --save-baseline reference)
-            "${bench[@]}" -- "${options[@]}" --baseline reference
+            for group in full_synthetic/scraper full_synthetic/lite full_synthetic/stream full_saved_html early_exit_without_full_parse; do
+              (cd benchmark-base && CARGO_TARGET_DIR="$reference_target" "${bench[@]}" -- "${options[@]}" --save-baseline reference "$group")
+              "${bench[@]}" -- "${options[@]}" --baseline reference "$group"
+            done
             "${report[@]}" --max-regression 0.15
           else
             "${bench[@]}" -- "${options[@]}"

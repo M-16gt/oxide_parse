@@ -1,34 +1,34 @@
-# v8.1 — проверка обновления
+# v8.1 — Update Verification
 
-Обновление из `oxide_parse_v8_1.zip`, release/full, Windows x86_64, Python 3.13.7.
+Updated from `oxide_parse_v8_1.zip`, release/full, Windows x86_64, Python 3.13.7.
 
-## Проверки
+## Checks
 
 - Rust — 87 passed, 0 failed.
 - Python — 1192 passed, 196 skipped, 13 xfailed.
-- Conformance — 0 FAIL, 0 ERROR в проверяемом подмножестве. Сводка в соседней папке `2026-11-17-v8_1-conformance`.
-- Замеры `01_catalog`, `05_hybrid_json`, `09_bottlenecks` завершены без ошибок, по 7 повторов.
+- Conformance — 0 FAIL, 0 ERROR in the tested subset. Summary in the sibling folder `2026-11-17-v8_1-conformance`.
+- Benchmarks `01_catalog`, `05_hybrid_json`, `09_bottlenecks` completed without errors, 7 repeats each.
 
-При проверке архива найдено падение `stage2::js_json_extracts_state_from_script`.
-Оптимизатор убирал `text` перед `js_json`, а `stream::text_like_op` не разрешал `JsJson`.
-Операция добавлена в список. После пересборки все тесты прошли.
+While checking the archive, a failure in `stage2::js_json_extracts_state_from_script` was found.
+The optimizer was removing `text` before `js_json`, and `stream::text_like_op` did not allow `JsJson`.
+The operation was added to the list. After rebuilding, all tests passed.
 
-## Сравнение с v8.0
+## Comparison with v8.0
 
-| Сценарий | lite v8 → v8.1, мс | stream v8 → v8.1, мс |
+| Scenario | lite v8 → v8.1, ms | stream v8 → v8.1, ms |
 |---|---:|---:|
-| 10000 товаров, без шума | 66.074 → 62.236 | 53.724 → 54.492 |
-| 10000 товаров, с шумом | 121.737 → 115.380 | 94.208 → 97.711 |
+| 10000 items, without noise | 66.074 → 62.236 | 53.724 → 54.492 |
+| 10000 items, with noise | 121.737 → 115.380 | 94.208 → 97.711 |
 | Hybrid HTML/JSON | 4.337 → 4.830 | 6.048 → 5.907 |
 
-На каталогах время lite уменьшилось на 4–13%, заявленного ускорения на 15–25% эти замеры не подтвердили.
-В selector fanout lite с 11 селекторами время выросло с 11.644 до 15.259 мс.
-Это отдельные запуски на ПК, температура и фоновая нагрузка не измерялись.
-Входные страницы и скрипты бенчмарка совпадают с v8.0.
+On catalogs, lite time decreased by 4–13%; these measurements did not confirm the claimed 15–25% speedup.
+In selector fanout lite with 11 selectors, time increased from 11.644 to 15.259 ms.
+These are separate runs on a PC; temperature and background load were not measured.
+Input pages and benchmark scripts match v8.0.
 
-## Состав репозитория
+## Repository Contents
 
-Промежуточные conformance-прогоны от 15 ноября, quick v7.2 и полный v7.3 до финального
-багфикса удалены из индекса Git. Их локальные копии сохранены и добавлены в `.gitignore`.
-Подробные `native_*.json`, `python_*.json`, логи, сборки, архивы и кэши остаются локально.
-В Git сохранены исходники бенчмарков, итоговые сводки и репрезентативные сравнения версий.
+Intermediate conformance runs from November 15, quick v7.2, and full v7.3 prior to the final
+bugfix were removed from the Git index. Their local copies are preserved and added to `.gitignore`.
+Detailed `native_*.json`, `python_*.json`, logs, builds, archives, and caches remain local.
+Git stores benchmark sources, final summaries, and representative version comparisons.

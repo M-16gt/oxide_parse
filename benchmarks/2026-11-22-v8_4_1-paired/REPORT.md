@@ -1,13 +1,13 @@
-# Парный замер oxide_parse v8.3 и v8.4.1
+# Paired Benchmark of oxide_parse v8.3 and v8.4.1
 
-v8.3 взята из коммита `5074b69`. v8.4.1 взята из рабочей копии с исправлениями.
-Обе сборки release/full, Windows x64, Rust 1.99.1 и один CPython 3.13.7.
+v8.3 is taken from commit `5074b69`. v8.4.1 is taken from the working copy with fixes.
+Both builds are release/full, Windows x64, Rust 1.99.1, and a single CPython 3.13.7.
 
-Для каждого сценария выполнены 16 раундов. В половине раундов порядок был ABBA, в половине BAAB, где A — v8.3, B — v8.4.1. Порядок сценариев перемешивался. Два наблюдения каждой версии усреднялись внутри раунда. Время включает извлечение и создание Python-результата. Старт процессов, компиляция плана, генерация HTML, сборка мусора и проверка результатов вне таймера.
+For each scenario, 16 rounds were executed. Half of the rounds used ABBA order and half used BAAB, where A is v8.3 and B is v8.4.1. Scenario order was shuffled. Two observations of each version were averaged within a round. Time includes extraction and Python result creation. Process startup, plan compilation, HTML generation, garbage collection, and result verification are outside the timer.
 
-Входные байты и результаты попарно сверены по SHA-256. Бинарные расширения имеют разные хэши. Конфигурация не фиксировала частоты CPU или фоновую нагрузку.
+Input bytes and results were pairwise verified by SHA-256. Binary extensions have different hashes. The configuration did not lock CPU frequencies or background load.
 
-| Сценарий / движок | v8.3, мс | v8.4.1, мс | Изменение времени, медиана пар | Средние 50% пар | v8.4.1 быстрее |
+| Scenario / engine | v8.3, ms | v8.4.1, ms | Time change, pair median | Middle 50% of pairs | v8.4.1 faster |
 |---|---:|---:|---:|---:|---:|
 | catalog-100-noise-0/lite | 0.655 | 0.666 | +2.9% | -2.5% … +6.3% | 6/16 |
 | catalog-100-noise-0/scraper | 2.232 | 2.273 | +3.5% | -0.7% … +5.5% | 5/16 |
@@ -35,28 +35,28 @@ v8.3 взята из коммита `5074b69`. v8.4.1 взята из рабоч
 | text-without/scraper | 16.851 | 16.128 | -0.7% | -5.4% … +2.8% | 9/16 |
 | text-without/stream | 3.271 | 3.397 | +0.7% | -3.6% … +3.0% | 7/16 |
 
-Отрицательный процент означает сокращение времени. Изменения вычисляются внутри каждого раунда, поэтому могут отличаться от отношения двух показанных медиан. Интервал средних 50% описывает разброс измерений.
+A negative percentage means a time reduction. Changes are computed within each round, so they may differ from the ratio of the two displayed medians. The middle 50% interval describes measurement spread.
 
 
-Сырые измерения и скрипты сохранены локально в .migration/paired-v8_4_1/.
+Raw measurements and scripts are saved locally in .migration/paired-v8_4_1/.
 
-## Пакетный ремонт восьми полей в одном контейнере
+## Batch Repair of Eight Fields in One Container
 
-| API | Вызовы callback | Суммарный размер JSON | Медиана локального времени |
+| API | Callback calls | Total JSON size | Median local time |
 |---|---:|---:|---:|
-| `repair` | 8 | 16 442 байта | 1.538 мс |
-| `repair_batch` | 1 | 3 906 байт | 1.208 мс |
+| `repair` | 8 | 16 442 bytes | 1.538 ms |
+| `repair_batch` | 1 | 3 906 bytes | 1.208 ms |
 
-32 чередующихся раунда на v8.4.1. В обоих режимах извлечены одинаковые восемь значений.
-Время включает разбор, ремонт и сериализацию аргументов callback. Callback возвращал
-заранее заданные селекторы. Время сети, генерация ответа моделью и число токенов не измерялись.
+32 alternating rounds on v8.4.1. Both modes extracted the same eight values.
+Time includes parsing, repair, and callback argument serialization. The callback returned
+predefined selectors. Network time, model response generation, and token count were not measured.
 
-## Проверки сборки
+## Build Checks
 
-- Rust full — 106 тестов прошли.
-- Rust scraper-only и lite-only — оба `cargo check` прошли.
-- Windows release/full wheel — 1200 Python-тестов прошли, 196 пропущено, 13 ожидаемых падений.
-- Conformance — 0 FAIL и 0 ERROR. Pre-commit и mypy прошли.
-- Дополнительно проверены 64 и 65 последовательных `follow`, JSON глубиной 80 уровней
-  и асинхронный пакет, где один селектор принят сразу, а второй сохраняет ID и получает
-  сообщение CSS-парсера перед повторной попыткой.
+- Rust full — 106 tests passed.
+- Rust scraper-only and lite-only — both `cargo check` passed.
+- Windows release/full wheel — 1200 Python tests passed, 196 skipped, 13 expected failures.
+- Conformance — 0 FAIL and 0 ERROR. Pre-commit and mypy passed.
+- Additionally verified 64 and 65 consecutive `follow` calls, 80-level deep JSON,
+  and an async batch where one selector is accepted immediately while the second keeps its ID and receives
+  the CSS parser message before retry.

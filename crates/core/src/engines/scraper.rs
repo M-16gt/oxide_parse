@@ -15,13 +15,28 @@ fn is_raw_text(name: &str) -> bool {
     name.eq_ignore_ascii_case("script") || name.eq_ignore_ascii_case("style")
 }
 
+/// Direct single-text child slice (`""` when empty), bypassing DFS stack setup when unambiguous.
+#[inline]
+fn single_text_slice<'a>(node: &ElementRef<'a>) -> Option<&'a str> {
+    let mut ch = node.children();
+    let Some(first) = ch.next() else {
+        return Some("");
+    };
+    if ch.next().is_some() {
+        return None;
+    }
+    match first.value() {
+        ::scraper::Node::Text(t) => Some(&**t),
+        _ => None,
+    }
+}
+
 /// Text nodes below `node` in document order; `<script>`/`<style>` content is skipped unless `node` is itself
 /// one of them; subtrees whose element pointer is in `skip` are left out.
 fn walk_text<'a, F: FnMut(&str)>(node: &ElementRef<'a>, skip: &HashSet<usize>, mut f: F) {
     let root_raw = is_raw_text(node.value().name());
     let mut stack = Vec::new();
-    let kids: Vec<_> = node.children().collect();
-    for k in kids.into_iter().rev() {
+    for k in node.children().rev() {
         stack.push((k, root_raw));
     }
     while let Some((n, raw_parent)) = stack.pop() {
@@ -36,8 +51,7 @@ fn walk_text<'a, F: FnMut(&str)>(node: &ElementRef<'a>, skip: &HashSet<usize>, m
                     continue;
                 }
                 let raw = is_raw_text(e.name());
-                let kids: Vec<_> = n.children().collect();
-                for k in kids.into_iter().rev() {
+                for k in n.children().rev() {
                     stack.push((k, raw));
                 }
             }
@@ -111,10 +125,33 @@ impl<'a> Dom for HtmlDom<'a> {
         }
     }
 
+    fn select_first(&self, node: &ElementRef<'a>, sel: &Selector) -> Option<ElementRef<'a>> {
+        if *node == self.html.root_element() {
+            self.html.select(sel).next()
+        } else {
+            node.select(sel).next()
+        }
+    }
+
     fn text(&self, node: &ElementRef<'a>) -> String {
+        if let Some(s) = single_text_slice(node) {
+            return s.to_owned();
+        }
         let mut out = String::new();
         walk_text(node, &HashSet::new(), |s| out.push_str(s));
         out
+    }
+
+    fn with_text<R>(&self, node: &ElementRef<'a>, f: impl FnOnce(&str) -> R) -> R {
+        if let Some(s) = single_text_slice(node) {
+            return f(s);
+        }
+        let s = self.text(node);
+        f(&s)
+    }
+
+    fn with_attr<R>(&self, node: &ElementRef<'a>, name: &str, f: impl FnOnce(Option<&str>) -> R) -> R {
+        f(node.value().attr(name))
     }
 
     fn text_parts(&self, node: &ElementRef<'a>, skip: &HashSet<usize>, out: &mut Vec<String>) {

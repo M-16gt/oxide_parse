@@ -20,7 +20,7 @@ cargo bench -p oxide_parse-core --locked --features full --bench engines -- --co
 python scripts/benchmark_report.py target/criterion-author --output target/criterion-author/REPORT.md
 ```
 
-The report shows the bootstrap 95% confidence interval for each median. Rows use alphabetical order, including when intervals overlap. Previous reports remain available under [benchmarks](../../benchmarks).
+The command writes the English report (`REPORT.md`) and its Russian mirror (`REPORT.ru.md`) unless `--no-ru` is passed. Each report shows the bootstrap 95% confidence interval for each median. Rows use alphabetical order, including when intervals overlap. Previous reports remain available under [benchmarks](../../benchmarks).
 
 ## CI gate
 

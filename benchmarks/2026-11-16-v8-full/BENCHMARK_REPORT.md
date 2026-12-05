@@ -1,11 +1,11 @@
-# Полный отчет бенчмарков `oxide_parse` — 2026-11-16
+# `oxide_parse` Full Benchmark Report — 2026-11-16
 
-## Окружение и версии библиотек
-- **ОС / Платформа:** `Windows-11-10.0.26200-SP0`
-- **Процессор / Ядра:** `Intel64 Family 6 Model 190 Stepping 0, GenuineIntel` (4 лог. ядер)
+## Environment & Library Versions
+- **OS / Platform:** `Windows-11-10.0.26200-SP0`
+- **CPU / Cores:** `Intel64 Family 6 Model 190 Stepping 0, GenuineIntel` (4 logical cores)
 - **Python:** `3.13.7 (tags/v3.13.7:bcee1c3, Aug 14 2025, 14:15:11) [MSC v.1944 64 bit (AMD64)]`
-- **Параметры прогона:** `repeat=7`, `cooldown=1.0s`
-- **Обнаруженные библиотеки:**
+- **Run parameters:** `repeat=7`, `cooldown=1.0s`
+- **Detected libraries:**
   - `bs4`: **4.15.0**
   - `frostwork`: **0.2.2**
   - `lxml`: **6.1.3**
@@ -14,8 +14,8 @@
   - `scrapling`: **0.5.1**
   - `selectolax`: **1.0.2**
 
-## 1. Сводная таблица: Каталог товаров (Медианы, мс)
-| Товаров | Noise | KiB | oxide_parse [scraper] | oxide_parse [lite] | oxide_parse [stream] | selectolax [lexbor] | frostwork | lxml [direct] | parsel | scrapling | bs4 + lxml |
+## 1. Summary Table: Catalog Scaling (Medians, ms)
+| Items | Noise | KiB | oxide_parse [scraper] | oxide_parse [lite] | oxide_parse [stream] | selectolax [lexbor] | frostwork | lxml [direct] | parsel | scrapling | bs4 + lxml |
 |---:|:---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | 100 | False | 24.6 | 2.155 | 0.742 | **0.648** | 4.270 | 0.992 | 7.926 | 20.245 | 28.302 | 47.363 |
 | 100 | True | 61.0 | 4.505 | 1.325 | **1.078** | 5.259 | 1.644 | 12.592 | 25.997 | 33.238 | 117.584 |
@@ -24,11 +24,11 @@
 | 10000 | False | 2532.0 | 197.904 | 66.074 | **53.724** | 372.573 | 99.027 | 725.086 | 1744.732 | 2632.440 | 4370.116 |
 | 10000 | True | 6174.6 | 499.385 | 121.737 | **94.208** | 573.285 | 173.474 | 1243.807 | 2405.628 | 3255.542 | 11344.352 |
 
-### Сопоставление extract и run_native
+### `extract` vs `run_native` Comparison
 
-Разница медиан даёт приблизительную оценку накладных расходов Python. run_native дополнительно считает значения результата и освобождает Rust-результат. Отрицательная разница сохраняется и показывает вариативность измерений.
+Median deltas estimate Python object construction overhead. `run_native` also counts output values and frees the Rust `Value`, so negative deltas can appear on noisy runs.
 
-| Товаров | Noise | Движок | extract (мс) | run_native (мс) | Разница (мс) |
+| Items | Noise | Engine | extract (ms) | run_native (ms) | Delta (ms) |
 |---:|:---:|---|---:|---:|---:|
 | 100 | False | `scraper` | 5.962 | 12.930 | -6.968 |
 | 100 | False | `lite` | 0.703 | 0.645 | 0.058 |
@@ -49,9 +49,9 @@
 | 10000 | True | `lite` | 116.407 | 114.273 | 2.134 |
 | 10000 | True | `stream` | 95.260 | 87.864 | 7.396 |
 
-## 2. Результаты по всем специальным сценариям
+## 2. Scenario Results
 ### Early-Exit Head + 1st Offer on 1591 KiB page
-| Реализация | Медиана (мс) | Min (мс) | IQR (мс) | Max (мс) | Отставание от лидера |
+| Implementation | Median (ms) | Min (ms) | IQR (ms) | Max (ms) | Ratio vs Leader |
 |---|---:|---:|---:|---:|---:|
 | `oxide_parse [stream]` | **3.292** | 2.811 | 0.352 | 220.835 | x1.00 |
 | `oxide_parse [lite]` | **12.074** | 11.252 | 1.138 | 13.126 | x3.67 |
@@ -61,7 +61,7 @@
 | `parsel` | **197.312** | 192.959 | 24.644 | 715.813 | x59.94 |
 
 ### Deep DOM (depth=25, 400 blocks, :not/:nth-child/[attr^=]) (149.1 KiB)
-| Реализация | Медиана (мс) | Min (мс) | IQR (мс) | Max (мс) | Отставание от лидера |
+| Implementation | Median (ms) | Min (ms) | IQR (ms) | Max (ms) | Ratio vs Leader |
 |---|---:|---:|---:|---:|---:|
 | `oxide_parse [lite]` | **2.277** | 2.026 | 0.530 | 2.843 | x1.00 |
 | `oxide_parse [stream]` | **2.889** | 2.111 | 0.771 | 4.130 | x1.27 |
@@ -70,7 +70,7 @@
 | `parsel` | **41.623** | 35.438 | 2.722 | 61.394 | x18.28 |
 
 ### XPath 1.0 (contains, following-sibling, parent, count on 600 rows) (123.6 KiB)
-| Реализация | Медиана (мс) | Min (мс) | IQR (мс) | Max (мс) | Отставание от лидера |
+| Implementation | Median (ms) | Min (ms) | IQR (ms) | Max (ms) | Ratio vs Leader |
 |---|---:|---:|---:|---:|---:|
 | `oxide_parse [lite]` | **6.497** | 6.003 | 0.724 | 6.996 | x1.00 |
 | `oxide_parse [scraper]` | **12.408** | 11.119 | 1.369 | 13.357 | x1.91 |
@@ -78,7 +78,7 @@
 | `parsel [xpath]` | **19.974** | 17.021 | 5.783 | 29.578 | x3.07 |
 
 ### Hybrid HTML + __NEXT_DATA__ JSON (1000 items, 124.9 KiB)
-| Реализация | Медиана (мс) | Min (мс) | IQR (мс) | Max (мс) | Отставание от лидера |
+| Implementation | Median (ms) | Min (ms) | IQR (ms) | Max (ms) | Ratio vs Leader |
 |---|---:|---:|---:|---:|---:|
 | `selectolax + json.loads` | **2.451** | 1.985 | 0.474 | 3.750 | x1.00 |
 | `oxide_parse [lite]` | **4.337** | 3.943 | 0.901 | 10.748 | x1.77 |
@@ -87,7 +87,7 @@
 | `oxide_parse [stream]` | **6.048** | 5.404 | 1.789 | 12.357 | x2.47 |
 
 ### Dirty Text + Entities + Subtree Exclusion (600 blocks, 207.6 KiB)
-| Реализация | Медиана (мс) | Min (мс) | IQR (мс) | Max (мс) | Отставание от лидера |
+| Implementation | Median (ms) | Min (ms) | IQR (ms) | Max (ms) | Ratio vs Leader |
 |---|---:|---:|---:|---:|---:|
 | `oxide_parse [lite]` | **3.015** | 2.511 | 0.412 | 3.645 | x1.00 |
 | `selectolax [strip_tags]` | **3.666** | 2.913 | 0.162 | 4.038 | x1.22 |
@@ -95,35 +95,35 @@
 | `bs4 + lxml [decompose]` | **175.966** | 161.625 | 22.775 | 195.923 | x58.37 |
 
 ### Adaptive Hot Path (Selector Matches, 400 filler nodes)
-| Реализация | Медиана (мс) | Min (мс) | IQR (мс) | Max (мс) | Отставание от лидера |
+| Implementation | Median (ms) | Min (ms) | IQR (ms) | Max (ms) | Ratio vs Leader |
 |---|---:|---:|---:|---:|---:|
 | `oxide_parse [lite] (v1 match)` | **0.425** | 0.277 | 0.102 | 0.471 | x1.00 |
 | `oxide_parse [scraper] (v1 match)` | **1.879** | 1.600 | 0.377 | 2.859 | x4.42 |
 | `scrapling [SQLite memory] (v1 match)` | **6.045** | 5.245 | 1.676 | 7.821 | x14.21 |
 
 ### Adaptive Cold Path (Broken Selector Relocation across 400 nodes)
-| Реализация | Медиана (мс) | Min (мс) | IQR (мс) | Max (мс) | Отставание от лидера |
+| Implementation | Median (ms) | Min (ms) | IQR (ms) | Max (ms) | Ratio vs Leader |
 |---|---:|---:|---:|---:|---:|
 | `oxide_parse [lite] (v2 relocate)` | **3.311** | 2.937 | 0.630 | 4.782 | x1.00 |
 | `oxide_parse [scraper] (v2 relocate)` | **4.597** | 3.804 | 5.507 | 11.627 | x1.39 |
 | `scrapling [SQLite memory] (v2 relocate)` | **794.142** | 722.369 | 49.019 | 2575.685 | x239.87 |
 
 ### Adaptive Hot Path (Selector Matches, 1600 filler nodes)
-| Реализация | Медиана (мс) | Min (мс) | IQR (мс) | Max (мс) | Отставание от лидера |
+| Implementation | Median (ms) | Min (ms) | IQR (ms) | Max (ms) | Ratio vs Leader |
 |---|---:|---:|---:|---:|---:|
 | `oxide_parse [lite] (v1 match)` | **1.397** | 1.361 | 0.104 | 1.659 | x1.00 |
 | `oxide_parse [scraper] (v1 match)` | **7.655** | 6.332 | 0.365 | 7.869 | x5.48 |
 | `scrapling [SQLite memory] (v1 match)` | **24.880** | 22.891 | 3.778 | 33.039 | x17.81 |
 
 ### Adaptive Cold Path (Broken Selector Relocation across 1600 nodes)
-| Реализация | Медиана (мс) | Min (мс) | IQR (мс) | Max (мс) | Отставание от лидера |
+| Implementation | Median (ms) | Min (ms) | IQR (ms) | Max (ms) | Ratio vs Leader |
 |---|---:|---:|---:|---:|---:|
 | `oxide_parse [lite] (v2 relocate)` | **12.151** | 10.275 | 2.278 | 17.502 | x1.00 |
 | `oxide_parse [scraper] (v2 relocate)` | **17.382** | 15.383 | 1.360 | 18.936 | x1.43 |
 | `scrapling [SQLite memory] (v2 relocate)` | **5422.258** | 5242.710 | 591.680 | 5969.142 | x446.25 |
 
 ### Batch 32 docs x 500 noisy products (9813 KiB total)
-| Реализация | Медиана (мс) | Min (мс) | IQR (мс) | Max (мс) | Отставание от лидера |
+| Implementation | Median (ms) | Min (ms) | IQR (ms) | Max (ms) | Ratio vs Leader |
 |---|---:|---:|---:|---:|---:|
 | `oxide_parse [stream] extract_many (Rayon)` | **51.606** | 41.541 | 14.755 | 64.171 | x1.00 |
 | `oxide_parse [lite] extract_many (Rayon)` | **57.860** | 52.008 | 22.950 | 128.273 | x1.12 |
@@ -134,7 +134,7 @@
 | `oxide_parse [scraper] sequential loop` | **685.281** | 559.651 | 102.683 | 884.241 | x13.28 |
 
 ### Internal Profiler: Fast ASCII vs Localized Number Parsing (2000 items, run_native)
-| Реализация | Медиана (мс) | Min (мс) | IQR (мс) | Max (мс) | Отставание от лидера |
+| Implementation | Median (ms) | Min (ms) | IQR (ms) | Max (ms) | Ratio vs Leader |
 |---|---:|---:|---:|---:|---:|
 | `stream: fast ASCII ('$19.99')` | **3.386** | 2.743 | 0.572 | 4.357 | x1.00 |
 | `lite: fast ASCII ('$19.99')` | **4.752** | 3.580 | 0.604 | 5.260 | x1.40 |
@@ -144,7 +144,7 @@
 | `scraper: localized ('1 299,50 ₽')` | **12.514** | 10.883 | 2.718 | 15.368 | x3.70 |
 
 ### Internal Profiler: 2 Selectors vs 11 Selectors on 1000 noisy cards (run_native)
-| Реализация | Медиана (мс) | Min (мс) | IQR (мс) | Max (мс) | Отставание от лидера |
+| Implementation | Median (ms) | Min (ms) | IQR (ms) | Max (ms) | Ratio vs Leader |
 |---|---:|---:|---:|---:|---:|
 | `stream: 2 selectors (run_native)` | **5.573** | 5.272 | 0.590 | 7.528 | x1.00 |
 | `lite: 2 selectors (run_native)` | **6.621** | 6.128 | 13.845 | 28.041 | x1.19 |
@@ -154,10 +154,10 @@
 | `scraper: 11 selectors incl. 5 misses (run_native)` | **47.466** | 42.921 | 18.740 | 242.733 | x8.52 |
 
 
-## Пропущенные реализации
+## Skipped Implementations
 
 - `selectolax [modest]` — Modest backend is deprecated since selectolax 1.0. The engine has not been updated since 2021, while lexbor has been available since 2021 and is actively developed. Modest is outdated, not maintained, contains bugs and does not follow modern HTML5 standards. Please use lexbor backend instead: `from selectolax.lexbor import LexborHTMLParser`. The APIs are nearly identical, so in most projects swapping the import is all that's needed.
 
-Один прогрев, случайный порядок реализаций в каждом раунде, GC перед таймером. Каждый измеренный результат проверяется. Пауза cooldown выполняется между группами сценариев. Размеры представлены в байтах UTF-8.
+One warmup run, randomized order per round, GC run before timing, and all outputs verified. Cooldown pauses run between scenario groups. Sizes are in UTF-8 bytes.
 
-Нагрузка ОС, температура и частоты CPU не фиксировались. Quick предназначен для проверки работоспособности. Сравнение времени относится к конкретным схемам и размерам этого прогона.
+OS background load, thermals, and CPU clocks were not pinned. `--quick` checks functionality on smaller catalogs.

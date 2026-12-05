@@ -61,6 +61,22 @@ pub trait Dom {
     }
     /// Descendants of `node` matching `sel` in document order; with `first_only` stop after the first match.
     fn select(&self, node: &Self::Node, sel: &Self::Sel, first_only: bool, out: &mut Vec<Self::Node>);
+    /// First descendant of `node` matching `sel` without allocating a result `Vec`.
+    fn select_first(&self, node: &Self::Node, sel: &Self::Sel) -> Option<Self::Node> {
+        let mut out = Vec::new();
+        self.select(node, sel, true, &mut out);
+        out.into_iter().next()
+    }
+    /// Borrowed access to a node's text when the engine can avoid allocating an owned `String`.
+    fn with_text<R>(&self, node: &Self::Node, f: impl FnOnce(&str) -> R) -> R {
+        let s = self.text(node);
+        f(&s)
+    }
+    /// Borrowed access to a node's attribute when the engine can avoid allocating an owned `String`.
+    fn with_attr<R>(&self, node: &Self::Node, name: &str, f: impl FnOnce(Option<&str>) -> R) -> R {
+        let a = self.attr(node, name);
+        f(a.as_deref())
+    }
     /// `true` if CSS selectors of this engine understand `:scope` (the element a `select` started from). Other
     /// engines refuse such selectors at compile time instead of matching something different.
     const SCOPE: bool = false;

@@ -5,7 +5,7 @@ Platform Windows 11 (AMD64).
 Time per iteration. Rows are alphabetical within each group.
 Groups with overlapping intervals have no inferred ordering.
 
-## Early exit (режим без полного разбора)
+## Early exit (mode without full parsing)
 
 | Scenario | Median (µs) | 95% CI (µs) | Mean change [95% CI] |
 | --- | ---: | ---: | ---: |

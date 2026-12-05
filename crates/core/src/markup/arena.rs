@@ -1,5 +1,6 @@
 //! Flat, index-based DOM. Nodes are 5 links + a borrowed kind; everything borrows from the source text.
 use super::events::{Event, Events};
+use super::tag::TagId;
 use super::tokenizer::{Token, Tokenizer};
 
 pub const NIL: u32 = u32::MAX;
@@ -23,6 +24,8 @@ pub struct Node<'a> {
 
 pub struct Doc<'a> {
     pub nodes: Vec<Node<'a>>,
+    /// Parallel 1-byte tag index in exact lockstep with `nodes` (`TagId::DOC/TEXT/UNKNOWN/...`).
+    pub(crate) tags: Vec<u8>,
     pub src: &'a str,
     pub xml_mode: bool,
 }
@@ -30,12 +33,20 @@ pub struct Doc<'a> {
 impl<'a> Doc<'a> {
     /// Node 0 is the virtual document node.
     pub fn parse(src: &'a str) -> Self {
-        let mut doc = Doc { nodes: Vec::with_capacity(src.len() / 24 + 8), src, xml_mode: false };
+        let cap = src.len() / 24 + 8;
+        let mut doc = Doc {
+            nodes: Vec::with_capacity(cap),
+            tags: Vec::with_capacity(cap),
+            src,
+            xml_mode: false,
+        };
         doc.nodes.push(Node { kind: Kind::Document, parent: NIL, first_child: NIL, last_child: NIL, next: NIL, prev: NIL });
+        doc.tags.push(TagId::DOC.0);
         let mut cur = 0u32;
-        for ev in Events::new(src) {
+        let mut events = Events::new(src);
+        while let Some((ev, tag)) = events.next_tagged() {
             match ev {
-                Event::Open { name, attrs } => cur = doc.append(cur, Kind::Element { name, attrs }),
+                Event::Open { name, attrs } => cur = doc.append_tagged(cur, Kind::Element { name, attrs }, tag.0),
                 Event::Close { .. } => {
                     let p = doc.nodes[cur as usize].parent;
                     if p != NIL {
@@ -43,7 +54,7 @@ impl<'a> Doc<'a> {
                     }
                 }
                 Event::Text { text, decode } => {
-                    doc.append(cur, Kind::Text { text, decode });
+                    doc.append_tagged(cur, Kind::Text { text, decode }, TagId::TEXT.0);
                 }
             }
         }
@@ -52,14 +63,21 @@ impl<'a> Doc<'a> {
 
     /// Parse XML without HTML void-element or raw-text `<title>`/`<link>` quirks; honors `<tag/>` and CDATA.
     pub fn parse_xml(src: &'a str) -> Self {
-        let mut doc = Doc { nodes: Vec::with_capacity(src.len() / 24 + 8), src, xml_mode: true };
+        let cap = src.len() / 24 + 8;
+        let mut doc = Doc {
+            nodes: Vec::with_capacity(cap),
+            tags: Vec::with_capacity(cap),
+            src,
+            xml_mode: true,
+        };
         doc.nodes.push(Node { kind: Kind::Document, parent: NIL, first_child: NIL, last_child: NIL, next: NIL, prev: NIL });
+        doc.tags.push(TagId::DOC.0);
         let mut cur = 0u32;
         let mut tok = Tokenizer::new_xml(src);
         while let Some(ev) = tok.next_token() {
             match ev {
                 Token::Start { name, attrs, self_closing } => {
-                    let id = doc.append(cur, Kind::Element { name, attrs });
+                    let id = doc.append_tagged(cur, Kind::Element { name, attrs }, TagId::UNKNOWN.0);
                     if !self_closing {
                         cur = id;
                     }
@@ -77,17 +95,19 @@ impl<'a> Doc<'a> {
                     }
                 }
                 Token::Text { text, decode } => {
-                    doc.append(cur, Kind::Text { text, decode });
+                    doc.append_tagged(cur, Kind::Text { text, decode }, TagId::TEXT.0);
                 }
             }
         }
         doc
     }
 
-    fn append(&mut self, parent: u32, kind: Kind<'a>) -> u32 {
+    #[inline]
+    fn append_tagged(&mut self, parent: u32, kind: Kind<'a>, tag: u8) -> u32 {
         let id = self.nodes.len() as u32;
         let last = self.nodes[parent as usize].last_child;
         self.nodes.push(Node { kind, parent, first_child: NIL, last_child: NIL, next: NIL, prev: last });
+        self.tags.push(tag);
         if last == NIL {
             self.nodes[parent as usize].first_child = id;
         } else {
@@ -95,6 +115,20 @@ impl<'a> Doc<'a> {
         }
         self.nodes[parent as usize].last_child = id;
         id
+    }
+
+    /// Exclusive upper index of `root`'s contiguous preorder subtree in `nodes` / `tags`.
+    #[inline]
+    pub fn subtree_end(&self, root: u32) -> usize {
+        if root == 0 {
+            return self.nodes.len();
+        }
+        let nx = self.next_after(root, 0);
+        if nx == NIL {
+            self.nodes.len()
+        } else {
+            nx as usize
+        }
     }
 
     #[inline]
