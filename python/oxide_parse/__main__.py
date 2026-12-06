@@ -43,22 +43,18 @@ def _write(text: str, out: Optional[str]) -> None:
         sys.stdout.write(text if text.endswith("\n") else text + "\n")
 
 
-def _load_schema(path: str) -> Any:
+def _load_schema(path: str, *, allow_exec: bool = False) -> Any:
     """Return `(ir_dict, None)` for serialized IR files or `(None, schema)` for a `.py` module."""
-    from .formats import FORMATS
+    from .formats import FORMATS, load_python_schema
 
     text = _read_text(path)
     suffix = pathlib.Path(path).suffix.lower() if path != "-" else ""
     if suffix == ".py":
-        ns: dict = {"__name__": "oxide_parse_schema", "__file__": path}
         try:
-            exec(compile(text, path, "exec"), ns)
+            schema = load_python_schema(text, filename=path, allow_exec=allow_exec)
         except Exception as e:
             raise CliError(f"{path}: {type(e).__name__}: {e}") from e
-        for name in ("schema", "SCHEMA"):
-            if name in ns:
-                return None, ns[name]
-        raise CliError(f"{path} must define a variable `schema`")
+        return None, schema
 
     fmt = "json"
     if suffix:
@@ -77,17 +73,17 @@ def _load_schema(path: str) -> Any:
     return data, None
 
 
-def _plan(path: str, backend: str, *, engine_strict: bool = False) -> Any:
+def _plan(path: str, backend: str, *, engine_strict: bool = False, allow_exec: bool = False) -> Any:
     from .plan import Plan
 
-    ir, schema = _load_schema(path)
+    ir, schema = _load_schema(path, allow_exec=allow_exec)
     return Plan.from_ir(ir, backend, engine_strict=engine_strict) if schema is None else Plan(schema, backend, engine_strict=engine_strict)
 
 
-def _ir_of(path: str) -> dict:
+def _ir_of(path: str, *, allow_exec: bool = False) -> dict:
     from .expr import to_ir
 
-    ir, schema = _load_schema(path)
+    ir, schema = _load_schema(path, allow_exec=allow_exec)
     return ir if schema is None else to_ir(schema)
 
 
@@ -109,7 +105,12 @@ def _cmd_markdown(a: argparse.Namespace) -> int:
 def _cmd_run(a: argparse.Namespace) -> int:
     from .formats import FORMATS
 
-    plan = _plan(a.schema, a.backend, engine_strict=getattr(a, "engine_strict", False))
+    plan = _plan(
+        a.schema,
+        a.backend,
+        engine_strict=getattr(a, "engine_strict", False),
+        allow_exec=getattr(a, "allow_exec", False),
+    )
     result = plan.extract(_read_text(a.html))
     print(f"engine: {plan.engine}", file=sys.stderr)
     if plan.fallback_reason:
@@ -131,14 +132,14 @@ def _cmd_run(a: argparse.Namespace) -> int:
 def _cmd_decompile(a: argparse.Namespace) -> int:
     from .decompile import decompile
 
-    _write(decompile(_ir_of(a.schema), a.name), a.out)
+    _write(decompile(_ir_of(a.schema, allow_exec=getattr(a, "allow_exec", False)), a.name), a.out)
     return 0
 
 
 def _cmd_validate(a: argparse.Namespace) -> int:
     from .plan import Plan, validate_ir
 
-    ir = _ir_of(a.schema)
+    ir = _ir_of(a.schema, allow_exec=getattr(a, "allow_exec", False))
     require_stream = getattr(a, "stream", False)
     engine_strict = getattr(a, "engine_strict", False) or require_stream
     target_backend = "stream" if require_stream and a.backend == "auto" else a.backend
@@ -285,11 +286,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--engine-strict", action="store_true", help="fail instead of falling back from stream to DOM on backend=auto")
     s.add_argument("--explain", action="store_true", help="print the execution plan to stderr")
     s.add_argument("--format", choices=("json", "yaml", "toml"), default="json")
+    s.add_argument("--allow-exec", action="store_true", help="execute arbitrary Python code when loading a trusted .py schema")
     out(s)
 
     s = add("decompile", "turn a JSON/YAML/TOML IR (or a .py schema) into readable Python code", _cmd_decompile)
     s.add_argument("schema")
     s.add_argument("--name", default="schema", help="variable name in the generated code")
+    s.add_argument("--allow-exec", action="store_true", help="execute arbitrary Python code when loading a trusted .py schema")
     out(s)
 
     s = add("validate", "check a schema (.json/.yaml/.toml/.py) and report every problem with its path (exit 1 if any)", _cmd_validate)
@@ -297,6 +300,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--backend", default="auto")
     s.add_argument("--stream", action="store_true", help="fail if the schema cannot run on the single-pass stream engine")
     s.add_argument("--engine-strict", action="store_true", help="fail instead of falling back from stream to DOM on backend=auto")
+    s.add_argument("--allow-exec", action="store_true", help="execute arbitrary Python code when loading a trusted .py schema")
 
     s = add("migrate", "convert another tool's schema (Crawl4AI, flat selector map) to oxide_parse", _cmd_migrate)
     s.add_argument("file", help="JSON/YAML/TOML file")

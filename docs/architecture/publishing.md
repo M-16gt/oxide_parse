@@ -13,9 +13,9 @@ Workflow `.github/workflows/publish.yml` builds release/full wheels and the sour
 
 Wheels target PyO3 `abi3-py310` for CPython 3.10+ portability (CPython 3.9 remains supported via source builds or the optional `abi3-py39` feature). Maturin embeds the minimum macOS deployment target (ARM64 requires macOS 11+). Every target installs the built wheel and runs the Python test suite; `musllinux` is verified in Alpine, Rust tests and `sdist` wheel builds run before publishing, and Linux wheels are tested on CPython 3.10 and 3.14 (source builds on CPython 3.9 are verified in CI). PyPy and free-threaded CPython require separate support.
 
-## API Token
+## API Token and Trusted Publishing
 
-Create a PyPI API token in your PyPI account settings scoped to `oxide-parse` (an account-wide token may be needed for a first publish). Store only the `pypi-...` token in `.secrets/pypi-token.txt` (gitignored and excluded from maturin archives). GitHub Actions reads the repository secret `PYPI_API_TOKEN`.
+Publish via PyPI Trusted Publishing (OIDC) by configuring the `pypi` GitHub Actions environment and publisher in your PyPI project settings (preferred — no long-lived token required). When `PYPI_API_TOKEN` is stored in GitHub Secrets instead, `publish.yml` uses it automatically. To store a fallback local token, create a PyPI API token scoped to `oxide-parse` in `.secrets/pypi-token.txt` (gitignored, excluded from maturin archives, and restricted via owner-only ACLs with inheritance disabled). GitHub Actions reads the repository secret `PYPI_API_TOKEN`.
 
 Install and authenticate the GitHub CLI, then run from the repository root:
 
@@ -33,8 +33,8 @@ Update the version in `pyproject.toml`, `python/oxide_parse/__init__.py`, Cargo 
 
 ```powershell
 git push origin main
-git tag v9.1.3
-git push origin v9.1.3
+git tag v9.1.4
+git push origin v9.1.4
 ```
 
 Publishing runs after all platform builds and test jobs pass.

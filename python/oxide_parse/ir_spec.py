@@ -34,7 +34,7 @@ STRUCT_OPS: Dict[str, Dict[str, Tuple[Any, bool]]] = {
     "distill": {"keep": ("uint?", False), "max_text": ("uint?", False), "max_chars": ("uint?", False)},
     "adaptive": {"css": ("str", True), "key": ("str", True), "threshold": ("float?", False), "list": ("bool?", False)},
     "map_opts": {"body": ("expr", True), "on_error": (("enum", ("raise", "null", "skip")), False)},
-    "resolve_url": {"base": ("expr?", False)},
+    "resolve_url": {"base": ("expr?", False), "schemes": ("strlist?", False)},
     "js_json": {"var": ("str?", False)},
     "sections": {"header": ("str", True), "items": ("str?", False)},
     "group_by": {"header": ("str", True), "items": ("str?", False)},

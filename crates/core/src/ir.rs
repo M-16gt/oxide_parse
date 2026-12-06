@@ -141,9 +141,12 @@ pub enum Op {
         on_error: OnError,
     },
     /// Resolve a relative URL (RFC 3986) against `base` or, without it, against `meta["base_url"]`.
+    /// When `schemes` is set, non-matching resolved schemes evaluate to `null`.
     ResolveUrl {
         #[serde(default)]
         base: Option<Box<Expr>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schemes: Option<Vec<String>>,
     },
     /// Take the JSON out of JavaScript source: `var` is the assignment target (`window.__STATE__`),
     /// without it the first `{...}` / `[...]`. Also understands `X = JSON.parse("...")`.

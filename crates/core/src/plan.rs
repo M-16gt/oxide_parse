@@ -61,7 +61,7 @@ pub(crate) enum COp {
     Map(CExpr),
     /// `map` with an error policy
     MapSafe(CExpr, OnError),
-    ResolveUrl(Option<CExpr>),
+    ResolveUrl { base: Option<CExpr>, schemes: Option<Vec<String>> },
     JsJson(Option<String>),
     Sections { header: usize, items: Option<usize> },
     /// only exists between compilation steps: `group_by | map` is fused into `GroupMap`
@@ -325,7 +325,7 @@ impl<S> Plan<S> {
             COp::Exists => "exists".into(),
             COp::Map(_) => "map".into(),
             COp::MapSafe(_, mode) => format!("map(on_error={mode:?})"),
-            COp::ResolveUrl(_) => "resolve_url".into(),
+            COp::ResolveUrl { .. } => "resolve_url".into(),
             COp::JsJson(v) => format!("js_json({v:?})"),
             COp::Sections { header, .. } => format!("sections(header=#{header})"),
             COp::GroupBy { header, .. } => format!("group_by(header=#{header}) (needs map)"),
@@ -378,7 +378,7 @@ impl<S> Plan<S> {
             COp::Run(e) => vec![("schema", e)],
             COp::MapSafe(e, _) => vec![("body", e)],
             COp::GroupMap { body, .. } => vec![("body", body)],
-            COp::ResolveUrl(Some(e)) => vec![("base", e)],
+            COp::ResolveUrl { base: Some(e), .. } => vec![("base", e)],
             COp::Eq(e) | COp::Ne(e) | COp::Contains(e) | COp::StartsWith(e) | COp::EndsWith(e) => vec![("rhs", e)],
             COp::And(e) | COp::Or(e) => vec![("rhs", e)],
             COp::If(c, t, o) => vec![("cond", c), ("then", t), ("otherwise", o)],
@@ -458,7 +458,7 @@ fn has_subqueries_or_adaptive(e: &Expr) -> bool {
             | Op::Or(b)
             | Op::ParseHtml(b) => has_subqueries_or_adaptive(b),
             Op::MapOpts { body, .. } => has_subqueries_or_adaptive(body),
-            Op::ResolveUrl { base: Some(b) } => has_subqueries_or_adaptive(b),
+            Op::ResolveUrl { base: Some(b), .. } => has_subqueries_or_adaptive(b),
             Op::Coalesce(es) => es.iter().any(has_subqueries_or_adaptive),
             Op::If { cond, then, otherwise } => {
                 has_subqueries_or_adaptive(cond)
@@ -645,10 +645,13 @@ impl<D: Dom> Compiler<D> {
             Op::Map(e) => COp::Map(self.nested("map", e)?),
             Op::FlatMap(e) => COp::FlatMap(self.nested("flat_map", e)?),
             Op::MapOpts { body, on_error } => COp::MapSafe(self.nested("map", body)?, *on_error),
-            Op::ResolveUrl { base } => COp::ResolveUrl(match base {
-                Some(b) => Some(self.nested("url.base", b)?),
-                None => None,
-            }),
+            Op::ResolveUrl { base, schemes } => COp::ResolveUrl {
+                base: match base {
+                    Some(b) => Some(self.nested("url.base", b)?),
+                    None => None,
+                },
+                schemes: schemes.clone(),
+            },
             Op::JsJson { var } => COp::JsJson(var.clone()),
             Op::Sections { header, items } => {
                 let header = self.selector(header)?;

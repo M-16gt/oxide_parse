@@ -132,7 +132,12 @@ def _op(o: Any, lvl: int) -> str:
     if name == "map_opts":
         return f".map({expr_to_code(arg['body'], lvl)}, on_error={arg.get('on_error', 'raise')!r})"
     if name == "resolve_url":
-        return f".url({expr_to_code(arg['base'], lvl)})" if arg.get("base") is not None else ".url()"
+        parts = []
+        if arg.get("base") is not None:
+            parts.append(expr_to_code(arg["base"], lvl))
+        if arg.get("schemes") is not None:
+            parts.append(f"schemes={arg['schemes']!r}")
+        return ".url(" + ", ".join(parts) + ")"
     if name == "js_json":
         return f".js_json({arg['var']!r})" if arg.get("var") is not None else ".js_json()"
     if name == "sections":

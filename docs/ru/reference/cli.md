@@ -39,11 +39,12 @@ oxide-parse run schema.py page.html --backend auto --explain
 oxide-parse run schema.json page.html --format yaml
 ```
 
-- `schema` — путь к `.json`, `.yaml`/`.yml` (IR) или `.py` (должен определять `schema` или `SCHEMA`). Для Crawl4AI JSON с `baseSelector` выводится подсказка с отсылкой к `migrate`.
+- `schema` — путь к `.json`, `.yaml`/`.yml`, `.toml` (IR) или `.py` (должен определять `schema` или `SCHEMA`; `.py`-файлы разбираются безопасным декларативным AST-загрузчиком, если не передан `--allow-exec`). Для Crawl4AI JSON с `baseSelector` выводится подсказка с отсылкой к `migrate`.
 - `html` — путь к HTML-файлу или `-`.
 - `--backend NAME` — `auto` (по умолчанию), `html`, `lite`, `scraper`, `stream`.
 - `--explain` — вывести скомпилированный план и оптимизации в `stderr`.
-- `--format json|yaml` — формат вывода (по умолчанию `json`; `yaml` требует `oxide-parse[yaml]`).
+- `--format json|yaml|toml` — формат вывода (по умолчанию `json`; `yaml` требует `oxide-parse[yaml]`).
+- `--allow-exec` — разрешить выполнение произвольного кода Python при загрузке доверенной `.py`-схемы (также доступно в `validate` и `decompile`).
 - Выводит `engine: <name>` в `stderr`.
 
 ### `validate` — проверить схему и вывести все ошибки

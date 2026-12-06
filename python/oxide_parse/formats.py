@@ -13,6 +13,7 @@ Examples:
 """
 from __future__ import annotations
 
+import ast
 import importlib
 import json
 import math
@@ -229,17 +230,323 @@ def _python_dumps(data: Any, *, name: str = "schema") -> str:
     return decompile(ir, name=name)
 
 
-def _python_loads(text: str, *, name: Optional[str] = None, filename: str = "<schema.py>") -> Any:
-    from .expr import to_ir
+_SAFE_PY_SYMBOLS: Tuple[str, ...] = ("T", "Expr", "if_", "coalesce", "follow", "paginate", "to_ir")
+_MAX_PY_AST_NODES = 20_000
+_MAX_PY_AST_DEPTH = 128
 
-    ns: Dict[str, Any] = {"__name__": "oxide_parse_schema", "__file__": filename}
-    exec(compile(text, filename, "exec"), ns)
+
+class _SafeModuleNamespace:
+    """Read-only proxy exposing only public DSL symbols when a `.py` schema imports `oxide_parse`."""
+
+    def __init__(self, symbols: Dict[str, Any]) -> None:
+        self._symbols = symbols
+
+    def __getattr__(self, item: str) -> Any:
+        if item.startswith("_") or item not in self._symbols:
+            raise ValueError(f"attribute {item!r} is not allowed in declarative Python schemas")
+        return self._symbols[item]
+
+
+def _unsafe_py_error(filename: str, node: ast.AST, detail: str) -> ValueError:
+    lineno = getattr(node, "lineno", 1)
+    return ValueError(
+        f"{filename}:{lineno}: {detail}; only declarative oxide_parse DSL expressions are allowed unless allow_exec=True"
+    )
+
+
+def _eval_py_ast(
+    node: ast.AST,
+    env: Dict[str, Any],
+    safe_symbols: Dict[str, Any],
+    expr_cls: Any,
+    safe_callables: Tuple[Any, ...],
+    filename: str,
+    state: List[int],
+    depth: int = 0,
+) -> Any:
+    if depth > _MAX_PY_AST_DEPTH:
+        raise _unsafe_py_error(filename, node, f"expression nesting exceeds limit ({_MAX_PY_AST_DEPTH})")
+    state[0] += 1
+    if state[0] > _MAX_PY_AST_NODES:
+        raise _unsafe_py_error(filename, node, f"schema AST exceeds node budget ({_MAX_PY_AST_NODES})")
+
+    if isinstance(node, ast.Constant):
+        if node.value is None or isinstance(node.value, (bool, int, float, str)):
+            return node.value
+        raise _unsafe_py_error(filename, node, f"unsupported literal type {type(node.value).__name__}")
+
+    if isinstance(node, ast.Name):
+        if node.id not in env:
+            raise ValueError(f"{filename}:{node.lineno}: unknown name {node.id!r} in schema")
+        return env[node.id]
+
+    if isinstance(node, ast.List):
+        items: List[Any] = []
+        for elt in node.elts:
+            if isinstance(elt, ast.Starred):
+                seq = _eval_py_ast(elt.value, env, safe_symbols, expr_cls, safe_callables, filename, state, depth + 1)
+                if not isinstance(seq, (list, tuple)):
+                    raise _unsafe_py_error(filename, elt, "starred unpacking expects a list or tuple")
+                items.extend(seq)
+            else:
+                items.append(_eval_py_ast(elt, env, safe_symbols, expr_cls, safe_callables, filename, state, depth + 1))
+        return items
+
+    if isinstance(node, ast.Tuple):
+        titems: List[Any] = []
+        for elt in node.elts:
+            if isinstance(elt, ast.Starred):
+                seq = _eval_py_ast(elt.value, env, safe_symbols, expr_cls, safe_callables, filename, state, depth + 1)
+                if not isinstance(seq, (list, tuple)):
+                    raise _unsafe_py_error(filename, elt, "starred unpacking expects a list or tuple")
+                titems.extend(seq)
+            else:
+                titems.append(_eval_py_ast(elt, env, safe_symbols, expr_cls, safe_callables, filename, state, depth + 1))
+        return tuple(titems)
+
+    if isinstance(node, ast.Dict):
+        out_dict: Dict[Any, Any] = {}
+        for k_node, v_node in zip(node.keys, node.values):
+            val = _eval_py_ast(v_node, env, safe_symbols, expr_cls, safe_callables, filename, state, depth + 1)
+            if k_node is None:
+                if not isinstance(val, dict):
+                    raise _unsafe_py_error(filename, v_node, "dict unpacking expects a dict")
+                out_dict.update(val)
+            else:
+                key = _eval_py_ast(k_node, env, safe_symbols, expr_cls, safe_callables, filename, state, depth + 1)
+                if not isinstance(key, (str, int, bool, float)) and key is not None:
+                    raise _unsafe_py_error(filename, k_node, "dictionary keys must be scalar literals")
+                out_dict[key] = val
+        return out_dict
+
+    if isinstance(node, ast.UnaryOp):
+        operand = _eval_py_ast(node.operand, env, safe_symbols, expr_cls, safe_callables, filename, state, depth + 1)
+        if isinstance(node.op, ast.Invert):
+            if not isinstance(operand, expr_cls):
+                raise _unsafe_py_error(filename, node, "`~` is only allowed on Expr values")
+            return ~operand
+        if isinstance(node.op, ast.UAdd):
+            if isinstance(operand, bool) or not isinstance(operand, (int, float)):
+                raise _unsafe_py_error(filename, node, "unary `+` expects a number")
+            return +operand
+        if isinstance(node.op, ast.USub):
+            if isinstance(operand, bool) or not isinstance(operand, (int, float)):
+                raise _unsafe_py_error(filename, node, "unary `-` expects a number")
+            return -operand
+        if isinstance(node.op, ast.Not):
+            return not operand
+        raise _unsafe_py_error(filename, node, f"unsupported unary operator {type(node.op).__name__}")
+
+    if isinstance(node, ast.BinOp):
+        left = _eval_py_ast(node.left, env, safe_symbols, expr_cls, safe_callables, filename, state, depth + 1)
+        right = _eval_py_ast(node.right, env, safe_symbols, expr_cls, safe_callables, filename, state, depth + 1)
+        if isinstance(node.op, ast.BitAnd):
+            if not isinstance(left, expr_cls):
+                raise _unsafe_py_error(filename, node, "`&` requires an Expr on the left")
+            return left & right
+        if isinstance(node.op, ast.BitOr):
+            if not isinstance(left, expr_cls):
+                raise _unsafe_py_error(filename, node, "`|` requires an Expr on the left")
+            return left | right
+        raise _unsafe_py_error(filename, node, f"unsupported binary operator {type(node.op).__name__}")
+
+    if isinstance(node, ast.Compare):
+        if len(node.ops) != 1 or len(node.comparators) != 1 or not isinstance(node.ops[0], (ast.Eq, ast.NotEq)):
+            raise _unsafe_py_error(filename, node, "only single `==` / `!=` comparisons on Expr are allowed")
+        left = _eval_py_ast(node.left, env, safe_symbols, expr_cls, safe_callables, filename, state, depth + 1)
+        right = _eval_py_ast(node.comparators[0], env, safe_symbols, expr_cls, safe_callables, filename, state, depth + 1)
+        if not isinstance(left, expr_cls):
+            raise _unsafe_py_error(filename, node, "`==` / `!=` comparison requires an Expr on the left")
+        return (left == right) if isinstance(node.ops[0], ast.Eq) else (left != right)
+
+    if isinstance(node, ast.Subscript):
+        target = _eval_py_ast(node.value, env, safe_symbols, expr_cls, safe_callables, filename, state, depth + 1)
+        if not isinstance(target, (expr_cls, dict, list, tuple)):
+            raise _unsafe_py_error(filename, node, f"subscripting {type(target).__name__} is not allowed")
+        if isinstance(node.slice, ast.Slice):
+            if node.slice.step is not None:
+                raise _unsafe_py_error(filename, node.slice, "stepped slices are not allowed in schemas")
+            lo = (
+                None
+                if node.slice.lower is None
+                else _eval_py_ast(node.slice.lower, env, safe_symbols, expr_cls, safe_callables, filename, state, depth + 1)
+            )
+            hi = (
+                None
+                if node.slice.upper is None
+                else _eval_py_ast(node.slice.upper, env, safe_symbols, expr_cls, safe_callables, filename, state, depth + 1)
+            )
+            return target[lo:hi]
+        idx = _eval_py_ast(node.slice, env, safe_symbols, expr_cls, safe_callables, filename, state, depth + 1)
+        if isinstance(idx, bool) or not isinstance(idx, (str, int)):
+            raise _unsafe_py_error(filename, node.slice, "subscript index must be a str or int")
+        if isinstance(target, (list, tuple)):
+            if not isinstance(idx, int):
+                raise _unsafe_py_error(filename, node.slice, "sequence index must be an int")
+            return target[idx]
+        return target[idx]
+
+    if isinstance(node, ast.Attribute):
+        if node.attr.startswith("_"):
+            raise _unsafe_py_error(filename, node, f"dunder/private attribute {node.attr!r} is forbidden")
+        obj = _eval_py_ast(node.value, env, safe_symbols, expr_cls, safe_callables, filename, state, depth + 1)
+        if isinstance(obj, _SafeModuleNamespace):
+            return getattr(obj, node.attr)
+        if isinstance(obj, expr_cls):
+            cls_attr = getattr(expr_cls, node.attr, None)
+            if cls_attr is None or not callable(cls_attr):
+                raise _unsafe_py_error(filename, node, f"unknown Expr method {node.attr!r}")
+            return getattr(obj, node.attr)
+        raise _unsafe_py_error(filename, node, f"attribute access on {type(obj).__name__} is forbidden")
+
+    if isinstance(node, ast.Call):
+        fn = _eval_py_ast(node.func, env, safe_symbols, expr_cls, safe_callables, filename, state, depth + 1)
+        is_expr_method = (
+            getattr(fn, "__self__", None) is not None
+            and isinstance(getattr(fn, "__self__", None), expr_cls)
+            and getattr(getattr(fn, "__func__", None), "__name__", "").isidentifier()
+            and not getattr(fn, "__name__", "").startswith("_")
+        )
+        if fn not in safe_callables and not is_expr_method:
+            raise _unsafe_py_error(filename, node, "arbitrary function calls are forbidden")
+        args: List[Any] = []
+        for a in node.args:
+            if isinstance(a, ast.Starred):
+                seq = _eval_py_ast(a.value, env, safe_symbols, expr_cls, safe_callables, filename, state, depth + 1)
+                if not isinstance(seq, (list, tuple)):
+                    raise _unsafe_py_error(filename, a, "starred call argument expects a list or tuple")
+                args.extend(seq)
+            else:
+                args.append(_eval_py_ast(a, env, safe_symbols, expr_cls, safe_callables, filename, state, depth + 1))
+        kwargs: Dict[str, Any] = {}
+        for kw in node.keywords:
+            kv = _eval_py_ast(kw.value, env, safe_symbols, expr_cls, safe_callables, filename, state, depth + 1)
+            if kw.arg is None:
+                if not isinstance(kv, dict) or any(not isinstance(k, str) or k.startswith("_") for k in kv):
+                    raise _unsafe_py_error(filename, kw, "keyword unpacking expects a dict with safe string keys")
+                kwargs.update(kv)
+            else:
+                if kw.arg.startswith("_"):
+                    raise _unsafe_py_error(filename, kw, f"keyword {kw.arg!r} is forbidden")
+                kwargs[kw.arg] = kv
+        return fn(*args, **kwargs)
+
+    raise _unsafe_py_error(filename, node, f"disallowed Python syntax ({type(node).__name__})")
+
+
+def load_python_schema(
+    text: str,
+    *,
+    name: Optional[str] = None,
+    filename: str = "<schema.py>",
+    allow_exec: bool = False,
+) -> Any:
+    """Load a schema variable (`schema` / `SCHEMA` or `name`) from Python DSL source.
+
+    When `allow_exec=False` (default), evaluates the AST with a strict whitelist limited to `oxide_parse` DSL
+    expressions (`T`, `Expr`, `if_`, `coalesce`, `follow`, `paginate`, `to_ir`), containers, and literal constants.
+    Set `allow_exec=True` only for trusted local scripts requiring full Python execution.
+
+    Examples:
+        >>> from oxide_parse import to_ir
+        >>> from oxide_parse.formats import load_python_schema
+        >>> expr = load_python_schema("from oxide_parse import T\\nschema = T.css('h1').text()")
+        >>> to_ir(expr)
+        {'pipe': [{'css': 'h1'}, 'text']}
+    """
+    if allow_exec:
+        ns: Dict[str, Any] = {"__name__": "oxide_parse_schema", "__file__": filename}
+        exec(compile(text, filename, "exec"), ns)
+        candidates = (name,) if name else ("schema", "SCHEMA")
+        for var in candidates:
+            if var in ns:
+                return ns[var]
+        expected = f"`{name}`" if name else "`schema`"
+        raise ValueError(f"{filename} must define a variable {expected}")
+
+    from .expr import Expr, T, coalesce, follow, if_, paginate, to_ir
+
+    safe_symbols: Dict[str, Any] = {
+        "T": T,
+        "Expr": Expr,
+        "if_": if_,
+        "coalesce": coalesce,
+        "follow": follow,
+        "paginate": paginate,
+        "to_ir": to_ir,
+    }
+    safe_callables: Tuple[Any, ...] = (Expr, if_, coalesce, follow, paginate, to_ir)
+    env: Dict[str, Any] = {**safe_symbols, "True": True, "False": False, "None": None}
+
+    tree = ast.parse(text, filename=filename, mode="exec")
+    state = [0]
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Pass):
+            continue
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+            continue
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                if alias.name not in ("oxide_parse", "oxide_parse.expr"):
+                    raise _unsafe_py_error(filename, stmt, f"import {alias.name!r} is forbidden")
+                bind = alias.asname or alias.name.split(".")[0]
+                if bind.startswith("_"):
+                    raise _unsafe_py_error(filename, stmt, f"private binding {bind!r} is forbidden")
+                env[bind] = _SafeModuleNamespace(safe_symbols)
+            continue
+        if isinstance(stmt, ast.ImportFrom):
+            if stmt.level != 0:
+                raise _unsafe_py_error(filename, stmt, "relative imports are forbidden")
+            if stmt.module == "__future__":
+                for alias in stmt.names:
+                    if alias.name != "annotations" or alias.asname is not None:
+                        raise _unsafe_py_error(filename, stmt, f"__future__ import {alias.name!r} is forbidden")
+                continue
+            if stmt.module not in ("oxide_parse", "oxide_parse.expr"):
+                raise _unsafe_py_error(filename, stmt, f"import from {stmt.module!r} is forbidden")
+            for alias in stmt.names:
+                if alias.name == "*" or alias.name not in safe_symbols:
+                    raise _unsafe_py_error(filename, stmt, f"symbol {alias.name!r} cannot be imported")
+                bind = alias.asname or alias.name
+                if bind.startswith("_"):
+                    raise _unsafe_py_error(filename, stmt, f"private binding {bind!r} is forbidden")
+                env[bind] = safe_symbols[alias.name]
+            continue
+        if isinstance(stmt, ast.Assign):
+            for tgt in stmt.targets:
+                if not isinstance(tgt, ast.Name) or tgt.id.startswith("_"):
+                    raise _unsafe_py_error(filename, stmt, "only simple non-private variable assignments are allowed")
+            val = _eval_py_ast(stmt.value, env, safe_symbols, Expr, safe_callables, filename, state)
+            for tgt in stmt.targets:
+                assert isinstance(tgt, ast.Name)
+                env[tgt.id] = val
+            continue
+        if isinstance(stmt, ast.AnnAssign):
+            if not isinstance(stmt.target, ast.Name) or stmt.target.id.startswith("_"):
+                raise _unsafe_py_error(filename, stmt, "only simple non-private variable assignments are allowed")
+            if stmt.value is not None:
+                env[stmt.target.id] = _eval_py_ast(stmt.value, env, safe_symbols, Expr, safe_callables, filename, state)
+            continue
+        raise _unsafe_py_error(filename, stmt, f"disallowed Python statement ({type(stmt).__name__})")
+
     candidates = (name,) if name else ("schema", "SCHEMA")
     for var in candidates:
-        if var in ns:
-            return to_ir(ns[var])
+        if var in env:
+            return env[var]
     expected = f"`{name}`" if name else "`schema`"
     raise ValueError(f"{filename} must define a variable {expected}")
+
+
+def _python_loads(
+    text: str,
+    *,
+    name: Optional[str] = None,
+    filename: str = "<schema.py>",
+    allow_exec: bool = False,
+) -> Any:
+    from .expr import to_ir
+
+    return to_ir(load_python_schema(text, name=name, filename=filename, allow_exec=allow_exec))
 
 
 class FormatRegistry:

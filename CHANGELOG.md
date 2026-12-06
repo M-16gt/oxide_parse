@@ -1,5 +1,12 @@
 # Changelog
 
+## 9.1.4
+
+- Load declarative Python schemas without executing arbitrary Python by default. To load a trusted script that uses general Python, pass `allow_exec=True` or `--allow-exec` in the CLI.
+- Add URL guards for fetch callbacks and tighten crawler scope and URL normalization.
+- Bound expensive HTML parsing and reduce repeated XPath descendant traversal.
+- Pin GitHub Actions to commit SHAs and support Trusted Publishing from the private release repository.
+
 ## 9.1.3
 
 - Reduces allocation and selector-matching overhead in the HTML engines and executor.

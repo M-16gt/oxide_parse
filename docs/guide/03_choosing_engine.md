@@ -105,7 +105,7 @@ If you add a page-wide `.map(...)` list to the same schema, `stream` must read t
 
 - **`:contains()`**: implemented in `lite` only (`scraper` rejects it; pass `backend="lite"`). Avoid bare `*:contains("...")` because candidate text is scanned per match — narrow with a tag or class such as `li:contains("Sale")`.
 - **`:has()`**: supported in both `lite` and `scraper`.
-- **Malformed HTML**: broken tables or unclosed tags needing full HTML5 adoption agency and foster parenting rules. `scraper` runs full `html5ever`; `lite` uses a fast arena builder covering common HTML recovery rules.
+- **Malformed HTML**: broken tables or unclosed tags needing full HTML5 adoption agency and foster parenting rules. `scraper` runs full `html5ever`; `lite` uses a fast arena builder covering common HTML recovery rules. To prevent quadratic `html5ever` slowdowns on adversarial markup, `scraper` enforces safe parsing bounds (`MAX_NESTING_DEPTH = 512`, `MAX_ATTRS_PER_TAG = 2048`) and fails fast with `OxideParseError` when exceeded — for untrusted HTML, prefer `backend="lite"` or `backend="stream"` (or `backend="auto"` with `engine_strict=True`).
 - **Benchmarks**: pass the engine name explicitly so runs compare apples to apples.
 
 ## Build-Time Engine Features

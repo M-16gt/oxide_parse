@@ -103,12 +103,12 @@ fn descendants<D: Dom>(dom: &D, n: &Nd<D>, out: &mut Vec<Item<Nd<D>>>) {
     let mut stack: Vec<Nd<D>> = Vec::new();
     let mut tmp: Vec<Nd<D>> = Vec::new();
     dom.children(n, &mut tmp);
-    stack.extend(tmp.into_iter().rev());
+    stack.extend(tmp.drain(..).rev());
     while let Some(x) = stack.pop() {
         out.push(Item::El(x.clone()));
-        let mut ch: Vec<Nd<D>> = Vec::new();
-        dom.children(&x, &mut ch);
-        stack.extend(ch.into_iter().rev());
+        tmp.clear();
+        dom.children(&x, &mut tmp);
+        stack.extend(tmp.drain(..).rev());
     }
 }
 
@@ -117,11 +117,12 @@ fn all_doc_elements<D: Dom>(dom: &D) -> Vec<Nd<D>> {
     dom.document_children(&mut tops);
     let mut out: Vec<Nd<D>> = Vec::new();
     let mut stack: Vec<Nd<D>> = tops.into_iter().rev().collect();
+    let mut tmp: Vec<Nd<D>> = Vec::new();
     while let Some(x) = stack.pop() {
         out.push(x.clone());
-        let mut ch: Vec<Nd<D>> = Vec::new();
-        dom.children(&x, &mut ch);
-        stack.extend(ch.into_iter().rev());
+        tmp.clear();
+        dom.children(&x, &mut tmp);
+        stack.extend(tmp.drain(..).rev());
     }
     out
 }
@@ -296,6 +297,67 @@ fn eval_step<D: Dom>(
     input: &[Item<Nd<D>>],
     step: &Step,
 ) -> Result<Vec<Item<Nd<D>>>, String> {
+    if step.preds.is_empty() && matches!(step.axis, Axis::Descendant | Axis::DescendantOrSelf) {
+        let mut out: Vec<Item<Nd<D>>> = Vec::new();
+        let mut seen: HashSet<ItemKey> = HashSet::new();
+        let mut expanded: HashSet<usize> = HashSet::new();
+        let mut doc_expanded = false;
+        let mut stack: Vec<Nd<D>> = Vec::new();
+        let mut tmp: Vec<Nd<D>> = Vec::new();
+        for it in input {
+            match it {
+                Item::Doc => {
+                    if step.axis == Axis::DescendantOrSelf
+                        && test_ok(dom, &Item::Doc, &step.test)
+                        && seen.insert(ItemKey::Doc)
+                    {
+                        out.push(Item::Doc);
+                    }
+                    if !doc_expanded {
+                        doc_expanded = true;
+                        tmp.clear();
+                        dom.document_children(&mut tmp);
+                        stack.extend(tmp.drain(..).rev());
+                    }
+                }
+                Item::Ns { .. } => {
+                    if step.axis == Axis::DescendantOrSelf
+                        && test_ok(dom, it, &step.test)
+                        && seen.insert(key_of(dom, it))
+                    {
+                        out.push(it.clone());
+                    }
+                }
+                Item::El(n) => {
+                    let nk = dom.node_key(n);
+                    if step.axis == Axis::DescendantOrSelf
+                        && test_ok(dom, it, &step.test)
+                        && seen.insert(ItemKey::El(nk))
+                    {
+                        out.push(it.clone());
+                    }
+                    if expanded.insert(nk) {
+                        tmp.clear();
+                        dom.children(n, &mut tmp);
+                        stack.extend(tmp.drain(..).rev());
+                    }
+                }
+            }
+            while let Some(x) = stack.pop() {
+                let k = dom.node_key(&x);
+                let item = Item::El(x.clone());
+                if test_ok(dom, &item, &step.test) && seen.insert(ItemKey::El(k)) {
+                    out.push(item);
+                }
+                if expanded.insert(k) {
+                    tmp.clear();
+                    dom.children(&x, &mut tmp);
+                    stack.extend(tmp.drain(..).rev());
+                }
+            }
+        }
+        return Ok(out);
+    }
     let mut out: Vec<Item<Nd<D>>> = Vec::new();
     let mut seen: HashSet<ItemKey> = HashSet::new();
     for it in input {

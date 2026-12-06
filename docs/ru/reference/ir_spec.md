@@ -67,7 +67,7 @@ IR — это промежуточное представление схемы �
 | `distill` | `keep?: uint \| null`, `max_text?: uint \| null`, `max_chars?: uint \| null` |
 | `adaptive` | `css*: str`, `key*: str`, `threshold?: float \| null` |
 | `map_opts` | `body*: Expr`, `on_error?: "raise" \| "null" \| "skip"` |
-| `resolve_url` | `base?: Expr \| null` |
+| `resolve_url` | `base?: Expr \| null`, `schemes?: list[str] \| null` |
 | `js_json` | `var?: str \| null` |
 | `sections` | `header*: str`, `items?: str \| null` |
 | `group_by` | `header*: str`, `items?: str \| null` |

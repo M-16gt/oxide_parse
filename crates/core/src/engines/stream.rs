@@ -261,9 +261,9 @@ fn is_value_op(op: &COp) -> bool {
         | COp::NextFlight { .. }
         | COp::ParseHtml(_)
         | COp::LinkHeader(_)
-        | COp::ResolveUrl(None)
+        | COp::ResolveUrl { base: None, .. }
         | COp::Exists => true,
-        COp::ResolveUrl(Some(e)) => is_value_expr(e),
+        COp::ResolveUrl { base: Some(e), .. } => is_value_expr(e),
         COp::Map(e)
         | COp::FlatMap(e)
         | COp::Filter(e)
@@ -492,7 +492,7 @@ fn analyze(base: &Plan<Selector>) -> std::result::Result<Program, String> {
         .filter(|t| matches!(t, Top::Field(f) if matches!(f.kind, FieldKind::Cap(_)) && !is_count(f)))
         .count();
     let needs_base = tops.iter().any(|t| {
-        let ops_have_url = |ops: &[COp]| ops.iter().any(|o| matches!(o, COp::ResolveUrl(None)));
+        let ops_have_url = |ops: &[COp]| ops.iter().any(|o| matches!(o, COp::ResolveUrl { base: None, .. }));
         match t {
             Top::Field(f) => ops_have_url(&f.tail),
             Top::Meta { tail, .. } | Top::DocComments { tail, .. } => ops_have_url(tail),

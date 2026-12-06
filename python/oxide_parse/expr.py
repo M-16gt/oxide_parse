@@ -522,7 +522,7 @@ class Expr:
         """
         return self._then({"distill": {"keep": keep, "max_text": max_text, "max_chars": max_chars}})
 
-    def url(self, base: Any = None) -> "Expr":
+    def url(self, base: Any = None, *, schemes: Optional[Sequence[str]] = None) -> "Expr":
         """Resolve a relative URL according to RFC 3986.
 
         Resolution priority matches browsers: `base` (if passed) -> `base` resolved vs nothing; otherwise `<base href>`
@@ -530,9 +530,15 @@ class Expr:
 
         Args:
             base: Explicit base URL string or `Expr` overriding `meta["base_url"]` and `<base href>`.
+            schemes: Optional sequence of permitted URL schemes (e.g. `("http", "https")`); resolved URLs whose
+                scheme is absent or not in `schemes` yield `None`.
 
         Returns:
-            New `Expr` yielding the resolved absolute URL string.
+            New `Expr` yielding the resolved absolute URL string, or `None` when filtered by `schemes`.
+
+        Raises:
+            TypeError: If `schemes` is not a sequence of strings.
+            ValueError: If `schemes` contains empty entries.
 
         Examples:
             >>> from oxide_parse import T, compile
@@ -540,8 +546,23 @@ class Expr:
             'https://shop.test/p/1'
             >>> compile(T.css("a").attr("href").url("https://cdn.test/img/")).extract('<a href="a.png">i</a>')
             'https://cdn.test/img/a.png'
+            >>> compile(T.css("a").attr("href").url(schemes=("http", "https"))).extract('<a href="javascript:alert(1)">x</a>') is None
+            True
         """
-        return self._then({"resolve_url": {} if base is None else {"base": to_ir(base)}})
+        spec: Dict[str, Any] = {} if base is None else {"base": to_ir(base)}
+        if schemes is not None:
+            if isinstance(schemes, (str, bytes)) or not isinstance(schemes, Sequence):
+                raise TypeError("url(): schemes must be a sequence of scheme names")
+            normalized: List[str] = []
+            for s in schemes:
+                if not isinstance(s, str):
+                    raise TypeError("url(): scheme entries must be strings")
+                cleaned = s.strip().lower()
+                if not cleaned:
+                    raise ValueError("url(): scheme entries must be non-empty")
+                normalized.append(cleaned)
+            spec["schemes"] = normalized
+        return self._then({"resolve_url": spec})
 
     def js_json(self, var: Optional[str] = None) -> "Expr":
         """Extract JSON from JavaScript source code without running a JS engine.

@@ -49,8 +49,12 @@ fuzz_target!(|data: &[u8]| {
 
     let v_lite = lite.extract(html, Value::Null).unwrap();
     let v_stream = stream.extract(html, Value::Null).unwrap();
-    let v_scraper = scraper.extract(html, Value::Null).unwrap();
-    let v_auto = auto.extract(html, Value::Null).unwrap();
+    let Ok(v_scraper) = scraper.extract(html, Value::Null) else {
+        return;
+    };
+    let Ok(v_auto) = auto.extract(html, Value::Null) else {
+        return;
+    };
 
     assert_eq!(v_lite, v_stream, "lite vs stream invariant broke");
     assert_eq!(v_auto, v_scraper, "auto vs scraper differential broke");

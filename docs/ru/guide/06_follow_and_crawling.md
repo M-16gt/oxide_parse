@@ -169,3 +169,29 @@ failures: [{'index': 1, 'message': 'extraction error at `$.count`: int: no numbe
 ```
 
 При `errors="raise"` (по умолчанию) первый сбойный документ выбрасывает исключение, а `extract_batch` возвращает список результатов напрямую. При `errors="collect"` возвращается пара `(results, failures)` со значениями `None` на сбойных индексах. `plan.extract_many(docs)` — удобное сокращение, когда нужен только режим `errors="raise"`. Оба метода принимают любой `Iterable` (для `list`/`tuple` используется путь без копирования; генераторы потребляются за один проход).
+
+## Безопасность: SSRF и недоверенные URL
+
+Операции `follow` и `paginate` передают извлечённые URL вашему обработчику `fetch`. Чтобы ограничить недоверенные ссылки, оберните обработчик в `guard_fetch`, отфильтруйте схемы через `T.url(schemes=("http", "https"))` и оставьте `allow_private=False` в `crawl()` и `acrawl()`.
+
+Обёртка проверяет URL, переданный обработчику. Проверка DNS включается явно через `resolve_dns=True`. Для недоверенных страниц также задайте ограничения адресов назначения на уровне HTTP-транспорта и отключите автоматические перенаправления либо проверяйте адрес каждого перенаправления.
+
+```python
+from oxide_parse import OxideParseError, T, compile, follow, guard_fetch
+
+safe_fetch = guard_fetch(my_fetch, allowed_schemes=("http", "https"), allow_private=False)
+safe_schema = follow(T.css("a").attr("href").url(schemes=("http", "https")), T.css("h1").text())
+
+# Ссылки с не-HTTP схемами в T.url(schemes=...) превращаются в None и не вызывают fetch
+print(compile(safe_schema).extract('<a href="javascript:alert(1)">x</a>', fetch=safe_fetch))
+
+try:
+    safe_fetch(url="http://169.254.169.254/latest/meta-data/")
+except OxideParseError:
+    print("blocked private/metadata URL")
+```
+
+```text
+None
+blocked private/metadata URL
+```

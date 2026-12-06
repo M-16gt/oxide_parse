@@ -169,3 +169,29 @@ failures: [{'index': 1, 'message': 'extraction error at `$.count`: int: no numbe
 ```
 
 With `errors="raise"` (default), the first failing document raises an exception and `extract_batch` returns the result list directly. With `errors="collect"`, it returns `(results, failures)` with `None` at failed indices. `plan.extract_many(docs)` is a fast shorthand when you only need `errors="raise"`. Both accept any `Iterable` (`list`/`tuple` take a zero-copy path; generators are consumed in a single pass).
+
+## Security: SSRF and Untrusted URLs
+
+URLs extracted by `follow` or `paginate` are handed to your `fetch` callback. To restrict untrusted links, wrap that callback with `guard_fetch`, filter schemes with `T.url(schemes=("http", "https"))`, and keep `allow_private=False` in `crawl()` and `acrawl()`.
+
+The guard checks the URL given to the callback. DNS checks are opt-in with `resolve_dns=True`. For untrusted pages, also enforce destination policy in the HTTP transport and disable automatic redirects or validate every redirect target.
+
+```python
+from oxide_parse import OxideParseError, T, compile, follow, guard_fetch
+
+safe_fetch = guard_fetch(my_fetch, allowed_schemes=("http", "https"), allow_private=False)
+safe_schema = follow(T.css("a").attr("href").url(schemes=("http", "https")), T.css("h1").text())
+
+# Non-HTTP schemes become None in T.url(schemes=...): no fetch request is emitted
+print(compile(safe_schema).extract('<a href="javascript:alert(1)">x</a>', fetch=safe_fetch))
+
+try:
+    safe_fetch(url="http://169.254.169.254/latest/meta-data/")
+except OxideParseError:
+    print("blocked private/metadata URL")
+```
+
+```text
+None
+blocked private/metadata URL
+```

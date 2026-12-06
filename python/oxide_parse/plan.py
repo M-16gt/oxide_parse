@@ -1032,13 +1032,23 @@ class Plan:
         return cls.loads(text, "toml", backend, **kw)
 
     @classmethod
-    def from_python(cls, code: str, backend: Backend = "html", *, name: Optional[str] = None, **kw: Any) -> "Plan":
+    def from_python(
+        cls,
+        code: str,
+        backend: Backend = "html",
+        *,
+        name: Optional[str] = None,
+        allow_exec: bool = False,
+        **kw: Any,
+    ) -> "Plan":
         """Compile a plan directly from Python DSL source defining `schema` (or `name`).
 
         Args:
             code: Python source string defining `schema` (`to_python()` output or hand-written DSL).
             backend: Target backend engine name.
             name: Optional variable name to extract (defaults to `"schema"` / `"SCHEMA"`).
+            allow_exec: When `False` (default), restrict `.py` loading to safe AST DSL evaluation. Set `True`
+                only for trusted scripts that require full Python execution.
             **kw: Additional `Plan` keyword options.
 
         Returns:
@@ -1049,8 +1059,12 @@ class Plan:
             >>> Plan.from_python("from oxide_parse import T\\nschema = {'t': T.css('h1').text()}").extract("<h1>Hi</h1>")
             {'t': 'Hi'}
         """
-        opts = {"name": name} if name is not None else None
-        return cls.loads(code, "python", backend, format_options=opts, **kw)
+        opts: Dict[str, Any] = {}
+        if name is not None:
+            opts["name"] = name
+        if allow_exec:
+            opts["allow_exec"] = True
+        return cls.loads(code, "python", backend, format_options=opts or None, **kw)
 
     @classmethod
     def from_file(cls, path: Union[str, os.PathLike[str]], backend: Backend = "html", **kw: Any) -> "Plan":

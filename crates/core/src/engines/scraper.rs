@@ -2,7 +2,7 @@
 //! XPath comes from the generic evaluator in [`crate::xpath`].
 use crate::dom::{Dom, Walk};
 use crate::engine::Engine;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::exec::Session;
 use crate::ir::Expr;
 use crate::plan::Plan;
@@ -60,6 +60,382 @@ fn walk_text<'a, F: FnMut(&str)>(node: &ElementRef<'a>, skip: &HashSet<usize>, m
     }
 }
 
+/// Maximum HTML element nesting depth accepted by the `scraper` (`html5ever`) backend before failing fast.
+pub const MAX_NESTING_DEPTH: usize = 512;
+/// Maximum attributes per tag accepted by the `scraper` (`html5ever`) backend before failing fast.
+pub const MAX_ATTRS_PER_TAG: usize = 2048;
+
+#[inline]
+fn is_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c)
+}
+
+fn is_void_tag(name: &[u8]) -> bool {
+    matches!(name.len(), 2..=8)
+        && (name.eq_ignore_ascii_case(b"area")
+            || name.eq_ignore_ascii_case(b"base")
+            || name.eq_ignore_ascii_case(b"basefont")
+            || name.eq_ignore_ascii_case(b"bgsound")
+            || name.eq_ignore_ascii_case(b"br")
+            || name.eq_ignore_ascii_case(b"col")
+            || name.eq_ignore_ascii_case(b"command")
+            || name.eq_ignore_ascii_case(b"embed")
+            || name.eq_ignore_ascii_case(b"frame")
+            || name.eq_ignore_ascii_case(b"hr")
+            || name.eq_ignore_ascii_case(b"img")
+            || name.eq_ignore_ascii_case(b"image")
+            || name.eq_ignore_ascii_case(b"input")
+            || name.eq_ignore_ascii_case(b"keygen")
+            || name.eq_ignore_ascii_case(b"link")
+            || name.eq_ignore_ascii_case(b"meta")
+            || name.eq_ignore_ascii_case(b"menuitem")
+            || name.eq_ignore_ascii_case(b"param")
+            || name.eq_ignore_ascii_case(b"source")
+            || name.eq_ignore_ascii_case(b"track")
+            || name.eq_ignore_ascii_case(b"wbr"))
+}
+
+fn is_raw_text_elem(name: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b"script")
+        || name.eq_ignore_ascii_case(b"style")
+        || name.eq_ignore_ascii_case(b"textarea")
+        || name.eq_ignore_ascii_case(b"title")
+        || name.eq_ignore_ascii_case(b"xmp")
+        || name.eq_ignore_ascii_case(b"iframe")
+        || name.eq_ignore_ascii_case(b"noembed")
+        || name.eq_ignore_ascii_case(b"noframes")
+}
+
+fn is_foreign_elem(name: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b"svg") || name.eq_ignore_ascii_case(b"math")
+}
+
+fn is_heading(name: &[u8]) -> bool {
+    name.len() == 2 && (name[0] == b'h' || name[0] == b'H') && (b'1'..=b'6').contains(&name[1])
+}
+
+fn is_p_scope_barrier(name: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b"applet")
+        || name.eq_ignore_ascii_case(b"button")
+        || name.eq_ignore_ascii_case(b"caption")
+        || name.eq_ignore_ascii_case(b"html")
+        || name.eq_ignore_ascii_case(b"marquee")
+        || name.eq_ignore_ascii_case(b"object")
+        || name.eq_ignore_ascii_case(b"table")
+        || name.eq_ignore_ascii_case(b"td")
+        || name.eq_ignore_ascii_case(b"template")
+        || name.eq_ignore_ascii_case(b"th")
+}
+
+fn closes_open_p(name: &[u8]) -> bool {
+    is_heading(name)
+        || name.eq_ignore_ascii_case(b"address")
+        || name.eq_ignore_ascii_case(b"article")
+        || name.eq_ignore_ascii_case(b"aside")
+        || name.eq_ignore_ascii_case(b"blockquote")
+        || name.eq_ignore_ascii_case(b"center")
+        || name.eq_ignore_ascii_case(b"dd")
+        || name.eq_ignore_ascii_case(b"details")
+        || name.eq_ignore_ascii_case(b"dialog")
+        || name.eq_ignore_ascii_case(b"dir")
+        || name.eq_ignore_ascii_case(b"div")
+        || name.eq_ignore_ascii_case(b"dl")
+        || name.eq_ignore_ascii_case(b"dt")
+        || name.eq_ignore_ascii_case(b"fieldset")
+        || name.eq_ignore_ascii_case(b"figcaption")
+        || name.eq_ignore_ascii_case(b"figure")
+        || name.eq_ignore_ascii_case(b"footer")
+        || name.eq_ignore_ascii_case(b"form")
+        || name.eq_ignore_ascii_case(b"header")
+        || name.eq_ignore_ascii_case(b"hgroup")
+        || name.eq_ignore_ascii_case(b"hr")
+        || name.eq_ignore_ascii_case(b"li")
+        || name.eq_ignore_ascii_case(b"listing")
+        || name.eq_ignore_ascii_case(b"main")
+        || name.eq_ignore_ascii_case(b"menu")
+        || name.eq_ignore_ascii_case(b"nav")
+        || name.eq_ignore_ascii_case(b"ol")
+        || name.eq_ignore_ascii_case(b"p")
+        || name.eq_ignore_ascii_case(b"pre")
+        || name.eq_ignore_ascii_case(b"search")
+        || name.eq_ignore_ascii_case(b"section")
+        || name.eq_ignore_ascii_case(b"summary")
+        || name.eq_ignore_ascii_case(b"table")
+        || name.eq_ignore_ascii_case(b"ul")
+}
+
+fn find_stack_back(stack: &[&[u8]], pred: impl Fn(&[u8]) -> bool, stop: impl Fn(&[u8]) -> bool) -> Option<usize> {
+    for (idx, tag) in stack.iter().enumerate().rev() {
+        if pred(tag) {
+            return Some(idx);
+        }
+        if stop(tag) {
+            return None;
+        }
+    }
+    None
+}
+
+fn apply_implicit_closes(stack: &mut Vec<&[u8]>, name: &[u8]) {
+    if closes_open_p(name) {
+        if let Some(i) = find_stack_back(stack, |t| t.eq_ignore_ascii_case(b"p"), is_p_scope_barrier) {
+            stack.truncate(i);
+        }
+    }
+    if name.eq_ignore_ascii_case(b"li") {
+        if let Some(i) = find_stack_back(
+            stack,
+            |t| t.eq_ignore_ascii_case(b"li"),
+            |t| t.eq_ignore_ascii_case(b"ul") || t.eq_ignore_ascii_case(b"ol") || t.eq_ignore_ascii_case(b"menu") || is_p_scope_barrier(t),
+        ) {
+            stack.truncate(i);
+        }
+    } else if name.eq_ignore_ascii_case(b"dt") || name.eq_ignore_ascii_case(b"dd") {
+        if let Some(i) = find_stack_back(
+            stack,
+            |t| t.eq_ignore_ascii_case(b"dt") || t.eq_ignore_ascii_case(b"dd"),
+            |t| t.eq_ignore_ascii_case(b"dl") || is_p_scope_barrier(t),
+        ) {
+            stack.truncate(i);
+        }
+    } else if name.eq_ignore_ascii_case(b"option") {
+        if stack.last().is_some_and(|t| t.eq_ignore_ascii_case(b"option")) {
+            stack.pop();
+        }
+    } else if name.eq_ignore_ascii_case(b"optgroup") {
+        if stack.last().is_some_and(|t| t.eq_ignore_ascii_case(b"option")) {
+            stack.pop();
+        }
+        if stack.last().is_some_and(|t| t.eq_ignore_ascii_case(b"optgroup")) {
+            stack.pop();
+        }
+    } else if name.eq_ignore_ascii_case(b"tr") {
+        while let Some(i) = find_stack_back(
+            stack,
+            |t| t.eq_ignore_ascii_case(b"td") || t.eq_ignore_ascii_case(b"th") || t.eq_ignore_ascii_case(b"tr"),
+            |t| t.eq_ignore_ascii_case(b"table") || t.eq_ignore_ascii_case(b"tbody") || t.eq_ignore_ascii_case(b"thead") || t.eq_ignore_ascii_case(b"tfoot"),
+        ) {
+            stack.truncate(i);
+        }
+    } else if name.eq_ignore_ascii_case(b"td") || name.eq_ignore_ascii_case(b"th") {
+        while let Some(i) = find_stack_back(
+            stack,
+            |t| t.eq_ignore_ascii_case(b"td") || t.eq_ignore_ascii_case(b"th"),
+            |t| t.eq_ignore_ascii_case(b"tr") || t.eq_ignore_ascii_case(b"table") || t.eq_ignore_ascii_case(b"tbody") || t.eq_ignore_ascii_case(b"thead") || t.eq_ignore_ascii_case(b"tfoot"),
+        ) {
+            stack.truncate(i);
+        }
+    } else if name.eq_ignore_ascii_case(b"tbody") || name.eq_ignore_ascii_case(b"thead") || name.eq_ignore_ascii_case(b"tfoot") {
+        while let Some(i) = find_stack_back(
+            stack,
+            |t| {
+                t.eq_ignore_ascii_case(b"td")
+                    || t.eq_ignore_ascii_case(b"th")
+                    || t.eq_ignore_ascii_case(b"tr")
+                    || t.eq_ignore_ascii_case(b"tbody")
+                    || t.eq_ignore_ascii_case(b"thead")
+                    || t.eq_ignore_ascii_case(b"tfoot")
+            },
+            |t| t.eq_ignore_ascii_case(b"table"),
+        ) {
+            stack.truncate(i);
+        }
+    } else if is_heading(name) && stack.last().is_some_and(|t| is_heading(t)) {
+        stack.pop();
+    }
+}
+
+fn skip_until_end_tag(b: &[u8], mut i: usize, tag: &[u8]) -> usize {
+    let tlen = tag.len();
+    while i + 2 + tlen < b.len() {
+        let Some(rel) = b[i..].iter().position(|&c| c == b'<') else {
+            return b.len();
+        };
+        i += rel;
+        if i + 2 + tlen <= b.len()
+            && b[i + 1] == b'/'
+            && b[i + 2..i + 2 + tlen].eq_ignore_ascii_case(tag)
+        {
+            let after = i + 2 + tlen;
+            if after == b.len() || b[after] == b'>' || b[after] == b'/' || is_ws(b[after]) {
+                let mut k = after;
+                while k < b.len() && b[k] != b'>' {
+                    k += 1;
+                }
+                return if k < b.len() { k + 1 } else { b.len() };
+            }
+        }
+        i += 1;
+    }
+    b.len()
+}
+
+fn scan_attrs_checked(b: &[u8], mut i: usize) -> Result<(usize, bool)> {
+    let len = b.len();
+    let mut attr_count = 0usize;
+    let mut trailing_slash = false;
+    loop {
+        while i < len && is_ws(b[i]) {
+            i += 1;
+        }
+        if i >= len {
+            return Ok((len, false));
+        }
+        if b[i] == b'>' {
+            return Ok((i + 1, trailing_slash));
+        }
+        if b[i] == b'/' {
+            trailing_slash = true;
+            i += 1;
+            continue;
+        }
+        trailing_slash = false;
+        attr_count += 1;
+        if attr_count > MAX_ATTRS_PER_TAG {
+            return Err(Error::Exec {
+                path: "$".into(),
+                msg: format!(
+                    "HTML tag exceeds maximum attribute count ({MAX_ATTRS_PER_TAG}); use backend=\"lite\" or backend=\"stream\" for untrusted oversized markup"
+                ),
+            });
+        }
+        let start = i;
+        while i < len && !is_ws(b[i]) && b[i] != b'=' && b[i] != b'>' && b[i] != b'/' {
+            i += 1;
+        }
+        if i == start && i < len && b[i] == b'=' {
+            i += 1;
+        }
+        while i < len && is_ws(b[i]) {
+            i += 1;
+        }
+        if i < len && b[i] == b'=' {
+            i += 1;
+            while i < len && is_ws(b[i]) {
+                i += 1;
+            }
+            if i < len && (b[i] == b'"' || b[i] == b'\'') {
+                let q = b[i];
+                i += 1;
+                if let Some(off) = b[i..].iter().position(|&c| c == q) {
+                    i += off + 1;
+                } else {
+                    return Ok((len, false));
+                }
+            } else {
+                while i < len && !is_ws(b[i]) && b[i] != b'>' {
+                    i += 1;
+                }
+            }
+        }
+    }
+}
+
+fn skip_comment_or_decl(b: &[u8], p: usize) -> usize {
+    if b[p..].starts_with(b"<!--") {
+        let rest = &b[p + 4..];
+        if rest.starts_with(b">") {
+            return p + 5;
+        }
+        if rest.starts_with(b"->") {
+            return p + 6;
+        }
+        if let Some(off) = rest.windows(3).position(|w| w == b"-->") {
+            return p + 4 + off + 3;
+        }
+        return b.len();
+    }
+    match b[p..].iter().position(|&c| c == b'>') {
+        Some(off) => p + off + 1,
+        None => b.len(),
+    }
+}
+
+fn check_html_limits(src: &str) -> Result<()> {
+    let b = src.as_bytes();
+    let len = b.len();
+    let mut stack: Vec<&[u8]> = Vec::with_capacity(32);
+    let mut foreign_depth = 0usize;
+    let mut i = 0usize;
+    while i < len {
+        let Some(rel) = b[i..].iter().position(|&c| c == b'<') else {
+            break;
+        };
+        i += rel;
+        if i + 1 >= len {
+            break;
+        }
+        let c = b[i + 1];
+        if c == b'!' || c == b'?' {
+            i = skip_comment_or_decl(b, i);
+            continue;
+        }
+        if c == b'/' {
+            let name_start = i + 2;
+            if name_start >= len || !b[name_start].is_ascii_alphabetic() {
+                i = b[i + 2..].iter().position(|&ch| ch == b'>').map_or(len, |o| i + 2 + o + 1);
+                continue;
+            }
+            let mut k = name_start;
+            while k < len && !is_ws(b[k]) && b[k] != b'>' && b[k] != b'/' {
+                k += 1;
+            }
+            let name = &b[name_start..k];
+            i = b[k..].iter().position(|&ch| ch == b'>').map_or(len, |o| k + o + 1);
+            if name.eq_ignore_ascii_case(b"body") || name.eq_ignore_ascii_case(b"html") {
+                continue;
+            }
+            if let Some(idx) = stack.iter().rposition(|t| t.eq_ignore_ascii_case(name)) {
+                for popped in &stack[idx..] {
+                    if is_foreign_elem(popped) {
+                        foreign_depth = foreign_depth.saturating_sub(1);
+                    }
+                }
+                stack.truncate(idx);
+            }
+            continue;
+        }
+        if !c.is_ascii_alphabetic() {
+            i += 1;
+            continue;
+        }
+        let name_start = i + 1;
+        let mut k = name_start;
+        while k < len && !is_ws(b[k]) && b[k] != b'>' && b[k] != b'/' {
+            k += 1;
+        }
+        let name = &b[name_start..k];
+        let (next_i, self_closing) = scan_attrs_checked(b, k)?;
+        i = next_i;
+        if name.eq_ignore_ascii_case(b"plaintext") {
+            break;
+        }
+        if is_raw_text_elem(name) && !(self_closing && foreign_depth > 0) {
+            i = skip_until_end_tag(b, i, name);
+            continue;
+        }
+        if is_void_tag(name) || (self_closing && foreign_depth > 0) {
+            continue;
+        }
+        if foreign_depth == 0 {
+            apply_implicit_closes(&mut stack, name);
+        }
+        if is_foreign_elem(name) {
+            foreign_depth += 1;
+        }
+        stack.push(name);
+        if stack.len() > MAX_NESTING_DEPTH {
+            return Err(Error::Exec {
+                path: "$".into(),
+                msg: format!(
+                    "HTML nesting depth exceeds maximum ({MAX_NESTING_DEPTH}); use backend=\"lite\" or backend=\"stream\" for deeply nested untrusted markup"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 pub struct HtmlDoc {
     html: Html,
 }
@@ -70,6 +446,12 @@ impl HtmlDoc {
             html: Html::parse_document(src),
         }
     }
+
+    pub fn parse_checked(src: &str) -> Result<Self> {
+        check_html_limits(src)?;
+        Ok(Self::parse(src))
+    }
+
     pub fn dom(&self) -> HtmlDom<'_> {
         HtmlDom { html: &self.html }
     }
@@ -339,7 +721,7 @@ pub fn compile_with(
 
 impl Engine for Plan<Selector> {
     fn start(&self, src: &str, meta: Value) -> Result<Session> {
-        let doc = HtmlDoc::parse(src);
+        let doc = HtmlDoc::parse_checked(src)?;
         let mut sess = self.start_dom(&doc.dom(), meta)?;
         sess.attach_source(None, src);
         Ok(sess)
@@ -364,8 +746,10 @@ impl Engine for Plan<Selector> {
         }
         if !local.is_empty() {
             {
-                let parsed: Vec<(u64, HtmlDoc, Option<&Value>)> =
-                    local.iter().map(|(i, h, m)| (*i, HtmlDoc::parse(h), *m)).collect();
+                let mut parsed: Vec<(u64, HtmlDoc, Option<&Value>)> = Vec::with_capacity(local.len());
+                for &(i, h, m) in &local {
+                    parsed.push((i, HtmlDoc::parse_checked(h)?, m));
+                }
                 let doms: Vec<(u64, HtmlDom<'_>, Option<&Value>)> =
                     parsed.iter().map(|(i, d, m)| (*i, d.dom(), *m)).collect();
                 let refs: Vec<(u64, &HtmlDom<'_>, Option<&Value>)> =
@@ -380,13 +764,13 @@ impl Engine for Plan<Selector> {
     }
     fn repair(&self, sess: &mut Session, answers: &[(u64, indexmap::IndexMap<String, String>)]) -> Result<()> {
         self.repair_with(sess, answers, &|css| Selector::parse(css).map(|_| ()).map_err(|e| e.to_string()), &mut |plan, sess, doc, src| {
-            let parsed = HtmlDoc::parse(src);
+            let parsed = HtmlDoc::parse_checked(src)?;
             plan.rerun_dom(sess, doc, &parsed.dom())
         })
     }
     fn reject_repairs(&self, sess: &mut Session, rejections: &[(u64, String)]) -> Result<()> {
         self.reject_repairs_with(sess, rejections, &mut |plan, sess, doc, src| {
-            let parsed = HtmlDoc::parse(src);
+            let parsed = HtmlDoc::parse_checked(src)?;
             plan.rerun_dom(sess, doc, &parsed.dom())
         })
     }

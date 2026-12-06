@@ -233,14 +233,17 @@ fn strip_url_fragment(u: &str) -> &str {
     u.split('#').next().unwrap_or(u)
 }
 
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
 fn is_empty_or_noop_url(u: &str) -> bool {
     let t = u.trim();
     t.is_empty()
         || t == "#"
-        || t.eq_ignore_ascii_case("javascript:void(0)")
-        || t.eq_ignore_ascii_case("javascript:void(0);")
-        || t.eq_ignore_ascii_case("javascript:;")
-        || t.eq_ignore_ascii_case("javascript:")
+        || starts_with_ignore_ascii_case(t, "javascript:")
+        || starts_with_ignore_ascii_case(t, "vbscript:")
+        || starts_with_ignore_ascii_case(t, "data:")
 }
 
 fn canonical_paginate_key(params: &IndexMap<String, Value>) -> String {
@@ -1649,7 +1652,8 @@ fn ops_use_ctx(ops: &[COp]) -> bool {
         | COp::Or(e)
         | COp::Run(e)
         | COp::Unique { by: Some(e), .. } => expr_uses_ctx(e),
-        COp::ResolveUrl(Some(e)) => expr_uses_ctx(e),
+        COp::ResolveUrl { base: Some(e), .. } => expr_uses_ctx(e),
+        COp::ResolveUrl { base: None, .. } => false,
         COp::Coalesce(es) => es.iter().any(expr_uses_ctx),
         COp::If(c, t, o) => expr_uses_ctx(c) || expr_uses_ctx(t) || expr_uses_ctx(o),
         COp::Follow { request, meta, on_null, .. }
@@ -2724,7 +2728,7 @@ impl<'a, D: Dom> Eval<'a, D> {
                 }
             },
             COp::Run(e) => self.eval(e, ctx, idx)?,
-            COp::ResolveUrl(base) => {
+            COp::ResolveUrl { base, schemes } => {
                 let rel = match self.to_str("url", &cur)? {
                     Some(s) => s,
                     None => return Ok(null()),
@@ -2761,7 +2765,17 @@ impl<'a, D: Dom> Eval<'a, D> {
                     }
                 };
                 match crate::url::resolve(base_s.as_deref(), rel.trim()) {
-                    Ok(u) => Val::V(Value::Str(u)),
+                    Ok(u) => {
+                        if let Some(allowed) = schemes {
+                            let ok = crate::url::scheme_of(&u).map_or(false, |s| {
+                                allowed.iter().any(|a| a.eq_ignore_ascii_case(s))
+                            });
+                            if !ok {
+                                return Ok(null());
+                            }
+                        }
+                        Val::V(Value::Str(u))
+                    }
                     Err(m) => return self.err("url", m),
                 }
             }

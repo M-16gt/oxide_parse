@@ -81,6 +81,11 @@ fn merge(base: &Parts<'_>, rel_path: &str) -> String {
     }
 }
 
+/// Return the lowercase-agnostic RFC 3986 scheme of `u`, if present (`"http"`, `"javascript"`, ...).
+pub fn scheme_of(u: &str) -> Option<&str> {
+    split(u.trim()).scheme
+}
+
 /// Resolve `rel` against `base`. An absolute `rel` (has a scheme) is returned as it is.
 pub fn resolve(base: Option<&str>, rel: &str) -> Result<String, String> {
     let r = split(rel);

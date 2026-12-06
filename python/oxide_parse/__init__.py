@@ -24,7 +24,7 @@ Examples:
         'title': T.css('h1').text().strip(),
     }
 """
-from .crawl import CrawlPage, acrawl, canonicalize_url, crawl
+from .crawl import CrawlPage, acrawl, canonicalize_url, crawl, guard_fetch, validate_fetch_url
 from .decompile import decompile
 from .expr import Expr, T, coalesce, follow, if_, paginate, to_ir
 from .formats import (
@@ -77,6 +77,8 @@ __all__ = [
     "canonicalize_url",
     "crawl",
     "acrawl",
+    "validate_fetch_url",
+    "guard_fetch",
     "Plan",
     "compile",
     "extract",
@@ -94,4 +96,4 @@ __all__ = [
     "validate_ir",
     "ir_schema",
 ]
-__version__ = "9.1.3"
+__version__ = "9.1.4"
