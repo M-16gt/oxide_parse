@@ -383,7 +383,33 @@
           "type": "object",
           "properties": {
             "parse_html": {
-              "$ref": "#/$defs/expr"
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/expr"
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "schema": {
+                      "$ref": "#/$defs/expr"
+                    },
+                    "fragment": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "schema"
+                  ],
+                  "additionalProperties": false
+                }
+              ]
             }
           },
           "required": [
@@ -1243,6 +1269,19 @@
                       "type": "null"
                     }
                   ]
+                },
+                "on_error": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "raise",
+                        "null"
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
               },
               "additionalProperties": false,
@@ -1317,6 +1356,20 @@
                       "enum": [
                         "first",
                         "last"
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "on_error": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "raise",
+                        "stop",
+                        "null"
                       ]
                     },
                     {

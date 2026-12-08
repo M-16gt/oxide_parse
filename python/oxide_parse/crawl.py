@@ -410,10 +410,11 @@ def _accepted_url(
     allow_prefixes: Optional[Tuple[_ParsedPrefix, ...]],
     allowed_schemes: Set[str],
     allow_private: bool,
+    sort_query: bool = True,
 ) -> Optional[str]:
     if not isinstance(raw, str) or _has_userinfo(raw, base_url=base_url):
         return None
-    canon = canonicalize_url(raw, base_url=base_url, allowed_schemes=sorted(allowed_schemes))
+    canon = canonicalize_url(raw, base_url=base_url, sort_query=sort_query, allowed_schemes=sorted(allowed_schemes))
     if canon is None:
         return None
     host = (urlsplit(canon).hostname or "").lower()
@@ -438,6 +439,7 @@ def _extract_page(
     allow_prefixes: Optional[Tuple[_ParsedPrefix, ...]],
     allowed_schemes: Set[str],
     allow_private: bool,
+    sort_query: bool = True,
 ) -> Tuple[Any, List[str]]:
     body, merged_meta = _unpack_envelope(raw_resp, meta={"base_url": req_url, "depth": depth}, is_json=data_plan.engine == "json")
     eff_url = (merged_meta or {}).get("base_url") or req_url
@@ -456,6 +458,7 @@ def _extract_page(
             allow_prefixes=allow_prefixes,
             allowed_schemes=allowed_schemes,
             allow_private=allow_private,
+            sort_query=sort_query,
         )
         if canon is not None:
             accepted.append(canon)
@@ -476,6 +479,7 @@ def crawl(
     on_error: Literal["raise", "skip", "collect"] = "raise",
     allowed_schemes: Sequence[str] = ("http", "https"),
     allow_private: bool = False,
+    sort_query: bool = True,
 ) -> List[CrawlPage]:
     """Run a breadth-first (BFS) crawl starting from `seeds` without owning network IO.
 
@@ -497,6 +501,7 @@ def crawl(
             with `error` populated and `data=None`).
         allowed_schemes: Permitted URL schemes for seeds and discovered links (default `("http", "https")`).
         allow_private: Allow private, loopback, and link-local hosts when `True` (default `False`).
+        sort_query: When `True` (default), sort URL query parameters during canonicalization; set `False` to preserve order.
 
     Returns:
         List of `CrawlPage` results in BFS visit order.
@@ -533,7 +538,7 @@ def crawl(
     for s in seed_list:
         if not isinstance(s, str) or _has_userinfo(s):
             continue
-        c = canonicalize_url(s, allowed_schemes=sorted(scheme_set))
+        c = canonicalize_url(s, sort_query=sort_query, allowed_schemes=sorted(scheme_set))
         if c is None:
             continue
         host = (urlsplit(c).hostname or "").lower()
@@ -563,6 +568,7 @@ def crawl(
                 allow_prefixes=prefixes,
                 allowed_schemes=scheme_set,
                 allow_private=allow_private,
+                sort_query=sort_query,
             )
         except Exception as exc:
             if on_error == "raise":
@@ -596,6 +602,7 @@ async def acrawl(
     concurrency: int = 4,
     allowed_schemes: Sequence[str] = ("http", "https"),
     allow_private: bool = False,
+    sort_query: bool = True,
 ) -> List[CrawlPage]:
     """Async breadth-first (BFS) crawler processing each depth level concurrently via `asyncio.gather`.
 
@@ -616,6 +623,7 @@ async def acrawl(
         concurrency: Maximum concurrent `fetch` calls per BFS level (`>= 1`).
         allowed_schemes: Permitted URL schemes for seeds and discovered links (default `("http", "https")`).
         allow_private: Allow private, loopback, and link-local hosts when `True` (default `False`).
+        sort_query: When `True` (default), sort URL query parameters during canonicalization; set `False` to preserve order.
 
     Returns:
         List of `CrawlPage` records in BFS order.
@@ -650,7 +658,7 @@ async def acrawl(
     for s in seed_list:
         if not isinstance(s, str) or _has_userinfo(s):
             continue
-        c = canonicalize_url(s, allowed_schemes=sorted(scheme_set))
+        c = canonicalize_url(s, sort_query=sort_query, allowed_schemes=sorted(scheme_set))
         if c is None:
             continue
         host = (urlsplit(c).hostname or "").lower()
@@ -683,6 +691,7 @@ async def acrawl(
                     allow_prefixes=prefixes,
                     allowed_schemes=scheme_set,
                     allow_private=allow_private,
+                    sort_query=sort_query,
                 )
                 return req_url, CrawlPage(url=req_url, depth=depth, data=data, links=accepted), None
             except Exception as exc:

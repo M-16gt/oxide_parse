@@ -1,5 +1,12 @@
 # Changelog
 
+## 9.1.5
+
+- Support HTML fragment parsing contexts (`fragment=`), additional CSS and XPath cases, and paragraph text around `optgroup` outside `select`.
+- Carry `on_error` recovery policies through `follow` and `paginate`, add `extract_pdf_text`, RSS/Atom feed codecs, and crawl query-order controls.
+- Add the bilingual (`EN`/`RU`) MkDocs Material documentation site with the 5-step Books to Scrape tutorial and 20 offline-verified practical recipes.
+- Add the release-pinned GitHub Pages documentation workflow (`docs.yml`) with pinned action SHAs.
+
 ## 9.1.4
 
 - Load declarative Python schemas without executing arbitrary Python by default. To load a trusted script that uses general Python, pass `allow_exec=True` or `--allow-exec` in the CLI.

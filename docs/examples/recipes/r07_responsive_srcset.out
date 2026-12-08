@@ -1,0 +1,8 @@
+{
+  "largest": "https://cdn.example/shop/img/hero-800.jpg",
+  "at_least_350": "https://cdn.example/shop/img/hero-400.jpg",
+  "valid_candidates": [
+    "https://cdn.example/shop/img/hero-400.jpg",
+    "https://cdn.example/shop/img/hero-800.jpg"
+  ]
+}

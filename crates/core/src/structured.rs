@@ -23,56 +23,115 @@ fn cell_text<D: Dom>(dom: &D, cell: &D::Node) -> String {
     parts.concat()
 }
 
+enum TableRow<N> {
+    Tr(N),
+    StrayCells(Vec<N>),
+}
+
 fn push_table_rows<D: Dom>(
     dom: &D,
     container: &D::Node,
     section_id: usize,
     is_thead: bool,
-    out: &mut Vec<(usize, bool, D::Node)>,
+    out: &mut Vec<(usize, bool, TableRow<D::Node>)>,
 ) {
     let mut kids: Vec<D::Node> = Vec::new();
     dom.children(container, &mut kids);
+    let mut stray: Vec<D::Node> = Vec::new();
     for child in kids {
-        let tag = match dom.name(&child) {
-            Some(n) => n,
-            None => continue,
+        let Some(tag) = dom.name(&child) else {
+            continue;
         };
         if tag.eq_ignore_ascii_case("tr") {
-            out.push((section_id, is_thead, child));
+            if !stray.is_empty() {
+                out.push((section_id, is_thead, TableRow::StrayCells(std::mem::take(&mut stray))));
+            }
+            out.push((section_id, is_thead, TableRow::Tr(child)));
+        } else if tag.eq_ignore_ascii_case("td") || tag.eq_ignore_ascii_case("th") {
+            stray.push(child);
         }
+    }
+    if !stray.is_empty() {
+        out.push((section_id, is_thead, TableRow::StrayCells(stray)));
     }
 }
 
-fn collect_table_rows<D: Dom>(dom: &D, table: &D::Node) -> Vec<(usize, bool, D::Node)> {
-    let mut out: Vec<(usize, bool, D::Node)> = Vec::new();
+fn collect_table_rows<D: Dom>(dom: &D, table: &D::Node) -> Vec<(usize, bool, TableRow<D::Node>)> {
+    let mut head_rows: Vec<(usize, bool, TableRow<D::Node>)> = Vec::new();
+    let mut body_rows: Vec<(usize, bool, TableRow<D::Node>)> = Vec::new();
+    let mut foot_rows: Vec<(usize, bool, TableRow<D::Node>)> = Vec::new();
     let mut kids: Vec<D::Node> = Vec::new();
     dom.children(table, &mut kids);
     let mut next_section = 1usize;
+    let mut implicit_body_sid: Option<usize> = None;
+    let mut stray: Vec<D::Node> = Vec::new();
+    let flush_stray = |stray: &mut Vec<D::Node>, sid_opt: &mut Option<usize>, next_sec: &mut usize, dst: &mut Vec<(usize, bool, TableRow<D::Node>)>| {
+        if !stray.is_empty() {
+            let sid = *sid_opt.get_or_insert_with(|| {
+                let s = *next_sec;
+                *next_sec += 1;
+                s
+            });
+            dst.push((sid, false, TableRow::StrayCells(std::mem::take(stray))));
+        }
+    };
     for child in kids {
-        let tag = match dom.name(&child) {
-            Some(n) => n,
-            None => continue,
+        let Some(tag) = dom.name(&child) else {
+            continue;
         };
         if tag.eq_ignore_ascii_case("tr") {
-            out.push((0, false, child));
+            flush_stray(&mut stray, &mut implicit_body_sid, &mut next_section, &mut body_rows);
+            let sid = *implicit_body_sid.get_or_insert_with(|| {
+                let s = next_section;
+                next_section += 1;
+                s
+            });
+            body_rows.push((sid, false, TableRow::Tr(child)));
+        } else if tag.eq_ignore_ascii_case("td") || tag.eq_ignore_ascii_case("th") {
+            stray.push(child);
         } else if tag.eq_ignore_ascii_case("thead") {
+            flush_stray(&mut stray, &mut implicit_body_sid, &mut next_section, &mut body_rows);
+            implicit_body_sid = None;
             let sid = next_section;
             next_section += 1;
-            push_table_rows(dom, &child, sid, true, &mut out);
-        } else if tag.eq_ignore_ascii_case("tbody") || tag.eq_ignore_ascii_case("tfoot") {
+            push_table_rows(dom, &child, sid, true, &mut head_rows);
+        } else if tag.eq_ignore_ascii_case("tbody") {
+            flush_stray(&mut stray, &mut implicit_body_sid, &mut next_section, &mut body_rows);
+            implicit_body_sid = None;
             let sid = next_section;
             next_section += 1;
-            push_table_rows(dom, &child, sid, false, &mut out);
+            push_table_rows(dom, &child, sid, false, &mut body_rows);
+        } else if tag.eq_ignore_ascii_case("tfoot") {
+            flush_stray(&mut stray, &mut implicit_body_sid, &mut next_section, &mut body_rows);
+            implicit_body_sid = None;
+            let sid = next_section;
+            next_section += 1;
+            push_table_rows(dom, &child, sid, false, &mut foot_rows);
         }
     }
-    out
+    flush_stray(&mut stray, &mut implicit_body_sid, &mut next_section, &mut body_rows);
+    head_rows.extend(body_rows);
+    head_rows.extend(foot_rows);
+    head_rows
 }
 
 fn parse_span(raw: Option<String>, allow_zero: bool) -> usize {
-    match raw.and_then(|s| s.trim().parse::<usize>().ok()) {
+    let digits = raw
+        .as_deref()
+        .map(str::trim_start)
+        .map(|s| &s[..s.bytes().take_while(|b| b.is_ascii_digit()).count()])
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<usize>().ok());
+    match digits {
         Some(0) if allow_zero => 0,
         Some(0) | None => 1,
-        Some(n) => n.min(1000),
+        Some(n) => {
+            if allow_zero {
+                n.min(65534)
+            } else {
+                n.min(1000)
+            }
+        }
     }
 }
 
@@ -113,9 +172,12 @@ pub(crate) fn extract_table<D: Dom>(
     let mut cells: HashMap<(usize, usize), String> = HashMap::new();
     let mut max_cols = 0usize;
 
-    for (r_idx, (sid, in_thead, tr)) in rows.iter().enumerate() {
+    for (r_idx, (sid, in_thead, row_item)) in rows.iter().enumerate() {
         let mut kids: Vec<D::Node> = Vec::new();
-        dom.children(tr, &mut kids);
+        match row_item {
+            TableRow::Tr(tr) => dom.children(tr, &mut kids),
+            TableRow::StrayCells(cells_vec) => kids.extend(cells_vec.iter().cloned()),
+        }
 
         let mut row_has_th = false;
         let mut row_has_td = false;
@@ -200,6 +262,9 @@ pub(crate) fn extract_table<D: Dom>(
             Value::Map(m)
         }
         _ => {
+            if max_cols == 0 {
+                return Value::List(Vec::new());
+            }
             let hdr_rows = if header_end_row > 0 {
                 header_end_row.min(grid.len())
             } else if grid.len() >= 2 {
@@ -273,6 +338,52 @@ impl SrcsetCandidate {
     }
 }
 
+fn is_whatwg_valid_float(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return false;
+    }
+    let mut i = 0usize;
+    if b[i] == b'-' {
+        i += 1;
+    }
+    let mut digits = false;
+    while i < b.len() && b[i].is_ascii_digit() {
+        digits = true;
+        i += 1;
+    }
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        let mut frac = false;
+        while i < b.len() && b[i].is_ascii_digit() {
+            frac = true;
+            digits = true;
+            i += 1;
+        }
+        if !frac {
+            return false;
+        }
+    }
+    if !digits {
+        return false;
+    }
+    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+        i += 1;
+        if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+            i += 1;
+        }
+        let mut exp = false;
+        while i < b.len() && b[i].is_ascii_digit() {
+            exp = true;
+            i += 1;
+        }
+        if !exp {
+            return false;
+        }
+    }
+    i == b.len()
+}
+
 /// Parse an HTML `srcset` attribute string following the WHATWG candidate splitting rules.
 pub(crate) fn parse_srcset(
     src: &str,
@@ -284,6 +395,8 @@ pub(crate) fn parse_srcset(
     let len = b.len();
     let mut i = 0usize;
     let mut candidates: Vec<SrcsetCandidate> = Vec::new();
+    let mut seen_widths: HashSet<i64> = HashSet::new();
+    let mut seen_densities: HashSet<u64> = HashSet::new();
 
     while i < len {
         while i < len && (b[i].is_ascii_whitespace() || b[i] == b',') {
@@ -303,6 +416,8 @@ pub(crate) fn parse_srcset(
 
         let mut width: Option<i64> = None;
         let mut density: Option<f64> = None;
+        let mut height: Option<i64> = None;
+        let mut valid = true;
 
         if !had_trailing_comma {
             let mut desc_tokens: Vec<&str> = Vec::new();
@@ -339,22 +454,73 @@ pub(crate) fn parse_srcset(
             }
             for tok in desc_tokens {
                 if let Some(num_s) = tok.strip_suffix('w').or_else(|| tok.strip_suffix('W')) {
-                    if let Ok(w) = num_s.parse::<i64>() {
-                        if w > 0 {
-                            width = Some(w);
+                    if width.is_some()
+                        || density.is_some()
+                        || num_s.is_empty()
+                        || !num_s.bytes().all(|c| c.is_ascii_digit())
+                    {
+                        valid = false;
+                        break;
+                    }
+                    match num_s.parse::<i64>() {
+                        Ok(w) if w > 0 => width = Some(w),
+                        _ => {
+                            valid = false;
+                            break;
                         }
                     }
                 } else if let Some(num_s) = tok.strip_suffix('x').or_else(|| tok.strip_suffix('X')) {
-                    if let Ok(d) = num_s.parse::<f64>() {
-                        if d.is_finite() && d > 0.0 {
-                            density = Some(d);
+                    if density.is_some()
+                        || width.is_some()
+                        || height.is_some()
+                        || !is_whatwg_valid_float(num_s)
+                    {
+                        valid = false;
+                        break;
+                    }
+                    match num_s.parse::<f64>() {
+                        Ok(d) if d.is_finite() && d > 0.0 => density = Some(d),
+                        _ => {
+                            valid = false;
+                            break;
                         }
                     }
+                } else if let Some(num_s) = tok.strip_suffix('h').or_else(|| tok.strip_suffix('H')) {
+                    if height.is_some()
+                        || density.is_some()
+                        || num_s.is_empty()
+                        || !num_s.bytes().all(|c| c.is_ascii_digit())
+                    {
+                        valid = false;
+                        break;
+                    }
+                    match num_s.parse::<i64>() {
+                        Ok(h) if h > 0 => height = Some(h),
+                        _ => {
+                            valid = false;
+                            break;
+                        }
+                    }
+                } else {
+                    valid = false;
+                    break;
                 }
             }
+            if height.is_some() && width.is_none() {
+                valid = false;
+            }
         }
-        if !url.is_empty() {
-            candidates.push(SrcsetCandidate { url, width, density });
+        if valid && !url.is_empty() {
+            let unique = if let Some(w) = width {
+                seen_widths.insert(w)
+            } else {
+                let eff = density.unwrap_or(1.0);
+                let norm = if eff == 0.0 { 0.0f64 } else { eff };
+                seen_densities.insert(norm.to_bits())
+            };
+            if unique {
+                candidates.push(SrcsetCandidate { url, width, density });
+            }
         }
     }
 
@@ -435,7 +601,8 @@ pub(crate) fn parse_srcset(
 const ISO_CODES: &[&str] = &[
     "USD", "EUR", "GBP", "RUB", "UAH", "KZT", "BYN", "PLN", "CZK", "CHF", "JPY", "CNY", "RMB",
     "CAD", "AUD", "NZD", "SEK", "NOK", "DKK", "TRY", "INR", "BRL", "KRW", "AED", "SAR", "ILS",
-    "HKD", "SGD", "MXN", "ZAR", "RON", "HUF", "BGN", "THB", "IDR", "MYR", "PHP", "VND",
+    "HKD", "SGD", "MXN", "ZAR", "RON", "HUF", "BGN", "THB", "IDR", "MYR", "PHP", "VND", "TWD",
+    "CLP", "COP", "PEN", "ARS", "EGP", "NGN", "PKR", "BDT", "QAR", "KWD", "MAD",
 ];
 
 fn detect_currency(src: &str, hint: Option<&str>) -> Option<String> {
@@ -445,13 +612,33 @@ fn detect_currency(src: &str, hint: Option<&str>) -> Option<String> {
         ("AU$", "AUD"),
         ("NZ$", "NZD"),
         ("HK$", "HKD"),
+        ("NT$", "TWD"),
+        ("Mex$", "MXN"),
         ("S$", "SGD"),
         ("R$", "BRL"),
         ("C$", "CAD"),
         ("A$", "AUD"),
+        ("zł", "PLN"),
+        ("Kč", "CZK"),
+        ("د.إ", "AED"),
     ] {
         if src.contains(pat) {
             return Some(code.to_string());
+        }
+    }
+    for (token, code) in [("RM", "MYR"), ("Rp", "IDR")] {
+        for (idx, _) in src.match_indices(token) {
+            let before_ok = src[..idx]
+                .chars()
+                .next_back()
+                .map_or(true, |c| !c.is_alphabetic());
+            let after_ok = src[idx + token.len()..]
+                .chars()
+                .next()
+                .map_or(true, |c| !c.is_alphabetic());
+            if before_ok && after_ok {
+                return Some(code.to_string());
+            }
         }
     }
     let bytes = src.as_bytes();
@@ -478,6 +665,10 @@ fn detect_currency(src: &str, hint: Option<&str>) -> Option<String> {
             '₩' => return Some("KRW".to_string()),
             '₺' => return Some("TRY".to_string()),
             '₪' => return Some("ILS".to_string()),
+            '₫' => return Some("VND".to_string()),
+            '฿' => return Some("THB".to_string()),
+            '₱' => return Some("PHP".to_string()),
+            '円' => return Some("JPY".to_string()),
             '$' => return Some(hint.unwrap_or("USD").to_string()),
             '¥' => return Some(hint.unwrap_or("JPY").to_string()),
             _ => {}
@@ -489,7 +680,11 @@ fn detect_currency(src: &str, hint: Option<&str>) -> Option<String> {
 fn parse_number_with_decimal(src: &str, decimal: char) -> Option<f64> {
     let mut start = None;
     let chars: Vec<char> = src.chars().collect();
+    let mut open_paren = false;
     for (i, &c) in chars.iter().enumerate() {
+        if c == '(' {
+            open_paren = true;
+        }
         if c.is_ascii_digit()
             || (c == '-'
                 && (i == 0 || !chars[i - 1].is_alphanumeric())
@@ -500,9 +695,9 @@ fn parse_number_with_decimal(src: &str, decimal: char) -> Option<f64> {
         }
     }
     let mut i = start?;
+    let mut neg = chars[i] == '-';
     let mut out = String::new();
-    if chars[i] == '-' {
-        out.push('-');
+    if neg {
         i += 1;
     }
     while i < chars.len() {
@@ -515,7 +710,7 @@ fn parse_number_with_decimal(src: &str, decimal: char) -> Option<f64> {
                 out.push('.');
             }
             i += 1;
-        } else if matches!(c, ' ' | '\u{a0}' | '\u{202f}')
+        } else if matches!(c, ' ' | '\u{a0}' | '\u{202f}' | '\'' | '\u{2019}' | '\u{02bc}' | '_')
             && chars.get(i + 1).map_or(false, |n| n.is_ascii_digit())
         {
             i += 1;
@@ -523,7 +718,27 @@ fn parse_number_with_decimal(src: &str, decimal: char) -> Option<f64> {
             break;
         }
     }
-    out.parse::<f64>().ok()
+    if matches!(chars.get(i), Some(',') | Some('.'))
+        && matches!(chars.get(i + 1), Some('-') | Some('–') | Some('—'))
+    {
+        i += 2;
+        while matches!(chars.get(i), Some('-') | Some('–') | Some('—')) {
+            i += 1;
+        }
+    }
+    if !neg && open_paren {
+        for &tail in &chars[i..] {
+            if tail == ')' {
+                neg = true;
+                break;
+            }
+            if tail == '(' || tail.is_ascii_digit() {
+                break;
+            }
+        }
+    }
+    let v = out.parse::<f64>().ok()?;
+    Some(if neg { -v } else { v })
 }
 
 /// Extract a structured `{"amount": float, "currency": str | null}` price, or `None` when absent.
@@ -954,6 +1169,14 @@ fn resolve_rsc_value(
             if let Some(escaped) = s.strip_prefix("$$") {
                 return serde_json::Value::String(format!("${escaped}"));
             }
+            if let Some(date_s) = s.strip_prefix("$D") {
+                return serde_json::Value::String(date_s.to_string());
+            }
+            if let Some(big_s) = s.strip_prefix("$n") {
+                if !big_s.is_empty() && big_s.chars().all(|c| c.is_ascii_digit() || c == '-') {
+                    return serde_json::Value::String(big_s.to_string());
+                }
+            }
             let target = s
                 .strip_prefix("$L")
                 .or_else(|| s.strip_prefix("$@"))
@@ -1012,8 +1235,14 @@ pub(crate) fn parse_next_flight(scripts: &[String], want_key: Option<&str>) -> V
     let mut direct: Vec<serde_json::Value> = Vec::new();
     for script in scripts {
         let mut offset = 0usize;
-        while let Some(pos) = script[offset..].find("__next_f.push") {
-            let after_fn = &script[offset + pos + "__next_f.push".len()..];
+        while let Some(pos) = script[offset..].find("__next_f") {
+            let after_ident = &script[offset + pos + "__next_f".len()..];
+            let search_window = &after_ident[..after_ident.len().min(64)];
+            let Some(push_off) = search_window.find(".push") else {
+                offset += pos + "__next_f".len();
+                continue;
+            };
+            let after_fn = &after_ident[push_off + ".push".len()..];
             let Some(paren_off) = after_fn.find('(') else { break };
             let inside = after_fn[paren_off + 1..].trim_start();
             if inside.starts_with('[') {
@@ -1027,11 +1256,11 @@ pub(crate) fn parse_next_flight(scripts: &[String], want_key: Option<&str>) -> V
                             }
                         }
                     }
-                    offset += pos + "__next_f.push".len() + paren_off + 1 + arr_src.len();
+                    offset += pos + "__next_f".len() + push_off + ".push".len() + paren_off + 1 + arr_src.len();
                     continue;
                 }
             }
-            offset += pos + "__next_f.push".len();
+            offset += pos + "__next_f".len() + push_off + ".push".len();
         }
     }
 

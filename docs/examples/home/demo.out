@@ -1,0 +1,22 @@
+engine=stream
+{
+  "heading": "All products",
+  "books": [
+    {
+      "title": "A Light in the Attic",
+      "price": {
+        "amount": 51.77,
+        "currency": "GBP"
+      },
+      "url": "https://books.toscrape.com/catalogue/a-light_1000/index.html"
+    },
+    {
+      "title": "Tipping the Velvet",
+      "price": {
+        "amount": 53.74,
+        "currency": "GBP"
+      },
+      "url": "https://books.toscrape.com/catalogue/tipping_999/index.html"
+    }
+  ]
+}

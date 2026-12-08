@@ -1,0 +1,167 @@
+site_name: Oxide Parse
+site_description: Declarative HTML, XML & JSON extraction compiler in Rust with a Python API
+site_url: https://m-16gt.github.io/oxide_parse/
+repo_url: https://github.com/M-16gt/oxide_parse
+repo_name: M-16gt/oxide_parse
+edit_uri: ""
+
+docs_dir: docs
+hooks:
+  - scripts/mkdocs_hooks.py
+
+theme:
+  name: material
+  language: en
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - navigation.indexes
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.tabs.link
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: teal
+      accent: amber
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: teal
+      accent: amber
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+
+plugins:
+  - search
+  - i18n:
+      docs_structure: folder
+      fallback_to_default: true
+      reconfigure_material: true
+      reconfigure_search: true
+      languages:
+        - locale: en
+          default: true
+          name: English
+          build: true
+        - locale: ru
+          name: Русский
+          build: true
+          nav_translations:
+            Home: Главная
+            Tutorial: Учебник
+            Books to Scrape Overview: Обзор Books to Scrape
+            1. Catalog Cards: 1. Карточки каталога
+            2. Category & Pagination: 2. Категория и пагинация
+            3. Book Details: 3. Страница книги
+            4. Real-World Errors: 4. Ошибки в данных
+            5. Complete Parser: 5. Готовый парсер
+            Recipes: Рецепты
+            Search by Task: Поиск по задаче
+            Cards, Tables & Prices: Карточки, таблицы и цены
+            JSON APIs & XML: JSON API и XML
+            JavaScript & Browser: JavaScript и браузер
+            RAG, Adaptive & PDF: RAG, Adaptive и PDF
+            Quickstart: Быстрый старт
+            Guides: Руководства
+            DSL Cheatsheet: Шпаргалка по DSL
+            Choosing an Engine: Выбор движка
+            Hybrid HTML + JSON: Гибридный HTML + JSON
+            Adaptive & Repair: Адаптивность и ремонт
+            Follow & Crawling: Follow и краулинг
+            LLM, RAG & Markdown: LLM, RAG и Markdown
+            Reference: Справочник
+            Python API: Python API
+            Boundaries: Границы слоёв
+            IR Specification: Спецификация IR
+            CSS & XPath: CSS и XPath
+            CLI: CLI
+            AI Prompts: Промпты для ИИ
+            Generate Schema: Генерация схемы
+            Migrate Parser: Миграция парсера
+            Self-Healing Repair: Самовосстановление
+            Architecture: Архитектура
+            Overview: Обзор ядра
+            Conformance: Соответствие стандартам
+            Benchmarks: Бенчмарки
+            Publishing: Публикация
+            Commit Standard: Стандарт коммитов
+            Archive: Архив
+            Audit v7-v8: Аудит v7-v8
+            Roadmap v7-v8: Дорожная карта v7-v8
+            Changelog: История изменений
+
+validation:
+  anchors: warn
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+      slugify: !!python/object/apply:pymdownx.slugs.slugify
+        kwds:
+          case: lower
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.snippets:
+      base_path:
+        - docs
+      check_paths: true
+
+nav:
+  - Home: index.md
+  - Tutorial:
+      - Books to Scrape Overview: tutorial/index.md
+      - 1. Catalog Cards: tutorial/01_catalog_cards.md
+      - 2. Category & Pagination: tutorial/02_category_pagination.md
+      - 3. Book Details: tutorial/03_book_details.md
+      - 4. Real-World Errors: tutorial/04_real_world_errors.md
+      - 5. Complete Parser: tutorial/05_complete_parser.md
+  - Recipes:
+      - Search by Task: recipes/index.md
+      - Cards, Tables & Prices: recipes/01_cards_tables_and_prices.md
+      - JSON APIs & XML: recipes/02_json_apis_and_xml.md
+      - JavaScript & Browser: recipes/03_javascript_and_browser.md
+      - RAG, Adaptive & PDF: recipes/04_rag_adaptive_pdf_and_resilience.md
+  - Guides:
+      - Quickstart: guide/01_quickstart.md
+      - DSL Cheatsheet: guide/02_dsl_cheatsheet.md
+      - Choosing an Engine: guide/03_choosing_engine.md
+      - Hybrid HTML + JSON: guide/04_hybrid_html_json.md
+      - Adaptive & Repair: guide/05_adaptive_and_repair.md
+      - Follow & Crawling: guide/06_follow_and_crawling.md
+      - LLM, RAG & Markdown: guide/07_llm_rag_markdown.md
+  - Reference:
+      - Python API: reference/python_api.md
+      - Boundaries: reference/boundaries.md
+      - IR Specification: reference/ir_spec.md
+      - CSS & XPath: reference/selectors_and_xpath.md
+      - CLI: reference/cli.md
+  - AI Prompts:
+      - Generate Schema: ai/prompt_generate_schema.md
+      - Migrate Parser: ai/prompt_migrate.md
+      - Self-Healing Repair: ai/prompt_self_healing.md
+  - Architecture:
+      - Overview: architecture/overview.md
+      - Conformance: architecture/conformance.md
+      - Benchmarks: architecture/benchmarks.md
+      - Publishing: architecture/publishing.md
+      - Commit Standard: architecture/commit_standard.md
+  - Archive:
+      - Audit v7-v8: archive/audit_v7_v8.md
+      - Roadmap v7-v8: archive/roadmap_v7_v8.md
+  - Changelog: changelog.md

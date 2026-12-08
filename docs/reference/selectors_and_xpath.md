@@ -13,11 +13,11 @@ Engine support matrix for `v0.9.0`. Source of truth: `crates/core/src/markup/css
 | Descendant `a b` and child `a > b` | yes | yes | yes | |
 | Sibling combinators `a + b`, `a ~ b` | no | yes | yes | `auto` switches to DOM |
 | Attributes `[a]`, `[a=v]`, `~=`, `\|=`, `^=`, `$=`, `*=`, flags `i` & `s` | yes | yes | yes | Duplicate attributes follow first-wins rule |
-| `:first-child`, `:nth-child(an+b \| odd \| even)` | yes | yes | yes | |
+| `:first-child`, `:nth-child(an+b \| odd \| even [of S])` | yes | yes | yes | `of S` falls back to DOM when complex |
 | `:first-of-type`, `:nth-of-type(an+b \| odd \| even)` | yes | yes | yes | |
 | `:root` | yes | yes | yes | |
-| `:not(...)`, `:is(...)`, `:where(...)` | yes | yes | yes | Complex arguments supported; nesting depth limit 32 in `lite`/`stream` |
-| `:any-link`, `:checked`, `:disabled`, `:enabled` | yes | yes | no | `auto` picks `stream` or `lite` |
+| `:not(...)`, `:is(...)`, `:where(...)` | yes | yes | yes | Forgiving lists drop invalid arguments in `:is`/`:where`; nesting limit 32 |
+| `:any-link`, `:checked`, `:disabled`, `:enabled`, `:required`, `:optional`, `:read-only`, `:read-write`, `:placeholder-shown`, `:default`, `:indeterminate` | yes | yes | partial | Form/validity pseudos match static HTML attributes |
 | `:last-child`, `:only-child`, `:nth-last-child(...)` | no | yes | yes | `auto` switches to DOM |
 | `:last-of-type`, `:only-of-type`, `:nth-last-of-type(...)`, `:empty` | no | yes | yes | `auto` switches to DOM |
 | `:has(...)` (including relative `> a`, `+ b`, `~ c`) | no | yes | yes | `auto` switches to DOM |
@@ -44,8 +44,8 @@ Implemented in `crates/core/src/xpath/` over the shared `Dom` trait, so `lite` a
 | `child`, `descendant`, `descendant-or-self` (`//`) | yes |
 | `parent` (`..`), `ancestor`, `ancestor-or-self`, `self` (`.`) | yes |
 | `following-sibling`, `preceding-sibling` | yes |
-| `attribute` (`@attr`) | yes |
-| `following`, `preceding`, `namespace` | no (compile error) |
+| `attribute` (`@attr`, `@*`) | yes |
+| `following`, `preceding`, `namespace` | yes (`lite`, `scraper`, `xml`) |
 
 ### Node Tests, Operators, and Functions
 
@@ -65,5 +65,5 @@ Semantics follow Parsel conventions:
 
 Constraints:
 1. `@attr` and `text()` steps are only valid as the **final** path step.
-2. XML namespaces are not supported (qualified attribute names like `@xml:lang` work by attribute name lookup).
-3. `//text()` preserves element-by-element order rather than interleaving mixed child text nodes across sibling elements.
+2. In `backend="xml"`, element and attribute matching is case-sensitive and XML namespaces are queryable via `local-name()`, `namespace-uri()`, and `namespace::*`.
+3. Passing `meta={"fragment": "<tag>"}` wraps snippets in that HTML5 container, and `meta={"scripting": True|False}` switches `<noscript>` parsing mode.

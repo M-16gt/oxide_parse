@@ -29,12 +29,13 @@ pub fn evaluate<D: Dom>(dom: &D, ctx: &D::Node, xp: &XPathExpr) -> Result<XValue
     };
     Ok(match eval(dom, &xp.expr, &cx)? {
         V::Items(items) => {
-            if items.iter().any(|i| matches!(i, Item::Ns { .. })) {
+            if items.iter().any(|i| matches!(i, Item::Ns { .. } | Item::Attr { .. })) {
                 XValue::Strings(
                     items
                         .into_iter()
                         .filter_map(|i| match i {
                             Item::Ns { uri, .. } => Some(uri),
+                            Item::Attr { value, .. } => Some(value),
                             _ => None,
                         })
                         .collect(),
@@ -45,7 +46,7 @@ pub fn evaluate<D: Dom>(dom: &D, ctx: &D::Node, xp: &XPathExpr) -> Result<XValue
                         .into_iter()
                         .filter_map(|i| match i {
                             Item::El(n) => Some(n),
-                            Item::Doc | Item::Ns { .. } => None,
+                            Item::Doc | Item::Ns { .. } | Item::Attr { .. } => None,
                         })
                         .collect(),
                 )
@@ -62,18 +63,20 @@ pub fn evaluate<D: Dom>(dom: &D, ctx: &D::Node, xp: &XPathExpr) -> Result<XValue
 
 type Nd<D> = <D as Dom>::Node;
 
-/// A node of the XPath data model that we can hold: virtual document, element, or in-scope namespace binding.
+/// A node of the XPath data model that we can hold: virtual document, element, attribute, or namespace binding.
 #[derive(Clone)]
 enum Item<N> {
     Doc,
     El(N),
-    Ns { owner: usize, prefix: String, uri: String },
+    Attr { owner: N, owner_key: usize, name: String, value: String },
+    Ns { owner: usize, owner_node: N, prefix: String, uri: String },
 }
 
 #[derive(PartialEq, Eq, Hash)]
 enum ItemKey {
     Doc,
     El(usize),
+    Attr(usize, String),
     Ns(usize, String),
 }
 
@@ -95,6 +98,7 @@ fn key_of<D: Dom>(dom: &D, it: &Item<Nd<D>>) -> ItemKey {
     match it {
         Item::Doc => ItemKey::Doc,
         Item::El(n) => ItemKey::El(dom.node_key(n)),
+        Item::Attr { owner_key, name, .. } => ItemKey::Attr(*owner_key, name.clone()),
         Item::Ns { owner, prefix, .. } => ItemKey::Ns(*owner, prefix.clone()),
     }
 }
@@ -185,11 +189,44 @@ fn axis_items<D: Dom>(dom: &D, it: &Item<Nd<D>>, axis: Axis, out: &mut Vec<Item<
                 _ => {}
             }
         }
-        Item::Ns { .. } => {
-            if matches!(axis, Axis::SelfAxis | Axis::DescendantOrSelf) {
-                out.push(it.clone());
+        Item::Attr { owner, .. } | Item::Ns { owner_node: owner, .. } => match axis {
+            Axis::SelfAxis | Axis::DescendantOrSelf => out.push(it.clone()),
+            Axis::Parent => out.push(Item::El(owner.clone())),
+            Axis::Ancestor | Axis::AncestorOrSelf => {
+                if axis == Axis::AncestorOrSelf {
+                    out.push(it.clone());
+                }
+                let mut cur = Some(owner.clone());
+                while let Some(el) = cur {
+                    cur = dom.parent(&el);
+                    out.push(Item::El(el));
+                }
+                out.push(Item::Doc);
             }
-        }
+            Axis::Following => axis_items(dom, &Item::El(owner.clone()), Axis::Following, out),
+            Axis::Preceding => {
+                let target = dom.node_key(owner);
+                let mut excluded: HashSet<usize> = HashSet::new();
+                excluded.insert(target);
+                let mut p = dom.parent(owner);
+                while let Some(anc) = p {
+                    excluded.insert(dom.node_key(&anc));
+                    p = dom.parent(&anc);
+                }
+                let start_len = out.len();
+                for el in all_doc_elements(dom) {
+                    let k = dom.node_key(&el);
+                    if k == target {
+                        break;
+                    }
+                    if !excluded.contains(&k) {
+                        out.push(Item::El(el));
+                    }
+                }
+                out[start_len..].reverse();
+            }
+            _ => {}
+        },
         Item::El(n) => match axis {
             Axis::Child => {
                 let mut ch: Vec<Nd<D>> = Vec::new();
@@ -267,26 +304,44 @@ fn axis_items<D: Dom>(dom: &D, it: &Item<Nd<D>>, axis: Axis, out: &mut Vec<Item<
             Axis::Namespace => {
                 let owner = dom.node_key(n);
                 for (prefix, uri) in in_scope_namespaces(dom, n) {
-                    out.push(Item::Ns { owner, prefix, uri });
+                    out.push(Item::Ns { owner, owner_node: n.clone(), prefix, uri });
                 }
             }
-            Axis::Attribute => {}
+            Axis::Attribute => {
+                let owner_key = dom.node_key(n);
+                let mut attrs = Vec::new();
+                dom.attrs(n, &mut attrs);
+                for (name, value) in attrs {
+                    if name == "xmlns" || name.starts_with("xmlns:") {
+                        continue;
+                    }
+                    out.push(Item::Attr { owner: n.clone(), owner_key, name, value });
+                }
+            }
         },
     }
 }
 
-fn test_ok<D: Dom>(dom: &D, it: &Item<Nd<D>>, test: &Test) -> bool {
+fn name_matches(dom_is_xml: bool, have: &str, want: &str) -> bool {
+    let eq = |a: &str, b: &str| if dom_is_xml { a == b } else { a.eq_ignore_ascii_case(b) };
+    if let Some(pfx) = want.strip_suffix(":*") {
+        have.split_once(':').map_or(false, |(p, _)| eq(p, pfx))
+    } else {
+        eq(have, want)
+    }
+}
+
+fn test_ok<D: Dom>(dom: &D, it: &Item<Nd<D>>, test: &Test, axis: Axis) -> bool {
+    let xml = dom.is_xml();
     match (test, it) {
         (Test::Node, _) => true,
-        (Test::Any, Item::El(_) | Item::Ns { .. }) => true,
-        (Test::Name(want), Item::El(n)) => dom.name(n).map_or(false, |have| {
-            if let Some(pfx) = want.strip_suffix(":*") {
-                have.split_once(':')
-                    .map_or(false, |(p, _)| p.eq_ignore_ascii_case(pfx))
-            } else {
-                have.eq_ignore_ascii_case(want)
-            }
-        }),
+        (Test::Any, Item::Attr { .. }) => axis == Axis::Attribute,
+        (Test::Any, Item::Ns { .. }) => axis == Axis::Namespace,
+        (Test::Any, Item::El(_)) => !matches!(axis, Axis::Attribute | Axis::Namespace),
+        (Test::Name(want), Item::El(n)) => dom.name(n).map_or(false, |have| name_matches(xml, &have, want)),
+        (Test::Name(want), Item::Attr { name, .. }) => {
+            (axis == Axis::Attribute || axis == Axis::SelfAxis) && name_matches(xml, name, want)
+        }
         (Test::Name(want), Item::Ns { prefix, .. }) => prefix == want,
         _ => false,
     }
@@ -308,7 +363,7 @@ fn eval_step<D: Dom>(
             match it {
                 Item::Doc => {
                     if step.axis == Axis::DescendantOrSelf
-                        && test_ok(dom, &Item::Doc, &step.test)
+                        && test_ok(dom, &Item::Doc, &step.test, step.axis)
                         && seen.insert(ItemKey::Doc)
                     {
                         out.push(Item::Doc);
@@ -320,9 +375,9 @@ fn eval_step<D: Dom>(
                         stack.extend(tmp.drain(..).rev());
                     }
                 }
-                Item::Ns { .. } => {
+                Item::Attr { .. } | Item::Ns { .. } => {
                     if step.axis == Axis::DescendantOrSelf
-                        && test_ok(dom, it, &step.test)
+                        && test_ok(dom, it, &step.test, step.axis)
                         && seen.insert(key_of(dom, it))
                     {
                         out.push(it.clone());
@@ -331,7 +386,7 @@ fn eval_step<D: Dom>(
                 Item::El(n) => {
                     let nk = dom.node_key(n);
                     if step.axis == Axis::DescendantOrSelf
-                        && test_ok(dom, it, &step.test)
+                        && test_ok(dom, it, &step.test, step.axis)
                         && seen.insert(ItemKey::El(nk))
                     {
                         out.push(it.clone());
@@ -346,7 +401,7 @@ fn eval_step<D: Dom>(
             while let Some(x) = stack.pop() {
                 let k = dom.node_key(&x);
                 let item = Item::El(x.clone());
-                if test_ok(dom, &item, &step.test) && seen.insert(ItemKey::El(k)) {
+                if test_ok(dom, &item, &step.test, step.axis) && seen.insert(ItemKey::El(k)) {
                     out.push(item);
                 }
                 if expanded.insert(k) {
@@ -363,7 +418,7 @@ fn eval_step<D: Dom>(
     for it in input {
         let mut cand: Vec<Item<Nd<D>>> = Vec::new();
         axis_items(dom, it, step.axis, &mut cand);
-        cand.retain(|c| test_ok(dom, c, &step.test));
+        cand.retain(|c| test_ok(dom, c, &step.test, step.axis));
         for pred in &step.preds {
             cand = apply_pred(dom, cand, pred)?;
         }
@@ -431,15 +486,40 @@ fn terminal_values<D: Dom>(dom: &D, input: &[Item<Nd<D>>], step: &Step) -> Vec<S
         }
         let n = match it {
             Item::El(n) => n,
-            Item::Doc | Item::Ns { .. } => continue,
+            Item::Attr { owner, .. } | Item::Ns { owner_node: owner, .. }
+                if matches!(step.axis, Axis::Following | Axis::Preceding) =>
+            {
+                let mut els: Vec<Item<Nd<D>>> = Vec::new();
+                axis_items(dom, it, step.axis, &mut els);
+                if step.axis == Axis::Preceding {
+                    els.reverse();
+                }
+                for item in els {
+                    if let Item::El(e) = item {
+                        out.extend(dom.direct_texts(&e));
+                    }
+                }
+                continue;
+            }
+            Item::Doc | Item::Attr { .. } | Item::Ns { .. } => continue,
         };
         if step.axis == Axis::Attribute {
             match &step.test {
-                Test::Name(a) => out.extend(dom.attr(n, a)),
+                Test::Name(a) => {
+                    if dom.is_xml() {
+                        out.extend(dom.attr(n, a));
+                    } else {
+                        out.extend(dom.attr(n, a));
+                    }
+                }
                 _ => {
                     let mut all = Vec::new();
                     dom.attrs(n, &mut all);
-                    out.extend(all.into_iter().map(|(_, v)| v));
+                    for (k, v) in all {
+                        if k != "xmlns" && !k.starts_with("xmlns:") {
+                            out.push(v);
+                        }
+                    }
                 }
             }
         } else if matches!(step.axis, Axis::Following | Axis::Preceding | Axis::FollowingSibling | Axis::PrecedingSibling | Axis::SelfAxis) {
@@ -474,8 +554,9 @@ fn eval_steps<D: Dom>(
     mut cur: Vec<Item<Nd<D>>>,
     steps: &[Step],
 ) -> Result<V<Nd<D>>, String> {
-    for step in steps {
-        if step.is_terminal() {
+    let last = steps.len().saturating_sub(1);
+    for (i, step) in steps.iter().enumerate() {
+        if i == last && step.is_terminal() {
             return Ok(V::Strings(terminal_values(dom, &cur, step)));
         }
         cur = eval_step(dom, &cur, step)?;
@@ -532,6 +613,7 @@ fn item_string<D: Dom>(dom: &D, it: &Item<Nd<D>>) -> String {
     match it {
         Item::Doc => String::new(),
         Item::El(n) => dom.text(n),
+        Item::Attr { value, .. } => value.clone(),
         Item::Ns { uri, .. } => uri.clone(),
     }
 }
@@ -806,7 +888,8 @@ fn call<D: Dom>(dom: &D, name: &str, args: &[Expr], cx: &Cx<Nd<D>>) -> Result<V<
             let mut found = None;
             let mut cur = match &cx.item {
                 Item::El(n) => Some(n.clone()),
-                Item::Doc | Item::Ns { .. } => None,
+                Item::Attr { owner, .. } | Item::Ns { owner_node: owner, .. } => Some(owner.clone()),
+                Item::Doc => None,
             };
             while let Some(n) = cur {
                 if let Some(v) = dom.attr(&n, "xml:lang").or_else(|| dom.attr(&n, "lang")) {
@@ -912,10 +995,14 @@ fn call<D: Dom>(dom: &D, name: &str, args: &[Expr], cx: &Cx<Nd<D>>) -> Result<V<
                 V::Items(i) => i.first().cloned(),
                 _ => None,
             };
+            let xml = dom.is_xml();
             match first {
-                Some(Item::El(n)) => {
-                    V::Str(dom.name(&n).map(|c| c.to_lowercase()).unwrap_or_default())
-                }
+                Some(Item::El(n)) => V::Str(
+                    dom.name(&n)
+                        .map(|c| if xml { c.into_owned() } else { c.to_lowercase() })
+                        .unwrap_or_default(),
+                ),
+                Some(Item::Attr { name, .. }) => V::Str(name),
                 Some(Item::Ns { prefix, .. }) => V::Str(prefix),
                 _ => V::Str(String::new()),
             }
@@ -926,10 +1013,18 @@ fn call<D: Dom>(dom: &D, name: &str, args: &[Expr], cx: &Cx<Nd<D>>) -> Result<V<
                 V::Items(i) => i.first().cloned(),
                 _ => None,
             };
+            let xml = dom.is_xml();
             match first {
                 Some(Item::El(n)) => {
-                    let raw = dom.name(&n).map(|c| c.to_lowercase()).unwrap_or_default();
+                    let raw = dom
+                        .name(&n)
+                        .map(|c| if xml { c.into_owned() } else { c.to_lowercase() })
+                        .unwrap_or_default();
                     let local = raw.rsplit(':').next().unwrap_or(raw.as_str()).to_string();
+                    V::Str(local)
+                }
+                Some(Item::Attr { name, .. }) => {
+                    let local = name.rsplit(':').next().unwrap_or(name.as_str()).to_string();
                     V::Str(local)
                 }
                 Some(Item::Ns { prefix, .. }) => V::Str(prefix),
@@ -955,7 +1050,9 @@ fn call<D: Dom>(dom: &D, name: &str, args: &[Expr], cx: &Cx<Nd<D>>) -> Result<V<
                                 let mut cur = Some(n);
                                 while let Some(el) = cur {
                                     if let Some(u) = dom.attr(&el, &attr_name) {
-                                        found = Some(u);
+                                        if !u.is_empty() {
+                                            found = Some(u);
+                                        }
                                         break;
                                     }
                                     cur = dom.parent(&el);
@@ -968,13 +1065,40 @@ fn call<D: Dom>(dom: &D, name: &str, args: &[Expr], cx: &Cx<Nd<D>>) -> Result<V<
                             let mut cur = Some(n);
                             while let Some(el) = cur {
                                 if let Some(u) = dom.attr(&el, "xmlns") {
-                                    found = Some(u);
+                                    if !u.is_empty() {
+                                        found = Some(u);
+                                    }
                                     break;
                                 }
                                 cur = dom.parent(&el);
                             }
                             found
                         }
+                    };
+                    V::Str(uri.unwrap_or_default())
+                }
+                Some(Item::Attr { owner, name, .. }) => {
+                    let uri = match name.split_once(':') {
+                        Some((pfx, _)) => {
+                            if pfx == "xml" {
+                                Some("http://www.w3.org/XML/1998/namespace".to_string())
+                            } else {
+                                let attr_name = format!("xmlns:{pfx}");
+                                let mut found = None;
+                                let mut cur = Some(owner);
+                                while let Some(el) = cur {
+                                    if let Some(u) = dom.attr(&el, &attr_name) {
+                                        if !u.is_empty() {
+                                            found = Some(u);
+                                        }
+                                        break;
+                                    }
+                                    cur = dom.parent(&el);
+                                }
+                                found
+                            }
+                        }
+                        None => None,
                     };
                     V::Str(uri.unwrap_or_default())
                 }

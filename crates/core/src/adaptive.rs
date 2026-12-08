@@ -10,9 +10,11 @@
 //! Everything is generic over [`Dom`] (needs the introspection group: `name`, `attrs`, `parent`, `children`).
 use crate::dom::Dom;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 /// Current structural version of [`Fingerprint`].
 pub const FINGERPRINT_VERSION: u32 = 1;
@@ -185,10 +187,73 @@ fn parent_score(a: &Fingerprint, b: &Fingerprint) -> f64 {
         (Some(x), Some(y)) => {
             let cx: HashSet<&String> = x.classes.iter().collect();
             let cy: HashSet<&String> = y.classes.iter().collect();
-            0.5 * (x.tag == y.tag) as u8 as f64 + 0.5 * jaccard(&cx, &cy)
+            let tag_m = (x.tag == y.tag) as u8 as f64;
+            let cls_m = jaccard(&cx, &cy);
+            if x.id.is_some() || y.id.is_some() {
+                let id_m = (x.id == y.id) as u8 as f64;
+                0.4 * tag_m + 0.35 * cls_m + 0.25 * id_m
+            } else {
+                0.5 * tag_m + 0.5 * cls_m
+            }
         }
         _ => 0.0,
     }
+}
+
+fn value_shape(s: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut last_cat = 0u8;
+    for c in s.trim().chars() {
+        let cat = if c.is_ascii_digit() {
+            b'#'
+        } else if c.is_alphabetic() {
+            b'a'
+        } else if matches!(c, '$' | '€' | '£' | '₽' | '¥' | '₩' | '₹') {
+            b'$'
+        } else if c.is_whitespace() {
+            b' '
+        } else {
+            b'.'
+        };
+        if cat != last_cat || cat == b'$' {
+            out.push(cat);
+            last_cat = cat;
+        }
+    }
+    out
+}
+
+/// Break ties between structurally identical candidates using previously extracted `samples`.
+fn sample_tiebreak(fps: &[&Fingerprint], cand: &Fingerprint) -> f64 {
+    let cand_t = cand.text.trim();
+    if cand_t.is_empty() {
+        return 0.0;
+    }
+    let cand_low = cand_t.to_ascii_lowercase();
+    let cand_shape = value_shape(cand_t);
+    let mut best = 0.0f64;
+    for r in fps {
+        for s in &r.samples {
+            let st = s.trim();
+            if st.is_empty() {
+                continue;
+            }
+            if st == cand_t {
+                return 1.0;
+            }
+            let st_low = st.to_ascii_lowercase();
+            if st_low == cand_low {
+                best = best.max(0.95);
+            } else if (!cand_low.is_empty() && st_low.contains(&cand_low))
+                || (!st_low.is_empty() && cand_low.contains(&st_low))
+            {
+                best = best.max(0.75);
+            } else if !cand_shape.is_empty() && value_shape(st) == cand_shape {
+                best = best.max(0.5);
+            }
+        }
+    }
+    best
 }
 
 fn siblings_score(a: &Fingerprint, b: &Fingerprint) -> f64 {
@@ -248,18 +313,33 @@ pub fn relocate<D: Dom>(dom: &D, roots: &[D::Node], all_sel: &D::Sel, fps: &[&Fi
 
     let mut ranked: Vec<(f64, D::Node)> = pool.into_iter().map(|n| (light_best(fps, &fingerprint(dom, &n, false)), n)).collect();
     ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    ranked.truncate(8);
+    let keep_n = if ranked.len() <= 8 {
+        ranked.len()
+    } else {
+        let cutoff = ranked[7].0;
+        let mut end = 8usize;
+        while end < ranked.len() && end < 64 && ranked[end].0 + 1e-6 >= cutoff {
+            end += 1;
+        }
+        end
+    };
+    ranked.truncate(keep_n);
 
-    let mut best: Option<(f64, D::Node, Fingerprint)> = None;
+    let mut best: Option<(f64, f64, D::Node, Fingerprint)> = None;
     for (_, n) in ranked {
         let f = fingerprint(dom, &n, true);
         let s = fps.iter().map(|r| similarity(r, &f)).fold(0.0, f64::max);
-        if best.as_ref().map_or(true, |(bs, _, _)| s > *bs) {
-            best = Some((s, n, f));
+        let tb = sample_tiebreak(fps, &f);
+        let better = match &best {
+            None => true,
+            Some((bs, bt, _, _)) => s > *bs + 1e-6 || ((s - *bs).abs() <= 1e-6 && tb > *bt + 1e-6),
+        };
+        if better {
+            best = Some((s, tb, n, f));
         }
     }
     match best {
-        Some((s, n, f)) if s >= threshold => Some((n, f)),
+        Some((s, _, n, f)) if s >= threshold => Some((n, f)),
         _ => None,
     }
 }
@@ -483,7 +563,78 @@ impl Store for MemoryStore {
     }
 }
 
-/// JSON file store: survives restarts; written atomically (temp file + rename) with a versioned envelope.
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct LockGuard(Option<PathBuf>);
+
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+fn lock_path_for(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+fn inproc_mutex_for(path: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let table = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = path
+        .parent()
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .zip(path.file_name())
+        .map(|(p, f)| p.join(f))
+        .unwrap_or_else(|| path.to_path_buf());
+    let mut map = table.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(map.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+}
+
+fn with_file_lock<R>(path: &Path, f: impl FnOnce() -> R) -> R {
+    let mtx = inproc_mutex_for(path);
+    let _inproc = mtx.lock().unwrap_or_else(|e| e.into_inner());
+    let _fs_guard = acquire_file_lock(path);
+    f()
+}
+
+fn acquire_file_lock(path: &Path) -> LockGuard {
+    let lp = lock_path_for(path);
+    if let Some(parent) = lp.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    for attempt in 0..1000 {
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&lp) {
+            Ok(_) => return LockGuard(Some(lp)),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                if attempt == 200 || attempt == 600 {
+                    if let Ok(meta) = std::fs::metadata(&lp) {
+                        if let Ok(mod_t) = meta.modified() {
+                            if mod_t.elapsed().unwrap_or_default() > Duration::from_secs(10) {
+                                let _ = std::fs::remove_file(&lp);
+                            }
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(_) => return LockGuard(None),
+        }
+    }
+    LockGuard(None)
+}
+
+/// JSON file store: survives restarts; written atomically (lockfile + unique temp file + rename) with merge-on-write.
 pub struct FileStore {
     path: PathBuf,
     map: Mutex<BTreeMap<String, Fingerprint>>,
@@ -492,15 +643,31 @@ pub struct FileStore {
 impl FileStore {
     pub fn open(path: impl Into<PathBuf>) -> crate::error::Result<FileStore> {
         let path = path.into();
-        let map = if path.exists() {
-            let text = std::fs::read_to_string(&path)
-                .map_err(|e| crate::error::Error::Doc(format!("adaptive store {}: {e}", path.display())))?;
-            parse_store_json(&text)
-                .map_err(|e| crate::error::Error::Doc(format!("adaptive store {}: {e}", path.display())))?
-        } else {
-            BTreeMap::new()
-        };
+        let map = with_file_lock(&path, || Self::read_disk(&path))?;
         Ok(FileStore { path, map: Mutex::new(map) })
+    }
+
+    fn read_disk(path: &Path) -> crate::error::Result<BTreeMap<String, Fingerprint>> {
+        if !path.exists() {
+            return Ok(BTreeMap::new());
+        }
+        let mut last_err = None;
+        for _ in 0..5 {
+            match std::fs::read_to_string(path) {
+                Ok(text) => match parse_store_json(&text) {
+                    Ok(m) => return Ok(m),
+                    Err(e) => {
+                        last_err = Some(e);
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                },
+                Err(e) => {
+                    last_err = Some(crate::error::Error::Doc(format!("adaptive store {}: {e}", path.display())));
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| crate::error::Error::Doc(format!("adaptive store {}: unreadable", path.display()))))
     }
 
     fn flush(&self, map: &BTreeMap<String, Fingerprint>) {
@@ -511,9 +678,23 @@ impl FileStore {
         }
         let env = RefEnvelope { version: STORE_FORMAT_VERSION, fingerprints: map };
         if let Ok(text) = serde_json::to_string_pretty(&env) {
-            let tmp = self.path.with_extension("tmp");
-            if std::fs::write(&tmp, text).is_ok() {
-                let _ = std::fs::rename(&tmp, &self.path);
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let mut os = self.path.as_os_str().to_os_string();
+            os.push(format!(".{}.{}.tmp", std::process::id(), seq));
+            let tmp = PathBuf::from(os);
+            if std::fs::write(&tmp, &text).is_ok() {
+                let mut renamed = false;
+                for _ in 0..16 {
+                    if std::fs::rename(&tmp, &self.path).is_ok() {
+                        renamed = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                if !renamed {
+                    let _ = std::fs::copy(&tmp, &self.path);
+                    let _ = std::fs::remove_file(&tmp);
+                }
             }
         }
     }
@@ -521,29 +702,69 @@ impl FileStore {
 
 impl Store for FileStore {
     fn contains(&self, key: &str) -> bool {
-        self.map.lock().unwrap_or_else(|e| e.into_inner()).contains_key(key)
+        let mut m = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if m.contains_key(key) {
+            return true;
+        }
+        if let Ok(disk) = Self::read_disk(&self.path) {
+            for (k, v) in disk {
+                m.entry(k).or_insert(v);
+            }
+        }
+        m.contains_key(key)
     }
     fn get(&self, key: &str) -> Option<Fingerprint> {
-        self.map.lock().unwrap_or_else(|e| e.into_inner()).get(key).cloned()
+        let mut m = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(v) = m.get(key) {
+            return Some(v.clone());
+        }
+        if let Ok(disk) = Self::read_disk(&self.path) {
+            for (k, v) in disk {
+                m.entry(k).or_insert(v);
+            }
+        }
+        m.get(key).cloned()
     }
     fn put(&self, key: &str, fp: &Fingerprint) {
-        let mut m = self.map.lock().unwrap_or_else(|e| e.into_inner());
-        m.insert(key.to_string(), fp.clone());
-        self.flush(&m);
+        with_file_lock(&self.path, || {
+            let mut m = self.map.lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok(disk) = Self::read_disk(&self.path) {
+                for (k, v) in disk {
+                    m.entry(k).or_insert(v);
+                }
+            }
+            m.insert(key.to_string(), fp.clone());
+            self.flush(&m);
+        });
     }
     fn keys(&self) -> Vec<String> {
-        self.map.lock().unwrap_or_else(|e| e.into_inner()).keys().cloned().collect()
+        let mut m = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(disk) = Self::read_disk(&self.path) {
+            for (k, v) in disk {
+                m.entry(k).or_insert(v);
+            }
+        }
+        m.keys().cloned().collect()
     }
     fn remove(&self, key: &str) {
-        let mut m = self.map.lock().unwrap_or_else(|e| e.into_inner());
-        if m.remove(key).is_some() {
-            self.flush(&m);
-        }
+        with_file_lock(&self.path, || {
+            let mut m = self.map.lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok(disk) = Self::read_disk(&self.path) {
+                for (k, v) in disk {
+                    m.entry(k).or_insert(v);
+                }
+            }
+            if m.remove(key).is_some() {
+                self.flush(&m);
+            }
+        });
     }
     fn replace_all(&self, all: BTreeMap<String, Fingerprint>) {
-        let mut m = self.map.lock().unwrap_or_else(|e| e.into_inner());
-        *m = all;
-        self.flush(&m);
+        with_file_lock(&self.path, || {
+            let mut m = self.map.lock().unwrap_or_else(|e| e.into_inner());
+            *m = all;
+            self.flush(&m);
+        });
     }
 }
 

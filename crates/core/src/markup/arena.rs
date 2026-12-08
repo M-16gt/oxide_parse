@@ -33,6 +33,10 @@ pub struct Doc<'a> {
 impl<'a> Doc<'a> {
     /// Node 0 is the virtual document node.
     pub fn parse(src: &'a str) -> Self {
+        Self::parse_with_scripting(src, false)
+    }
+
+    pub fn parse_with_scripting(src: &'a str, scripting_enabled: bool) -> Self {
         let cap = src.len() / 24 + 8;
         let mut doc = Doc {
             nodes: Vec::with_capacity(cap),
@@ -43,7 +47,7 @@ impl<'a> Doc<'a> {
         doc.nodes.push(Node { kind: Kind::Document, parent: NIL, first_child: NIL, last_child: NIL, next: NIL, prev: NIL });
         doc.tags.push(TagId::DOC.0);
         let mut cur = 0u32;
-        let mut events = Events::new(src);
+        let mut events = Events::with_scripting(src, scripting_enabled);
         while let Some((ev, tag)) = events.next_tagged() {
             match ev {
                 Event::Open { name, attrs } => cur = doc.append_tagged(cur, Kind::Element { name, attrs }, tag.0),

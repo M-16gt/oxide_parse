@@ -1,0 +1,37 @@
+{
+  "nested": [
+    {
+      "name": "Running Shoe",
+      "variants": [
+        {
+          "color": "Blue",
+          "size": 42,
+          "price": 89.0
+        },
+        {
+          "color": "Black",
+          "size": 43,
+          "price": 94.5
+        }
+      ]
+    }
+  ],
+  "migrated_css": [
+    {
+      "color": "Blue",
+      "size": "42"
+    },
+    {
+      "color": "Black",
+      "size": "43"
+    }
+  ],
+  "migrated_xpath": [
+    {
+      "price": "$89.00"
+    },
+    {
+      "price": "$94.50"
+    }
+  ]
+}

@@ -45,7 +45,7 @@ Without `CONFORMANCE_REPORT_DIR`, Rust and Python write reports under `target/co
 | GNOME/libxml2 | `XPath/expr/base`, `floats`, `functions`, `strings` | 171 |
 | Local cases | XPath paths, axes, unions, and functions with `lxml` oracle | 18 |
 
-The `html5lib-tests` revision is pinned before the WPT `tree-construction` move. Dynamic Sizzle tests that mutate the DOM or require JS context are excluded, as are NWMatcher/Qwery and WPT `domxpath`. `libxml2/test/XPath/docs/simple` and `tests/simplebase` are kept for provenance; all XPath expressions run on a shared HTML document in both `lxml` and `oxide_parse`.
+The `html5lib-tests` revision is pinned before the WPT `tree-construction` move. Dynamic Sizzle tests that mutate the DOM or require JS context are excluded, as are NWMatcher/Qwery and WPT `domxpath`. `libxml2/test/XPath/docs/simple` and `tests/simplebase` run on `backend="xml"` against `lxml.etree.XML`, alongside static WPT CSS Selectors Level 4, fragment-context (`fragment`), `scripting`, and headless Edge CDP applied-case checks (`tests/test_applied_cases_gaps.py`).
 
 ## What Is Verified
 

@@ -3,7 +3,7 @@
 //! response back with [`Plan::resume_dom`] (a small state machine; sync and async drivers are trivial).
 use crate::adaptive::{self, AdaptiveMiss};
 use crate::dom::{Dom, Walk};
-use crate::error::{Error, ErrorInfo, Result};
+use crate::error::{fmt_path, Error, ErrorInfo, Result};
 use crate::ir::OnError;
 use crate::plan::{CExpr, COp, JsonSeg, Plan};
 use crate::value::Value;
@@ -113,6 +113,9 @@ pub struct Request {
     pub(crate) kind: ReqKind,
     /// the document whose run issued this request ([`ROOT`] or another request's id)
     pub(crate) origin: u64,
+    pub(crate) on_error: crate::plan::FetchOnError,
+    pub(crate) on_null: Vec<COp>,
+    pub(crate) path: Vec<String>,
 }
 
 impl Request {
@@ -122,6 +125,10 @@ impl Request {
             Some(Value::Str(s)) => Some(s.as_str()),
             _ => None,
         }
+    }
+    /// Error policy configured on the originating `follow` or `paginate` step (`"raise"`, `"null"`, or `"stop"`).
+    pub fn on_error_str(&self) -> &'static str {
+        self.on_error.as_str()
     }
 }
 
@@ -422,6 +429,10 @@ impl Session {
             self.outstanding.get(&id).map(|r| &r.kind),
             Some(ReqKind::ForeignStart { .. } | ReqKind::ForeignStep { .. })
         )
+    }
+
+    pub(crate) fn request_on_error(&self, id: u64) -> Option<crate::plan::FetchOnError> {
+        self.outstanding.get(&id).map(|r| r.on_error)
     }
 
     fn source_of(&self, id: u64) -> Result<String> {
@@ -730,7 +741,16 @@ impl<S: Send + Sync> Plan<S> {
                 }
             };
             let eff_meta = merge_response_meta(&req.meta, *extra_meta);
-            let out = self.run(&which, *dom, &eff_meta, &mut sess.next_id, &overrides)?;
+            let out = match self.run(&which, *dom, &eff_meta, &mut sess.next_id, &overrides) {
+                Ok(out) => out,
+                Err(e) => {
+                    if req.on_error != crate::plan::FetchOnError::Raise {
+                        self.apply_fetch_failure(sess, *id, req, e.to_string())?;
+                        continue;
+                    }
+                    return Err(e);
+                }
+            };
             let rec = DocRec {
                 which,
                 meta: eff_meta,
@@ -747,91 +767,99 @@ impl<S: Send + Sync> Plan<S> {
         Ok(())
     }
 
-    pub(crate) fn resume_foreign(
-        &self,
-        sess: &mut Session,
-        docs: &[(u64, String, Option<Value>)],
-    ) -> Result<()> {
-        for (id, body, extra_meta) in docs {
-            let req = sess.outstanding.shift_remove(id).ok_or_else(|| {
-                Error::Session(format!("unknown or already resolved request id {id}"))
-            })?;
-            match req.kind {
-                ReqKind::ForeignStart { foreign } => {
-                    let spec = &self.foreign_specs[foreign];
-                    let eff_meta = merge_response_meta(&req.meta, extra_meta.as_ref());
-                    let mut sub_sess = spec.engine.start(body, eff_meta.clone())?;
-                    let rec = DocRec {
-                        which: DocKind::Foreign,
-                        meta: eff_meta.clone(),
-                        origin: req.origin,
-                        key: req_key(&req.kind, &req.params, &req.meta),
-                        url: req.url().map(str::to_string),
-                        source: None,
-                        errors: Vec::new(),
-                        misses: Vec::new(),
-                    };
-                    sess.docs.insert(*id, rec);
-                    if sub_sess.is_done() {
-                        let errors = sub_sess.errors().to_vec();
-                        let misses = sub_sess.misses().to_vec();
-                        let val = sub_sess.take_result()?;
-                        let final_val = if spec.post.is_empty() {
-                            val
-                        } else {
-                            let mut jc = None;
-                            let mut tail_plan = Plan::empty();
-                            tail_plan.html_subs = self.html_subs.clone();
-                            tail_plan.run_tail::<ValueDom>(
-                                &ValueDom,
-                                &spec.post,
-                                val,
-                                &eff_meta,
-                                None,
-                                Vec::new(),
-                                None,
-                                &mut jc,
-                            )?
-                        };
-                        sess.install_run(*id, final_val, Vec::new(), errors, misses);
-                    } else {
-                        let mut pending_sub_ids = HashSet::new();
-                        for sub_r in sub_sess.pending() {
-                            pending_sub_ids.insert(sub_r.id);
-                            let pid = sess.next_id;
-                            sess.next_id += 1;
-                            sess.outstanding.insert(
-                                pid,
-                                Request {
-                                    id: pid,
-                                    params: sub_r.params.clone(),
-                                    meta: sub_r.meta.clone(),
-                                    kind: ReqKind::ForeignStep {
-                                        root_id: *id,
-                                        sub_req_id: sub_r.id,
-                                    },
-                                    origin: *id,
-                                },
-                            );
-                        }
-                        sess.foreign.insert(
-                            *id,
-                            ForeignRun {
-                                foreign,
-                                sess: sub_sess,
-                                meta: eff_meta,
-                                pending_sub_ids,
-                            },
-                        );
+    fn apply_fetch_failure(&self, sess: &mut Session, id: u64, req: Request, msg: String) -> Result<()> {
+        if req.on_error == crate::plan::FetchOnError::Raise {
+            return Err(Error::Exec {
+                path: if req.path.is_empty() { "$".into() } else { fmt_path(&req.path) },
+                msg,
+            });
+        }
+        match req.kind {
+            ReqKind::Follow { .. } | ReqKind::ForeignStart { .. } => {
+                let path_str = if req.path.is_empty() { "$".to_string() } else { fmt_path(&req.path) };
+                let err_info = ErrorInfo { path: path_str, message: msg };
+                let val = if req.on_null.is_empty() {
+                    Value::Null
+                } else {
+                    let mut jc = None;
+                    let mut tail_plan = Plan::empty();
+                    tail_plan.html_subs = self.html_subs.clone();
+                    tail_plan.run_tail::<ValueDom>(
+                        &ValueDom,
+                        &req.on_null,
+                        Value::Null,
+                        &req.meta,
+                        None,
+                        req.path.clone(),
+                        None,
+                        &mut jc,
+                    )?
+                };
+                let rec = DocRec {
+                    which: DocKind::Root,
+                    meta: req.meta.clone(),
+                    origin: req.origin,
+                    key: req_key(&req.kind, &req.params, &req.meta),
+                    url: req.url().map(str::to_string),
+                    source: None,
+                    errors: Vec::new(),
+                    misses: Vec::new(),
+                };
+                sess.docs.insert(id, rec);
+                sess.install_run(id, val, Vec::new(), vec![err_info], Vec::new());
+                Ok(())
+            }
+            ReqKind::PaginatePage { pager, ref acc, ref path, .. } => {
+                let spec = &self.pagers[pager];
+                let mut acc_out = acc.clone();
+                let path_vec = path.clone();
+                let path_str = if path_vec.is_empty() { "$".to_string() } else { fmt_path(&path_vec) };
+                let err_info = ErrorInfo { path: path_str, message: msg };
+                if let Some(limit) = spec.max_items {
+                    if acc_out.len() > limit {
+                        acc_out.truncate(limit);
                     }
                 }
-                ReqKind::ForeignStep { root_id, sub_req_id } => {
-                    let mut fr = sess.foreign.remove(&root_id).ok_or_else(|| {
-                        Error::Session(format!("missing foreign session for request {root_id}"))
-                    })?;
-                    let spec = &self.foreign_specs[fr.foreign];
-                    spec.engine
-                        .resume_with_meta(&mut fr.sess, &[(sub_req_id, body.clone(), extra_meta.clone())])?;
+                let val = if spec.post.is_empty() {
+                    Value::List(acc_out)
+                } else {
+                    let mut jc = None;
+                    let mut tail_plan = Plan::empty();
+                    tail_plan.html_subs = self.html_subs.clone();
+                    tail_plan.run_tail::<ValueDom>(
+                        &ValueDom,
+                        &spec.post,
+                        Value::List(acc_out),
+                        &req.meta,
+                        None,
+                        path_vec,
+                        None,
+                        &mut jc,
+                    )?
+                };
+                let rec = DocRec {
+                    which: DocKind::Root,
+                    meta: req.meta.clone(),
+                    origin: req.origin,
+                    key: req_key(&req.kind, &req.params, &req.meta),
+                    url: req.url().map(str::to_string),
+                    source: None,
+                    errors: Vec::new(),
+                    misses: Vec::new(),
+                };
+                sess.docs.insert(id, rec);
+                sess.install_run(id, val, Vec::new(), vec![err_info], Vec::new());
+                Ok(())
+            }
+            ReqKind::ForeignStep { root_id, sub_req_id } => {
+                let mut fr = match sess.foreign.remove(&root_id) {
+                    Some(fr) => fr,
+                    None => {
+                        return Err(Error::Session(format!("missing foreign session for request {root_id}")));
+                    }
+                };
+                let spec = &self.foreign_specs[fr.foreign];
+                if spec.engine.fail_requests(&mut fr.sess, &[(sub_req_id, msg.clone())]).is_ok() {
                     for sub_r in fr.sess.pending() {
                         if fr.pending_sub_ids.insert(sub_r.id) {
                             let pid = sess.next_id;
@@ -847,6 +875,9 @@ impl<S: Send + Sync> Plan<S> {
                                         sub_req_id: sub_r.id,
                                     },
                                     origin: root_id,
+                                    on_error: req.on_error,
+                                    on_null: req.on_null.clone(),
+                                    path: req.path.clone(),
                                 },
                             );
                         }
@@ -873,6 +904,226 @@ impl<S: Send + Sync> Plan<S> {
                             )?
                         };
                         sess.install_run(root_id, final_val, Vec::new(), errors, misses);
+                    } else {
+                        sess.foreign.insert(root_id, fr);
+                    }
+                    return Ok(());
+                }
+                sess.outstanding.retain(|_, r| {
+                    !matches!(r.kind, ReqKind::ForeignStep { root_id: rid, .. } if rid == root_id)
+                });
+                let path_str = if req.path.is_empty() { "$".to_string() } else { fmt_path(&req.path) };
+                let err_info = ErrorInfo { path: path_str, message: msg };
+                let val = if req.on_null.is_empty() {
+                    Value::Null
+                } else {
+                    let mut jc = None;
+                    let mut tail_plan = Plan::empty();
+                    tail_plan.html_subs = self.html_subs.clone();
+                    tail_plan.run_tail::<ValueDom>(
+                        &ValueDom,
+                        &req.on_null,
+                        Value::Null,
+                        &req.meta,
+                        None,
+                        req.path,
+                        None,
+                        &mut jc,
+                    )?
+                };
+                sess.install_run(root_id, val, Vec::new(), vec![err_info], Vec::new());
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn fail_requests(&self, sess: &mut Session, failures: &[(u64, String)]) -> Result<()> {
+        for (id, msg) in failures {
+            let req = sess.outstanding.shift_remove(id).ok_or_else(|| {
+                Error::Session(format!("unknown or already resolved request id {id}"))
+            })?;
+            self.apply_fetch_failure(sess, *id, req, msg.clone())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn resume_foreign(
+        &self,
+        sess: &mut Session,
+        docs: &[(u64, String, Option<Value>)],
+    ) -> Result<()> {
+        for (id, body, extra_meta) in docs {
+            let req = sess.outstanding.shift_remove(id).ok_or_else(|| {
+                Error::Session(format!("unknown or already resolved request id {id}"))
+            })?;
+            match req.kind {
+                ReqKind::ForeignStart { foreign } => {
+                    let spec = &self.foreign_specs[foreign];
+                    let eff_meta = merge_response_meta(&req.meta, extra_meta.as_ref());
+                    let sub_res = (|| -> Result<Session> { spec.engine.start(body, eff_meta.clone()) })();
+                    let mut sub_sess = match sub_res {
+                        Ok(s) => s,
+                        Err(e) => {
+                            if req.on_error != crate::plan::FetchOnError::Raise {
+                                self.apply_fetch_failure(sess, *id, req, e.to_string())?;
+                                continue;
+                            }
+                            return Err(e);
+                        }
+                    };
+                    let rec = DocRec {
+                        which: DocKind::Foreign,
+                        meta: eff_meta.clone(),
+                        origin: req.origin,
+                        key: req_key(&req.kind, &req.params, &req.meta),
+                        url: req.url().map(str::to_string),
+                        source: None,
+                        errors: Vec::new(),
+                        misses: Vec::new(),
+                    };
+                    if sub_sess.is_done() {
+                        let errors = sub_sess.errors().to_vec();
+                        let misses = sub_sess.misses().to_vec();
+                        let done_res = (|| -> Result<Value> {
+                            let val = sub_sess.take_result()?;
+                            if spec.post.is_empty() {
+                                Ok(val)
+                            } else {
+                                let mut jc = None;
+                                let mut tail_plan = Plan::empty();
+                                tail_plan.html_subs = self.html_subs.clone();
+                                tail_plan.run_tail::<ValueDom>(
+                                    &ValueDom,
+                                    &spec.post,
+                                    val,
+                                    &eff_meta,
+                                    None,
+                                    Vec::new(),
+                                    None,
+                                    &mut jc,
+                                )
+                            }
+                        })();
+                        match done_res {
+                            Ok(final_val) => {
+                                sess.docs.insert(*id, rec);
+                                sess.install_run(*id, final_val, Vec::new(), errors, misses);
+                            }
+                            Err(e) => {
+                                if req.on_error != crate::plan::FetchOnError::Raise {
+                                    self.apply_fetch_failure(sess, *id, req, e.to_string())?;
+                                    continue;
+                                }
+                                return Err(e);
+                            }
+                        }
+                    } else {
+                        sess.docs.insert(*id, rec);
+                        let mut pending_sub_ids = HashSet::new();
+                        for sub_r in sub_sess.pending() {
+                            pending_sub_ids.insert(sub_r.id);
+                            let pid = sess.next_id;
+                            sess.next_id += 1;
+                            sess.outstanding.insert(
+                                pid,
+                                Request {
+                                    id: pid,
+                                    params: sub_r.params.clone(),
+                                    meta: sub_r.meta.clone(),
+                                    kind: ReqKind::ForeignStep {
+                                        root_id: *id,
+                                        sub_req_id: sub_r.id,
+                                    },
+                                    origin: *id,
+                                    on_error: req.on_error,
+                                    on_null: req.on_null.clone(),
+                                    path: req.path.clone(),
+                                },
+                            );
+                        }
+                        sess.foreign.insert(
+                            *id,
+                            ForeignRun {
+                                foreign,
+                                sess: sub_sess,
+                                meta: eff_meta,
+                                pending_sub_ids,
+                            },
+                        );
+                    }
+                }
+                ReqKind::ForeignStep { root_id, sub_req_id } => {
+                    let mut fr = sess.foreign.remove(&root_id).ok_or_else(|| {
+                        Error::Session(format!("missing foreign session for request {root_id}"))
+                    })?;
+                    let spec = &self.foreign_specs[fr.foreign];
+                    if let Err(e) = spec.engine
+                        .resume_with_meta(&mut fr.sess, &[(sub_req_id, body.clone(), extra_meta.clone())])
+                    {
+                        if req.on_error != crate::plan::FetchOnError::Raise {
+                            sess.foreign.insert(root_id, fr);
+                            self.apply_fetch_failure(sess, *id, req, e.to_string())?;
+                            continue;
+                        }
+                        return Err(e);
+                    }
+                    for sub_r in fr.sess.pending() {
+                        if fr.pending_sub_ids.insert(sub_r.id) {
+                            let pid = sess.next_id;
+                            sess.next_id += 1;
+                            sess.outstanding.insert(
+                                pid,
+                                Request {
+                                    id: pid,
+                                    params: sub_r.params.clone(),
+                                    meta: sub_r.meta.clone(),
+                                    kind: ReqKind::ForeignStep {
+                                        root_id,
+                                        sub_req_id: sub_r.id,
+                                    },
+                                    origin: root_id,
+                                    on_error: req.on_error,
+                                    on_null: req.on_null.clone(),
+                                    path: req.path.clone(),
+                                },
+                            );
+                        }
+                    }
+                    if fr.sess.is_done() {
+                        let errors = fr.sess.errors().to_vec();
+                        let misses = fr.sess.misses().to_vec();
+                        let done_res = (|| -> Result<Value> {
+                            let val = fr.sess.take_result()?;
+                            if spec.post.is_empty() {
+                                Ok(val)
+                            } else {
+                                let mut jc = None;
+                                let mut tail_plan = Plan::empty();
+                                tail_plan.html_subs = self.html_subs.clone();
+                                tail_plan.run_tail::<ValueDom>(
+                                    &ValueDom,
+                                    &spec.post,
+                                    val,
+                                    &fr.meta,
+                                    None,
+                                    Vec::new(),
+                                    None,
+                                    &mut jc,
+                                )
+                            }
+                        })();
+                        match done_res {
+                            Ok(final_val) => {
+                                sess.install_run(root_id, final_val, Vec::new(), errors, misses);
+                            }
+                            Err(e) => {
+                                if req.on_error != crate::plan::FetchOnError::Raise {
+                                    self.apply_fetch_failure(sess, *id, req, e.to_string())?;
+                                    continue;
+                                }
+                                return Err(e);
+                            }
+                        }
                     } else {
                         sess.foreign.insert(root_id, fr);
                     }
@@ -1283,6 +1534,7 @@ pub(crate) fn normalize_number(s: &str) -> Option<String> {
     let at = |k: usize| c.get(k).copied();
     let dig = |ch: Option<char>| matches!(ch, Some('0'..='9'));
     let mut i = 0;
+    let mut open_paren: Option<usize> = None;
     while i < n {
         let ch = c[i];
         let prev_alnum = i > 0 && c[i - 1].is_alphanumeric();
@@ -1298,12 +1550,19 @@ pub(crate) fn normalize_number(s: &str) -> Option<String> {
         if ch == '.' && dig(at(i + 1)) {
             break;
         }
+        if ch == '(' {
+            open_paren = Some(i);
+        } else if ch == ')' || ch.is_ascii_alphanumeric() && !prev_alnum {
+            if !matches!(ch, 'U' | 'S' | 'C' | 'A' | 'N' | 'H' | 'R' | 'M' | 'p' | 'z' | 'K') {
+                open_paren = None;
+            }
+        }
         i += 1;
     }
     if i >= n {
         return None;
     }
-    let neg = c[i] == '-';
+    let mut neg = c[i] == '-';
     if neg {
         i += 1;
     }
@@ -1319,6 +1578,14 @@ pub(crate) fn normalize_number(s: &str) -> Option<String> {
             raw.push(ch);
             group = 0;
             i += 1;
+        } else if matches!(ch, '\'' | '\u{2019}' | '\u{02bc}' | '_')
+            && group > 0
+            && !raw.contains('.')
+            && !raw.contains(',')
+            && dig(at(i + 1))
+        {
+            i += 1;
+            group = 0;
         } else if matches!(ch, ' ' | '\u{a0}' | '\u{202f}')
             && (1..=3).contains(&group)
             && !raw.contains('.')
@@ -1332,6 +1599,24 @@ pub(crate) fn normalize_number(s: &str) -> Option<String> {
             group = 0;
         } else {
             break;
+        }
+    }
+    // European trailing zero-cents marker: `49,-`, `19.--`, `49,–`
+    if matches!(at(i), Some(',') | Some('.')) && matches!(at(i + 1), Some('-') | Some('–') | Some('—')) {
+        i += 2;
+        while matches!(at(i), Some('-') | Some('–') | Some('—')) {
+            i += 1;
+        }
+    }
+    if !neg && open_paren.is_some() {
+        for &tail in &c[i..] {
+            if tail == ')' {
+                neg = true;
+                break;
+            }
+            if tail == '(' || tail.is_ascii_digit() {
+                break;
+            }
         }
     }
     let dots = raw.matches('.').count();
@@ -1351,7 +1636,7 @@ pub(crate) fn normalize_number(s: &str) -> Option<String> {
         raw.replace(',', "")
     } else if commas == 1 {
         let (before, after) = raw.split_once(',').unwrap_or((&raw, ""));
-        if after.len() == 3 && before.len() <= 3 && before.trim_start_matches('0') != "" {
+        if after.len() == 3 && before.len() <= 3 && !before.trim_start_matches('0').is_empty() {
             format!("{before}{after}")
         } else {
             format!("{before}.{after}")
@@ -2657,7 +2942,7 @@ impl<'a, D: Dom> Eval<'a, D> {
                     None => null(),
                 },
             },
-            COp::ParseHtml(html_idx) => {
+            COp::ParseHtml { eng: html_idx, fragment } => {
                 if self.is_missing(&cur) {
                     return Ok(null());
                 }
@@ -2706,7 +2991,18 @@ impl<'a, D: Dom> Eval<'a, D> {
                         )
                     }
                 };
-                Val::V(eng.extract(&html, self.meta.clone())?)
+                let sub_meta = match fragment {
+                    None => self.meta.clone(),
+                    Some(f) => {
+                        let mut m = match self.meta {
+                            Value::Map(map) => map.clone(),
+                            _ => IndexMap::new(),
+                        };
+                        m.insert("fragment".to_string(), Value::Str(f.clone()));
+                        Value::Map(m)
+                    }
+                };
+                Val::V(eng.extract(&html, sub_meta)?)
             }
             COp::LinkHeader(rel) => match self.to_str("link_header", &cur)? {
                 None => null(),
@@ -3497,6 +3793,7 @@ impl<'a, D: Dom> Eval<'a, D> {
                 meta,
                 sub,
                 on_null,
+                on_error,
             } => {
                 let params = match self.sub_value(request, ctx, idx)? {
                     Value::Null => None,
@@ -3548,6 +3845,9 @@ impl<'a, D: Dom> Eval<'a, D> {
                     meta: m,
                     kind: ReqKind::Follow { sub: *sub },
                     origin: ROOT,
+                    on_error: *on_error,
+                    on_null: on_null.clone(),
+                    path: self.path.iter().map(PathSeg::to_string_seg).collect(),
                 });
                 Val::V(Value::Pending(id))
             }
@@ -3556,6 +3856,7 @@ impl<'a, D: Dom> Eval<'a, D> {
                 meta,
                 foreign,
                 on_null,
+                on_error,
             } => {
                 let params = match self.sub_value(request, ctx, idx)? {
                     Value::Null => None,
@@ -3605,6 +3906,9 @@ impl<'a, D: Dom> Eval<'a, D> {
                     meta: m,
                     kind: ReqKind::ForeignStart { foreign: *foreign },
                     origin: ROOT,
+                    on_error: *on_error,
+                    on_null: on_null.clone(),
+                    path: self.path.iter().map(PathSeg::to_string_seg).collect(),
                 });
                 Val::V(Value::Pending(id))
             }
@@ -3759,6 +4063,7 @@ impl<'a, D: Dom> Eval<'a, D> {
 
         let id = self.next_id;
         self.next_id += 1;
+        let path_vec: Vec<String> = self.path.iter().map(PathSeg::to_string_seg).collect();
         self.reqs.push(Request {
             id,
             params,
@@ -3768,9 +4073,12 @@ impl<'a, D: Dom> Eval<'a, D> {
                 acc: combined,
                 pages: pages_now,
                 seen,
-                path: self.path.iter().map(PathSeg::to_string_seg).collect(),
+                path: path_vec.clone(),
             },
             origin: ROOT,
+            on_error: spec.on_error,
+            on_null: Vec::new(),
+            path: path_vec,
         });
         Ok(Val::V(Value::Pending(id)))
     }

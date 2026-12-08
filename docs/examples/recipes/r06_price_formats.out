@@ -1,0 +1,40 @@
+{
+  "data": {
+    "items": [
+      {
+        "name": "Item A",
+        "price": {
+          "amount": 1299.5,
+          "currency": "EUR"
+        }
+      },
+      {
+        "name": "Item B",
+        "price": {
+          "amount": 49.99,
+          "currency": "USD"
+        }
+      },
+      {
+        "name": "Credit",
+        "price": {
+          "amount": -10.0,
+          "currency": "USD"
+        }
+      },
+      {
+        "name": "ZeroCents",
+        "price": {
+          "amount": 49.0,
+          "currency": "CHF"
+        }
+      }
+    ]
+  },
+  "errors": [
+    {
+      "path": "$.items[4].price",
+      "message": "required: value is missing"
+    }
+  ]
+}

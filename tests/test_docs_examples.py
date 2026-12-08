@@ -14,6 +14,7 @@ import io
 import json
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 
@@ -23,10 +24,19 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 FILES = [
     ROOT / "README.md",
     ROOT / "README.ru.md",
+    ROOT / "docs" / "index.md",
+    ROOT / "docs" / "ru" / "index.md",
+    ROOT / "docs" / "reference" / "boundaries.md",
+    ROOT / "docs" / "ru" / "reference" / "boundaries.md",
     *sorted((ROOT / "docs" / "guide").glob("*.md")),
     *sorted((ROOT / "docs" / "ru" / "guide").glob("*.md")),
+    *sorted(p for p in (ROOT / "docs" / "tutorial").glob("*.md") if p.name != "index.md"),
+    *sorted(p for p in (ROOT / "docs" / "ru" / "tutorial").glob("*.md") if p.name != "index.md"),
+    *sorted(p for p in (ROOT / "docs" / "recipes").glob("*.md") if p.name != "index.md"),
+    *sorted(p for p in (ROOT / "docs" / "ru" / "recipes").glob("*.md") if p.name != "index.md"),
 ]
 FENCE = re.compile(r"^```([\w-]*)[^\n]*\n(.*?)^```[ \t]*$", re.S | re.M)
+SNIPPET_LINE = re.compile(r'^[ \t]*--8<--\s+"([^"]+)"[ \t]*$', re.M)
 MD_LINK = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
 CYRILLIC = re.compile(r"[\u0400-\u04FF]")
 
@@ -50,6 +60,17 @@ EXPECTED_DOC_FILES = [
     "llms.txt",
     "llms-full.txt",
     "docs/index.md",
+    "docs/tutorial/index.md",
+    "docs/tutorial/01_catalog_cards.md",
+    "docs/tutorial/02_category_pagination.md",
+    "docs/tutorial/03_book_details.md",
+    "docs/tutorial/04_real_world_errors.md",
+    "docs/tutorial/05_complete_parser.md",
+    "docs/recipes/index.md",
+    "docs/recipes/01_cards_tables_and_prices.md",
+    "docs/recipes/02_json_apis_and_xml.md",
+    "docs/recipes/03_javascript_and_browser.md",
+    "docs/recipes/04_rag_adaptive_pdf_and_resilience.md",
     "docs/guide/01_quickstart.md",
     "docs/guide/02_dsl_cheatsheet.md",
     "docs/guide/03_choosing_engine.md",
@@ -63,6 +84,7 @@ EXPECTED_DOC_FILES = [
     "docs/reference/python_api.md",
     "docs/reference/ir_spec.md",
     "docs/reference/selectors_and_xpath.md",
+    "docs/reference/boundaries.md",
     "docs/reference/cli.md",
     "docs/architecture/overview.md",
     "docs/architecture/conformance.md",
@@ -73,11 +95,21 @@ EXPECTED_DOC_FILES = [
 ]
 
 
+def _expand_snippets(text: str) -> str:
+    def repl(match: re.Match[str]) -> str:
+        rel = match.group(1)
+        snippet_path = ROOT / "docs" / rel
+        assert snippet_path.is_file(), f"missing docs snippet: docs/{rel}"
+        return snippet_path.read_text(encoding="utf-8").rstrip("\n")
+
+    return SNIPPET_LINE.sub(repl, text)
+
+
 def blocks(text: str):
     """(lang, code, gap_before) for every fenced block; `gap_before` is the text since the previous block."""
     out, pos = [], 0
     for m in FENCE.finditer(text):
-        out.append((m.group(1).lower(), m.group(2), text[pos:m.start()]))
+        out.append((m.group(1).lower(), _expand_snippets(m.group(2)), text[pos:m.start()]))
         pos = m.end()
     return out
 
@@ -134,6 +166,7 @@ def _assert_structural_parity(en_path: pathlib.Path, ru_path: pathlib.Path) -> N
     assert _heading_levels(en_txt) == _heading_levels(ru_txt), f"heading mismatch: {rel_en} vs {rel_ru}"
     assert _fence_langs(en_txt) == _fence_langs(ru_txt), f"fenced block mismatch: {rel_en} vs {rel_ru}"
     assert _table_line_count(en_txt) == _table_line_count(ru_txt), f"table line count mismatch: {rel_en} vs {rel_ru}"
+    assert SNIPPET_LINE.findall(en_txt) == SNIPPET_LINE.findall(ru_txt), f"snippet mismatch: {rel_en} vs {rel_ru}"
 
 
 def test_readme_length_limit():
@@ -396,3 +429,139 @@ def test_public_docstrings_have_examples_and_doctests_pass():
         res = doctest.testmod(mod, optionflags=doctest.ELLIPSIS | doctest.NORMALIZE_WHITESPACE)
         assert res.attempted > 0, f"{mod_name}: no doctests executed"
         assert res.failed == 0, f"{mod_name}: {res.failed} doctest(s) failed"
+
+
+def test_books_to_scrape_complete_parser_offline(tmp_path: pathlib.Path):
+    pytest.importorskip("oxide_parse._core")
+    from oxide_parse import validate_ir
+
+    bts_dir = ROOT / "docs" / "examples" / "books_to_scrape"
+    schema = json.loads((bts_dir / "schema.json").read_text(encoding="utf-8"))
+    assert validate_ir(schema, backend="lite") == []
+
+    res = subprocess.run(
+        [sys.executable, str(bts_dir / "parser.py"), "--offline"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert res.returncode == 0, res.stderr or res.stdout
+    expected = json.loads((bts_dir / "expected.json").read_text(encoding="utf-8"))
+    assert json.loads(res.stdout) == expected
+
+    expected_downloads = {
+        "parser.py",
+        "schema.json",
+        "expected.json",
+        "category_page1.html",
+        "category_page2.html",
+        "book_1000.html",
+        "book_999.html",
+        "book_998.html",
+    }
+    for md_path in (
+        ROOT / "docs" / "tutorial" / "05_complete_parser.md",
+        ROOT / "docs" / "ru" / "tutorial" / "05_complete_parser.md",
+    ):
+        body = FENCE.sub("", md_path.read_text(encoding="utf-8"))
+        targets = {
+            (md_path.parent / target.split("#", 1)[0]).resolve()
+            for target in MD_LINK.findall(body)
+            if not target.startswith(("http://", "https://", "mailto:", "#"))
+        }
+        assert {p.name for p in targets} == expected_downloads, md_path
+        assert all(p.is_file() for p in targets), md_path
+
+    standalone = tmp_path / "standalone_bts"
+    standalone.mkdir()
+    for name in expected_downloads:
+        shutil.copy2(bts_dir / name, standalone / name)
+    isolated = subprocess.run(
+        [sys.executable, "parser.py", "--offline"],
+        cwd=str(standalone),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert isolated.returncode == 0, isolated.stderr or isolated.stdout
+    assert json.loads(isolated.stdout) == expected
+
+
+def test_recipes_catalog_completeness():
+    import oxide_parse
+
+    pkg_ver = tuple(int(p) for p in oxide_parse.__version__.split("."))
+    for tut_index in (ROOT / "docs" / "tutorial" / "index.md", ROOT / "docs" / "ru" / "tutorial" / "index.md"):
+        assert "oxide-parse >= 9.1.5" in tut_index.read_text(encoding="utf-8"), tut_index
+
+    require_915 = {6, 7, 9, 12, 19, 20}
+    for lang_root, engine_lbl, ver_lbl, deps_lbl in (
+        (ROOT / "docs" / "recipes", "Engine", "Min version", "External deps"),
+        (ROOT / "docs" / "ru" / "recipes", "Движок", "Мин. версия", "Внешние зависимости"),
+    ):
+        pages = sorted(p for p in lang_root.glob("*.md") if p.name != "index.md")
+        combined = "\n".join(p.read_text(encoding="utf-8") for p in pages)
+        index_txt = (lang_root / "index.md").read_text(encoding="utf-8")
+        for idx in range(1, 21):
+            exp_ver = "9.1.5" if idx in require_915 else "9.1.4"
+            sec = re.search(rf"^##\s+{idx}\.\s+[^\n]+\n+\-\s+[^\n]+", combined, re.M)
+            assert sec, f"{lang_root}: missing recipe ## {idx}. metadata"
+            assert f"oxide-parse >= {exp_ver}" in sec.group(0), f"{lang_root}: recipe {idx} min version != {exp_ver}"
+            row = re.search(rf"^\|\s*{idx}\s*\|[^\n]*\|\s*`(\d+\.\d+\.\d+)`\s*\|", index_txt, re.M)
+            assert row, f"{lang_root}/index.md: missing catalog row for recipe {idx}"
+            assert row.group(1) == exp_ver, f"{lang_root}/index.md: recipe {idx} version {row.group(1)} != {exp_ver}"
+            assert tuple(int(p) for p in exp_ver.split(".")) <= pkg_ver
+        assert combined.count(f"**{engine_lbl}:**") >= 20, f"{lang_root}: missing {engine_lbl} metadata"
+        assert combined.count(f"**{ver_lbl}:**") >= 20, f"{lang_root}: missing {ver_lbl} metadata"
+        assert combined.count(f"**{deps_lbl}:**") >= 20, f"{lang_root}: missing {deps_lbl} metadata"
+
+
+def test_mkdocs_strict_site_build(tmp_path: pathlib.Path):
+    pytest.importorskip("mkdocs")
+    out_site = tmp_path / "site"
+    res = subprocess.run(
+        [sys.executable, "-m", "mkdocs", "build", "--strict", "-d", str(out_site)],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert res.returncode == 0, res.stderr or res.stdout
+
+    expected_downloads = (
+        "parser.py",
+        "schema.json",
+        "expected.json",
+        "category_page1.html",
+        "category_page2.html",
+        "book_1000.html",
+        "book_999.html",
+        "book_998.html",
+    )
+    expected_pages = [
+        "index.html",
+        "ru/index.html",
+        "tutorial/03_book_details/index.html",
+        "ru/tutorial/03_book_details/index.html",
+        "tutorial/05_complete_parser/index.html",
+        "ru/tutorial/05_complete_parser/index.html",
+        "recipes/02_json_apis_and_xml/index.html",
+        "ru/recipes/02_json_apis_and_xml/index.html",
+        "reference/boundaries/index.html",
+        "ru/reference/boundaries/index.html",
+        "changelog/index.html",
+        "ru/changelog/index.html",
+        *(f"examples/books_to_scrape/{name}" for name in expected_downloads),
+        *(f"ru/examples/books_to_scrape/{name}" for name in expected_downloads),
+    ]
+    missing = [rel for rel in expected_pages if not (out_site / rel).is_file()]
+    assert not missing, f"missing built site pages/assets: {missing}"
+
+    en_book = (out_site / "tutorial" / "03_book_details" / "index.html").read_text(encoding="utf-8")
+    ru_book = (out_site / "ru" / "tutorial" / "03_book_details" / "index.html").read_text(encoding="utf-8")
+    assert 'hreflang="ru"' in en_book and "ru/tutorial/03_book_details/" in en_book
+    assert 'hreflang="en"' in ru_book and "tutorial/03_book_details/" in ru_book
+
+    for rel in ("tutorial/05_complete_parser/index.html", "ru/tutorial/05_complete_parser/index.html"):
+        html_page = (out_site / rel).read_text(encoding="utf-8")
+        assert "download" in html_page and "parser.py" in html_page and "category_page1.html" in html_page

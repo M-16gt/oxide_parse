@@ -1,0 +1,15 @@
+{
+  "rest_items": [
+    "alpha",
+    "beta",
+    "gamma"
+  ],
+  "graphql_items": [
+    {
+      "id": 1
+    },
+    {
+      "id": 2
+    }
+  ]
+}

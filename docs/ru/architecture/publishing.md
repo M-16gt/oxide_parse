@@ -33,10 +33,16 @@ gh auth login
 
 ```powershell
 git push origin main
-git tag v9.1.4
-git push origin v9.1.4
+git tag v9.1.5
+git push origin v9.1.5
 ```
 
 Публикация запускается после успешного прохождения всех сборок под платформы и тестовых заданий.
+
+## Двуязычный сайт документации (GitHub Pages)
+
+Workflow `.github/workflows/docs.yml` проверяет все примеры в Markdown (`pytest tests/test_docs_examples.py`) и собирает двуязычный сайт MkDocs Material EN/RU (`mkdocs build --strict`). Деплой на `https://m-16gt.github.io/oxide_parse/` выполняется только из публичного зеркала по тегам релиза (`v*`) или вручную, чтобы сайт всегда соответствовал выпущенной версии на PyPI (`pip install oxide-parse`).
+
+В панели **About** публичного репозитория на GitHub укажите URL сайта: `https://m-16gt.github.io/oxide_parse/`.
 
 Ссылки: [распространение через maturin](https://www.maturin.rs/distribution), [руководство PyPA по публикации релизов с помощью GitHub Actions](https://packaging.python.org/en/latest/guides/publishing-package-distribution-releases-using-github-actions-ci-cd-workflows/).

@@ -48,7 +48,9 @@ class MigrationError(ValueError):
 _TRANSFORMS = {"lowercase": "lower", "lower": "lower", "uppercase": "upper", "upper": "upper", "strip": "strip"}
 # `sel/@href`, `sel/text()`: XPath already returns strings
 _XPATH_STRINGS = re.compile(r"(/@[\w:.-]+|/text\(\)|\bstring\([^()]*\)|\bnormalize-space\([^()]*\))\s*$")
-_XPATH_SCALAR = re.compile(r"^\s*\(?\s*(string|normalize-space|concat|substring[\w-]*|translate|count|sum)\s*\(")
+_XPATH_SCALAR = re.compile(
+    r"^\s*\(?\s*(string|normalize-space|concat|substring[\w-]*|translate|count|sum|boolean|not|contains|starts-with|ends-with|number|floor|ceiling|round|string-length|local-name|namespace-uri|name|true|false)\s*\("
+)
 
 
 def _decode_crawl4ai_dicts(value: Any) -> Any:
@@ -189,12 +191,23 @@ def _field(f: Dict[str, Any], kind: str, path: str, *, allow_sibling_source: boo
         text = pick(base) if pick else _crawl4ai_text(base, eff_kind)
         e = text.regex(pattern, group)
     elif ftype in ("list", "nested_list"):
-        e = base.map(_object(f.get("fields", []), eff_kind, path, allow_sibling_source=allow_sibling_source))
+        fields = f.get("fields")
+        if isinstance(fields, list) and fields:
+            e = base.map(_object(fields, eff_kind, path, allow_sibling_source=allow_sibling_source))
+        else:
+            e = base.map(_crawl4ai_text(T, eff_kind))
     elif ftype == "nested":
         body = _object(f.get("fields", []), eff_kind, path, allow_sibling_source=allow_sibling_source)
         if not sel and not sibling_xp:
             raise MigrationError(f"{path}.selector: nested fields require a selector")
-        return base[:1].map(body).at(0).default({})
+        fallback = f["default"] if "default" in f and f["default"] is not None else {}
+        e = base[:1].map(body).at(0).default(fallback)
+        if f.get("transform"):
+            op = _TRANSFORMS.get(str(f["transform"]).lower())
+            if op is None:
+                raise MigrationError(f"{path}: unsupported transform {f['transform']!r} (lowercase, uppercase, strip)")
+            e = getattr(e, op)()
+        return e
     else:
         raise MigrationError(f"{path}: unsupported field type {ftype!r}")
 
@@ -350,7 +363,7 @@ def _convert(value: Any, strip: bool, path: str, *, own_text: bool = False) -> A
         sel, fn, attr = _split(spec)
         xpath = _is_xpath(spec)
         base = _select(sel, "xpath" if xpath else "css")
-        if xpath and _is_string_xpath(spec, "xpath"):
+        if xpath and _is_string_xpath(sel, "xpath"):
             return base
         if fn and fn.startswith("attr"):
             if not attr:

@@ -1,0 +1,14 @@
+{
+  "from_api": [
+    {
+      "text": "Code is humor.",
+      "author": "Dev"
+    }
+  ],
+  "from_browser_dom": [
+    {
+      "text": "Code is humor.",
+      "author": "Dev"
+    }
+  ]
+}

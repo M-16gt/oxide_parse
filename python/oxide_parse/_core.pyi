@@ -72,6 +72,9 @@ class Session:
     def reject_repairs(self, rejections: List[Tuple[int, str]]) -> None:
         """Roll back accepted repairs `(repair_id, reason)` that failed post-repair validation."""
 
+    def fail_fetches(self, failures: List[Tuple[int, str]]) -> None:
+        """Report failed fetches as `(request_id, reason)` pairs."""
+
 
 class Plan:
     """Thread-safe compiled extraction plan executed in Rust with the GIL released."""

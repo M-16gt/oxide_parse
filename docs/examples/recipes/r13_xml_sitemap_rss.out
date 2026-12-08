@@ -1,0 +1,11 @@
+{
+  "sitemap_urls": [
+    [
+      "https://shop.test/item/42"
+    ]
+  ],
+  "feed_item": {
+    "title": "Release Notes",
+    "highlight": "faster streaming"
+  }
+}

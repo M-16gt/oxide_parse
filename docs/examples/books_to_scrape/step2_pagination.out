@@ -1,0 +1,35 @@
+{
+  "category": "Mystery",
+  "books": [
+    {
+      "title": "A Light in the Attic",
+      "price": {
+        "amount": 51.77,
+        "currency": "GBP"
+      },
+      "in_stock": true,
+      "rating": "Three",
+      "url": "https://books.toscrape.com/catalogue/book_1000.html"
+    },
+    {
+      "title": "Tipping the Velvet",
+      "price": {
+        "amount": 53.74,
+        "currency": "GBP"
+      },
+      "in_stock": true,
+      "rating": "One",
+      "url": "https://books.toscrape.com/catalogue/book_999.html"
+    },
+    {
+      "title": "Soumission",
+      "price": {
+        "amount": 50.1,
+        "currency": "GBP"
+      },
+      "in_stock": true,
+      "rating": "One",
+      "url": "https://books.toscrape.com/catalogue/book_998.html"
+    }
+  ]
+}

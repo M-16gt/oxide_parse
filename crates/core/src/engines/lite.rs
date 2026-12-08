@@ -3,7 +3,7 @@
 //!
 //! Trade-off: tree construction follows the common HTML rules (void elements, implied end tags for
 //! `p/li/dt/dd/tr/td/th/option/...`) but is not the full HTML5 algorithm (no foster parenting, no adoption agency).
-use crate::dom::{Dom, Walk};
+use crate::dom::{meta_doc_opts, wrap_fragment_html, Dom, Walk, FRAG_ATTR};
 use crate::engine::Engine;
 use crate::error::Result;
 use crate::exec::Session;
@@ -21,22 +21,36 @@ use std::collections::HashSet;
 /// A parsed document borrowing the source text.
 pub struct LiteDoc<'a> {
     doc: Doc<'a>,
+    frag_root: Option<u32>,
 }
 
 impl<'a> LiteDoc<'a> {
     pub fn parse(src: &'a str) -> Self {
-        LiteDoc { doc: Doc::parse(src) }
+        LiteDoc { doc: Doc::parse(src), frag_root: None }
+    }
+    pub(crate) fn parse_with_scripting(src: &'a str, scripting_enabled: bool, is_fragment: bool) -> Self {
+        let doc = Doc::parse_with_scripting(src, scripting_enabled);
+        let frag_root = if is_fragment {
+            (1..doc.nodes.len()).find(|&idx| match doc.nodes[idx].kind {
+                Kind::Element { attrs, .. } => tokenizer::find_attr(attrs, FRAG_ATTR).is_some(),
+                _ => false,
+            }).map(|i| i as u32)
+        } else {
+            None
+        };
+        LiteDoc { doc, frag_root }
     }
     pub fn parse_xml(src: &'a str) -> Self {
-        LiteDoc { doc: Doc::parse_xml(src) }
+        LiteDoc { doc: Doc::parse_xml(src), frag_root: None }
     }
     pub fn dom(&self) -> LiteDom<'_, 'a> {
-        LiteDom { doc: &self.doc }
+        LiteDom { doc: &self.doc, frag_root: self.frag_root }
     }
 }
 
 pub struct LiteDom<'d, 'a> {
     doc: &'d Doc<'a>,
+    frag_root: Option<u32>,
 }
 
 /// An element seen through the CSS matcher.
@@ -46,6 +60,7 @@ pub struct Elem<'d, 'a> {
     id: u32,
     /// the node a `select` started from (`:scope`); the document node `0` for "no particular element"
     scope: u32,
+    frag_root: Option<u32>,
 }
 
 impl<'d, 'a> ElemView for Elem<'d, 'a> {
@@ -54,7 +69,8 @@ impl<'d, 'a> ElemView for Elem<'d, 'a> {
             return true;
         }
         // a query over the whole document: `:scope` is the root element, as in browsers
-        matches!(self.doc.node(self.scope).kind, Kind::Document) && self.parent().is_none()
+        (matches!(self.doc.node(self.scope).kind, Kind::Document) || Some(self.scope) == self.frag_root)
+            && self.parent().is_none()
     }
 
     fn name(&self) -> &str {
@@ -75,24 +91,37 @@ impl<'d, 'a> ElemView for Elem<'d, 'a> {
 
     fn attr(&self, key: &str) -> Option<Cow<'_, str>> {
         match self.doc.node(self.id).kind {
-            Kind::Element { attrs, .. } => tokenizer::find_attr(attrs, key).map(entities::decode_attr),
+            Kind::Element { attrs, .. } => {
+                let raw = if self.doc.xml_mode {
+                    tokenizer::find_attr_exact(attrs, key)
+                } else {
+                    tokenizer::find_attr(attrs, key)
+                };
+                raw.map(entities::decode_attr)
+            }
             _ => None,
         }
     }
 
     fn has_attr(&self, key: &str) -> bool {
         match self.doc.node(self.id).kind {
-            Kind::Element { attrs, .. } => tokenizer::find_attr(attrs, key).is_some(),
+            Kind::Element { attrs, .. } => {
+                if self.doc.xml_mode {
+                    tokenizer::find_attr_exact(attrs, key).is_some()
+                } else {
+                    tokenizer::find_attr(attrs, key).is_some()
+                }
+            }
             _ => false,
         }
     }
 
     fn parent(&self) -> Option<Self> {
         let p = self.doc.node(self.id).parent;
-        if p == NIL || p == 0 {
+        if p == NIL || p == 0 || Some(p) == self.frag_root {
             None
         } else {
-            Some(Elem { doc: self.doc, id: p, scope: self.scope })
+            Some(Elem { doc: self.doc, id: p, scope: self.scope, frag_root: self.frag_root })
         }
     }
 
@@ -100,7 +129,7 @@ impl<'d, 'a> ElemView for Elem<'d, 'a> {
         let mut p = self.doc.node(self.id).prev;
         while p != NIL {
             if self.doc.is_element(p) {
-                return Some(Elem { doc: self.doc, id: p, scope: self.scope });
+                return Some(Elem { doc: self.doc, id: p, scope: self.scope, frag_root: self.frag_root });
             }
             p = self.doc.node(p).prev;
         }
@@ -196,7 +225,7 @@ impl<'d, 'a> ElemView for Elem<'d, 'a> {
         let mut c = self.doc.node(self.id).first_child;
         while c != NIL {
             if self.doc.is_element(c) {
-                out.push(Elem { doc: self.doc, id: c, scope: self.scope });
+                out.push(Elem { doc: self.doc, id: c, scope: self.scope, frag_root: self.frag_root });
             }
             c = self.doc.node(c).next;
         }
@@ -206,7 +235,7 @@ impl<'d, 'a> ElemView for Elem<'d, 'a> {
         let mut p = self.doc.node(self.id).next;
         while p != NIL {
             if self.doc.is_element(p) {
-                return Some(Elem { doc: self.doc, id: p, scope: self.scope });
+                return Some(Elem { doc: self.doc, id: p, scope: self.scope, frag_root: self.frag_root });
             }
             p = self.doc.node(p).next;
         }
@@ -215,16 +244,16 @@ impl<'d, 'a> ElemView for Elem<'d, 'a> {
 
     fn contains_text(&self, needle: &str) -> bool {
         let mut buf = String::new();
-        LiteDom { doc: self.doc }.walk_text(self.id, &HashSet::new(), |s| buf.push_str(s));
+        LiteDom { doc: self.doc, frag_root: self.frag_root }.walk_text(self.id, &HashSet::new(), |s| buf.push_str(s));
         buf.contains(needle)
     }
 
     fn own_text(&self) -> String {
-        LiteDom { doc: self.doc }.direct_texts(&self.id).concat()
+        LiteDom { doc: self.doc, frag_root: self.frag_root }.direct_texts(&self.id).concat()
     }
 
     fn full_text(&self) -> String {
-        LiteDom { doc: self.doc }.text(&self.id)
+        LiteDom { doc: self.doc, frag_root: self.frag_root }.text(&self.id)
     }
 }
 
@@ -381,7 +410,7 @@ impl<'d, 'a> LiteDom<'d, 'a> {
                             }
                         }
                     }
-                    if sel.matches(&Elem { doc: self.doc, id, scope: root }) && on_match(id) {
+                    if sel.matches(&Elem { doc: self.doc, id, scope: root, frag_root: self.frag_root }) && on_match(id) {
                         return;
                     }
                 }
@@ -401,7 +430,7 @@ impl<'d, 'a> LiteDom<'d, 'a> {
                         }
                     }
                     let id = idx as u32;
-                    if sel.matches(&Elem { doc: self.doc, id, scope: root }) && on_match(id) {
+                    if sel.matches(&Elem { doc: self.doc, id, scope: root, frag_root: self.frag_root }) && on_match(id) {
                         return;
                     }
                 }
@@ -418,7 +447,7 @@ impl<'d, 'a> LiteDom<'d, 'a> {
                     }
                     let id = idx as u32;
                     if sel.may_match_tag_with_id(Some(TagId(t)), name)
-                        && sel.matches(&Elem { doc: self.doc, id, scope: root })
+                        && sel.matches(&Elem { doc: self.doc, id, scope: root, frag_root: self.frag_root })
                         && on_match(id)
                     {
                         return;
@@ -437,7 +466,7 @@ impl<'d, 'a> LiteDom<'d, 'a> {
                 }
                 let id = idx as u32;
                 if sel.may_match_tag(name)
-                    && sel.matches(&Elem { doc: self.doc, id, scope: root })
+                    && sel.matches(&Elem { doc: self.doc, id, scope: root, frag_root: self.frag_root })
                     && on_match(id)
                 {
                     return;
@@ -463,12 +492,16 @@ impl<'d, 'a> Dom for LiteDom<'d, 'a> {
     const NAME: &'static str = "lite";
     const XPATH: bool = true;
 
+    fn is_xml(&self) -> bool {
+        self.doc.xml_mode
+    }
+
     fn compile_css(src: &str) -> std::result::Result<Selector, String> {
         Selector::parse(src)
     }
 
     fn root(&self) -> u32 {
-        0
+        self.frag_root.unwrap_or(0)
     }
 
     fn select(&self, node: &u32, sel: &Selector, first_only: bool, out: &mut Vec<u32>) {
@@ -495,7 +528,7 @@ impl<'d, 'a> Dom for LiteDom<'d, 'a> {
     }
 
     fn matches_sel(&self, node: &u32, sel: &Selector) -> bool {
-        sel.matches(&Elem { doc: self.doc, id: *node, scope: *node })
+        sel.matches(&Elem { doc: self.doc, id: *node, scope: *node, frag_root: self.frag_root })
     }
     const SCOPE: bool = true;
 
@@ -562,7 +595,7 @@ impl<'d, 'a> Dom for LiteDom<'d, 'a> {
                         }
                     }
                     let cur = idx as u32;
-                    let view = Elem { doc: self.doc, id: cur, scope: root };
+                    let view = Elem { doc: self.doc, id: cur, scope: root, frag_root: self.frag_root };
                     let mut cbits = candidates;
                     while cbits != 0 {
                         let k = cbits.trailing_zeros() as usize;
@@ -606,7 +639,7 @@ impl<'d, 'a> Dom for LiteDom<'d, 'a> {
             match self.doc.node(cur).kind {
                 Kind::Element { name, .. } => {
                     if cur == root || skip.is_empty() || !skip.contains(&(cur as usize)) {
-                        let view = Elem { doc: self.doc, id: cur, scope: root };
+                        let view = Elem { doc: self.doc, id: cur, scope: root, frag_root: self.frag_root };
                         let attr = |k: &str| view.attr(k).map(Cow::into_owned);
                         f(Walk::Open { name, attr: &attr });
                         let fc = self.doc.node(cur).first_child;
@@ -660,7 +693,9 @@ impl<'d, 'a> Dom for LiteDom<'d, 'a> {
     }
 
     fn attr(&self, node: &u32, name: &str) -> Option<String> {
-        Elem { doc: self.doc, id: *node, scope: 0 }.attr(name).map(Cow::into_owned)
+        Elem { doc: self.doc, id: *node, scope: 0, frag_root: self.frag_root }
+            .attr(name)
+            .map(Cow::into_owned)
     }
 
     fn to_value(&self, node: &u32) -> Value {
@@ -672,7 +707,9 @@ impl<'d, 'a> Dom for LiteDom<'d, 'a> {
     }
 
     fn parent(&self, node: &u32) -> Option<u32> {
-        Elem { doc: self.doc, id: *node, scope: 0 }.parent().map(|e| e.id)
+        Elem { doc: self.doc, id: *node, scope: 0, frag_root: self.frag_root }
+            .parent()
+            .map(|e| e.id)
     }
 
     fn children(&self, node: &u32, out: &mut Vec<u32>) {
@@ -680,7 +717,9 @@ impl<'d, 'a> Dom for LiteDom<'d, 'a> {
     }
 
     fn prev_sibling(&self, node: &u32) -> Option<u32> {
-        Elem { doc: self.doc, id: *node, scope: 0 }.prev_sibling().map(|e| e.id)
+        Elem { doc: self.doc, id: *node, scope: 0, frag_root: self.frag_root }
+            .prev_sibling()
+            .map(|e| e.id)
     }
 
     fn next_sibling(&self, node: &u32) -> Option<u32> {
@@ -704,7 +743,8 @@ impl<'d, 'a> Dom for LiteDom<'d, 'a> {
     fn attrs(&self, node: &u32, out: &mut Vec<(String, String)>) {
         if let Kind::Element { attrs, .. } = self.doc.node(*node).kind {
             for (k, v) in tokenizer::attrs(attrs) {
-                out.push((k.to_ascii_lowercase(), entities::decode_attr(v.unwrap_or("")).into_owned()));
+                let key = if self.doc.xml_mode { k.to_string() } else { k.to_ascii_lowercase() };
+                out.push((key, entities::decode_attr(v.unwrap_or("")).into_owned()));
             }
         }
     }
@@ -722,7 +762,7 @@ impl<'d, 'a> Dom for LiteDom<'d, 'a> {
     }
 
     fn document_children(&self, out: &mut Vec<u32>) {
-        self.elem_children(0, out);
+        self.elem_children(self.root(), out);
     }
 
     fn comments(&self, node: &u32, deep: bool) -> Vec<String> {
@@ -772,11 +812,14 @@ impl<'d, 'a> Dom for LiteDom<'d, 'a> {
     }
 
     fn doc_comments(&self, deep: bool) -> Vec<String> {
+        if let Some(fr) = self.frag_root {
+            return self.comments(&fr, deep);
+        }
         tokenizer::scan_comments_in(self.doc.src, self.doc.xml_mode, deep, None)
     }
 
     fn doctype(&self) -> Option<String> {
-        if self.doc.xml_mode {
+        if self.doc.xml_mode || self.frag_root.is_some() {
             None
         } else {
             tokenizer::extract_doctype(self.doc.src)
@@ -796,7 +839,16 @@ pub fn compile_with(ir: &Expr, store: Option<std::sync::Arc<dyn crate::adaptive:
 
 impl Engine for Plan<Selector> {
     fn start(&self, src: &str, meta: Value) -> Result<Session> {
-        let doc = LiteDoc::parse(src);
+        let (frag, scripting) = meta_doc_opts(&meta);
+        if frag.is_none() && scripting.is_none() {
+            let doc = LiteDoc::parse(src);
+            let mut sess = self.start_dom(&doc.dom(), meta)?;
+            sess.attach_source(None, src);
+            return Ok(sess);
+        }
+        let wrapped = frag.as_deref().map(|f| wrap_fragment_html(src, f));
+        let eff_src = wrapped.as_deref().unwrap_or(src);
+        let doc = LiteDoc::parse_with_scripting(eff_src, scripting.unwrap_or(false), wrapped.is_some());
         let mut sess = self.start_dom(&doc.dom(), meta)?;
         sess.attach_source(None, src);
         Ok(sess)
@@ -821,8 +873,28 @@ impl Engine for Plan<Selector> {
         }
         if !local.is_empty() {
             {
-                let parsed: Vec<(u64, LiteDoc<'_>, Option<&Value>)> =
-                    local.iter().map(|(i, h, m)| (*i, LiteDoc::parse(h), *m)).collect();
+                let prepared: Vec<(u64, Option<String>, bool, bool, usize, Option<&Value>)> = local
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, (i, _, m))| {
+                        let (frag, scripting) = m.map_or((None, None), meta_doc_opts);
+                        let wrapped = frag.as_deref().map(|f| wrap_fragment_html(local[idx].1, f));
+                        let has_frag = wrapped.is_some();
+                        (*i, wrapped, scripting.unwrap_or(false), has_frag, idx, *m)
+                    })
+                    .collect();
+                let parsed: Vec<(u64, LiteDoc<'_>, Option<&Value>)> = prepared
+                    .iter()
+                    .map(|(i, wrapped, scr, has_frag, idx, m)| {
+                        let eff: &str = wrapped.as_deref().unwrap_or(local[*idx].1);
+                        let d = if !scr && !has_frag {
+                            LiteDoc::parse(eff)
+                        } else {
+                            LiteDoc::parse_with_scripting(eff, *scr, *has_frag)
+                        };
+                        (*i, d, *m)
+                    })
+                    .collect();
                 let doms: Vec<(u64, LiteDom<'_, '_>, Option<&Value>)> =
                     parsed.iter().map(|(i, d, m)| (*i, d.dom(), *m)).collect();
                 let refs: Vec<(u64, &LiteDom<'_, '_>, Option<&Value>)> =
@@ -834,6 +906,9 @@ impl Engine for Plan<Selector> {
             }
         }
         Ok(())
+    }
+    fn fail_requests(&self, sess: &mut Session, failures: &[(u64, String)]) -> Result<()> {
+        Plan::fail_requests(self, sess, failures)
     }
     fn repair(&self, sess: &mut Session, answers: &[(u64, indexmap::IndexMap<String, String>)]) -> Result<()> {
         self.repair_with(sess, answers, &|css| Selector::parse(css).map(|_| ()).map_err(|e| e.to_string()), &mut |plan, sess, doc, src| {
@@ -912,6 +987,9 @@ impl Engine for XmlPlan {
             }
         }
         Ok(())
+    }
+    fn fail_requests(&self, sess: &mut Session, failures: &[(u64, String)]) -> Result<()> {
+        self.0.fail_requests(sess, failures)
     }
     fn repair(&self, sess: &mut Session, answers: &[(u64, indexmap::IndexMap<String, String>)]) -> Result<()> {
         self.0.repair_with(sess, answers, &|css| Selector::parse(css).map(|_| ()).map_err(|e| e.to_string()), &mut |plan, sess, doc, src| {

@@ -45,7 +45,7 @@ uv run --extra test pytest 'tests/test_conformance.py::test_xpath_lxml[libxml2/f
 | GNOME/libxml2 | `XPath/expr/base`, `floats`, `functions`, `strings` | 171 |
 | Локальные кейсы | Пути, оси, объединения и функции XPath с оракулом `lxml` | 18 |
 
-Ревизия `html5lib-tests` зафиксирована до переноса `tree-construction` в WPT. Динамические тесты Sizzle, изменяющие DOM или требующие JS-контекста, исключены, как и NWMatcher/Qwery и WPT `domxpath`. `libxml2/test/XPath/docs/simple` и `tests/simplebase` сохранены для отслеживания происхождения; все выражения XPath выполняются на общем HTML-документе как в `lxml`, так и в `oxide_parse`.
+Ревизия `html5lib-tests` зафиксирована до переноса `tree-construction` в WPT. Динамические тесты Sizzle, изменяющие DOM или требующие JS-контекста, исключены, как и NWMatcher/Qwery и WPT `domxpath`. `libxml2/test/XPath/docs/simple` и `tests/simplebase` выполняются на `backend="xml"` против `lxml.etree.XML` вместе со статическими WPT CSS Selectors Level 4, тестами фрагментного контекста (`fragment`), режима `scripting` и проверками прикладных кейсов в headless Edge CDP (`tests/test_applied_cases_gaps.py`).
 
 ## Что проверяется
 

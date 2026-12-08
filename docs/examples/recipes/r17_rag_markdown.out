@@ -1,0 +1,10 @@
+# Extraction Architecture
+
+See the [specification](https://example.org/spec) for details.
+
+- Fast streaming
+- Clean Markdown
+
+| Engine | Mode |
+| --- | --- |
+| stream | Zero-DOM |

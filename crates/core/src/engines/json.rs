@@ -135,17 +135,38 @@ impl Engine for Plan<()> {
             self.resume_foreign(sess, &foreign)?;
         }
         if !local.is_empty() {
-            let parsed = local
-                .iter()
-                .map(|(i, h, m)| JsonDoc::parse(h).map(|d| (*i, d, *m)))
-                .collect::<Result<Vec<_>>>()?;
-            let doms: Vec<(u64, JsonDom<'_>, Option<&Value>)> =
-                parsed.iter().map(|(i, d, m)| (*i, d.dom(), *m)).collect();
-            let refs: Vec<(u64, &JsonDom<'_>, Option<&Value>)> =
-                doms.iter().map(|(i, d, m)| (*i, d, *m)).collect();
-            self.resume_dom_with_meta(sess, &refs)?;
+            let mut parsed: Vec<(u64, JsonDoc, Option<&Value>)> = Vec::with_capacity(local.len());
+            let mut failed: Vec<(u64, String)> = Vec::new();
+            for &(i, h, m) in &local {
+                match JsonDoc::parse(h) {
+                    Ok(d) => parsed.push((i, d, m)),
+                    Err(e) => {
+                        if sess
+                            .request_on_error(i)
+                            .is_some_and(|pol| pol != crate::plan::FetchOnError::Raise)
+                        {
+                            failed.push((i, e.to_string()));
+                        } else {
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+            if !failed.is_empty() {
+                Plan::fail_requests(self, sess, &failed)?;
+            }
+            if !parsed.is_empty() {
+                let doms: Vec<(u64, JsonDom<'_>, Option<&Value>)> =
+                    parsed.iter().map(|(i, d, m)| (*i, d.dom(), *m)).collect();
+                let refs: Vec<(u64, &JsonDom<'_>, Option<&Value>)> =
+                    doms.iter().map(|(i, d, m)| (*i, d, *m)).collect();
+                self.resume_dom_with_meta(sess, &refs)?;
+            }
         }
         Ok(())
+    }
+    fn fail_requests(&self, sess: &mut Session, failures: &[(u64, String)]) -> Result<()> {
+        Plan::fail_requests(self, sess, failures)
     }
     fn explain(&self) -> String {
         Plan::explain(self)

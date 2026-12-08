@@ -1,0 +1,8 @@
+{
+  "srcdoc": "Inside srcdoc",
+  "shadow_root": {
+    "amount": 42.0,
+    "currency": "USD"
+  },
+  "iframe": "Frame Heading"
+}

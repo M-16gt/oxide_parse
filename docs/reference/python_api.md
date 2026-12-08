@@ -10,8 +10,10 @@ Public classes, functions, and methods of `oxide_parse` (`v0.9.0`). Usage exampl
 - `decompile(ir: dict, name: str = "schema") -> str` — turn IR back into Python DSL source code.
 - `if_(cond, then, otherwise=None) -> Expr` — conditional branch evaluated against the current context.
 - `coalesce(*alternatives) -> Expr` — first non-`None` expression from the arguments.
-- `follow(request, schema, meta=None) -> Expr` — sub-query on a linked document (see Sub-queries below).
-- `paginate(items, next, *, max_pages=None, max_items=None, meta=None) -> Expr` — collect `items` across pages linked by `next` requests (see Sub-queries below).
+- `follow(request, schema, meta=None, *, format=None, on_error="raise") -> Expr` — sub-query on a linked document (see Sub-queries below).
+- `paginate(items, next, *, max_pages=None, max_items=None, meta=None, unique_by=None, keep="first", on_error="raise") -> Expr` — collect `items` across pages linked by `next` requests (see Sub-queries below).
+- `decode_html(data, encoding=None, content_type=None) -> str` — WHATWG-aware HTML byte decoder (BOM > `encoding` > `Content-Type` > `<meta>` > `<?xml>`).
+- `extract_pdf_text(source, *, ocr=None) -> str` — extract embedded PDF text (`FlateDecode` / `ToUnicode` CMap) with optional `ocr(pdf_bytes)` fallback.
 - `distill(html: str | bytes | bytearray, keep: int = 2, max_text: int = 80, max_chars: int = 20000) -> str` — compact HTML skeleton for humans or LLM prompts. Requires the `lite` engine.
 - `markdown(html: str, selector: str = "body", *, without: str | None = None, backend: str = "html") -> str` — render the page or element to Markdown (`""` if `selector` matches nothing). Requires a DOM engine.
 - `validate_ir(ir, backend: str = "auto") -> list[str]` — return every structural/compilation problem with its path (`$.items[0].price: ...`). Accepts an IR dict, JSON string, or DSL schema, and never raises.
@@ -71,6 +73,7 @@ All operations propagate `None` safely without raising.
 - `T.bool()` — coerce to `bool`.
 - `T.url(base: Any = None)` — RFC 3986 relative URL resolution against explicit `base`, `meta["base_url"]`, or `<base href>`.
 - `T.parse_json()` — parse a JSON string; errors fail with field path.
+- `T.parse_html(schema, *, fragment=None)` — parse an HTML fragment string (`iframe[srcdoc]`, JSON HTML payload) with an optional HTML5 fragment context (`"tr"`, `"select"`, `"svg"`, ...).
 - `T.js_json(var: str | None = None)` — extract JSON object/array from JS assignments or `JSON.parse("...")` strings.
 
 ### Hybrid HTML & Flat Markup Primitives
@@ -104,8 +107,8 @@ All operations propagate `None` safely without raising.
 
 > **Engines:** `lite` · `scraper` · `json` | **Fallback on `auto`:** switches to DOM
 
-- `follow(request, schema, meta=None)` / `T.follow(...)` — emit a fetch request for another document. `request` is a dict expression (`{"url": ..., "headers": ...}`) or URL expression shorthand. Drivers call `fetch(**request)`. If `request` or `url` is `None`, no fetch runs and the value is `None`. Propagates `"url"` as `meta["base_url"]` to the child run.
-- `paginate(items, next, *, max_pages=None, max_items=None, meta=None)` / `T.paginate(...)` — walk a chain of pages and concatenate `items`:
+- `follow(request, schema, meta=None, *, format=None, on_error="raise")` / `T.follow(...)` — emit a fetch request for another document. `request` is a dict expression (`{"url": ..., "headers": ...}`) or URL expression shorthand. Drivers call `fetch(**request)`. If `request` or `url` is `None`, no fetch runs and the value is `None`. Propagates `"url"` as `meta["base_url"]` to the child run. Set `on_error="null"` to record errors and yield `None` (which trailing `.default(...)` can replace).
+- `paginate(items, next, *, max_pages=None, max_items=None, meta=None, unique_by=None, keep="first", on_error="raise")` / `T.paginate(...)` — walk a chain of pages and concatenate `items`:
   - `items`: expression yielding a `list` (or `None` -> `[]`) on the initial page and each fetched page;
   - `next`: URL string or request dict expression for `fetch(**next)`; stops before fetching on `None`, empty string, `"#"`, `javascript:...`, `"url": None`, or cycle detection;
   - `max_pages >= 1`: page limit including initial page (default safety cap without it: 10,000 pages); `max_items >= 1`: item limit;
@@ -151,7 +154,9 @@ All operations propagate `None` safely without raising.
 - `sess.done -> bool` — `True` when no fetch requests remain (repairs are optional).
 - `sess.overrides -> dict[str, str]` — selectors supplied by repairs in this session.
 - `sess.resume(answers)` / `await sess.aresume(answers)` — submit `(id, document)`, `(id, {key: css})`, or `(id, None)`.
+- `sess.fail(failures)` — report failed fetch `(id, message)` tuples so configured `on_error` (`"null"` / `"stop"`) handlers run.
 - `sess.result() -> Any` / `sess.detailed() -> Detailed`.
+- `crawl(seeds, schema, *, fetch, ..., sort_query=True)` / `await acrawl(..., sort_query=True)` — breadth-first crawler with URL canonicalization (`sort_query=False` preserves original query parameter ordering).
 
 ### `Detailed`, `RepairResult`, `EngineInfo`
 

@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "oxide-parse"
-version = "9.1.4"
+version = "9.1.5"
 description = "Declarative extraction compiler: Python DSL -> IR -> Rust execution plan"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -13,7 +13,7 @@ license = { text = "MIT" }
 [project.urls]
 Homepage = "https://github.com/M-16gt/oxide_parse"
 Repository = "https://github.com/M-16gt/oxide_parse"
-Documentation = "https://github.com/M-16gt/oxide_parse/blob/main/docs/index.md"
+Documentation = "https://m-16gt.github.io/oxide_parse/"
 Issues = "https://github.com/M-16gt/oxide_parse/issues"
 Changelog = "https://github.com/M-16gt/oxide_parse/blob/main/CHANGELOG.md"
 
@@ -23,6 +23,11 @@ oxide-parse = "oxide_parse.__main__:main"
 [project.optional-dependencies]
 yaml = ["pyyaml"]
 toml = ["tomli>=2.0 ; python_version < '3.11'", "tomli-w>=1.0"]
+docs = [
+    "mkdocs>=1.6,<2.0",
+    "mkdocs-material>=9.5,<10.0",
+    "mkdocs-static-i18n>=1.2,<2.0",
+]
 bench = [
     "beautifulsoup4",
     "markdownify",

@@ -49,3 +49,9 @@ benchmarks/**/python_*.json
 .pypirc
 .env
 .env.*
+
+# Generated MkDocs site and staging tree
+site/
+.mkdocs_stage/
+.mkdocs_test_site/
+target-iter/

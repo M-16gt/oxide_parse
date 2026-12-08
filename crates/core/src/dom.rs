@@ -28,6 +28,10 @@ pub trait Dom {
     const NAME: &'static str;
     /// Set to `true` once the "XPath group" below is implemented.
     const XPATH: bool = false;
+    /// `true` when this DOM was parsed in XML mode (case-sensitive element and attribute names).
+    fn is_xml(&self) -> bool {
+        false
+    }
 
     /// Compile a CSS selector. `Err` surfaces as a compile-time error.
     fn compile_css(src: &str) -> std::result::Result<Self::Sel, String>;
@@ -225,5 +229,45 @@ pub trait Dom {
     /// Document type declaration text (e.g. `"html"`), if present.
     fn doctype(&self) -> Option<String> {
         None
+    }
+}
+
+pub(crate) const FRAG_ATTR: &str = "data-oxide-frag";
+
+pub(crate) fn meta_doc_opts(meta: &Value) -> (Option<String>, Option<bool>) {
+    let Value::Map(m) = meta else {
+        return (None, None);
+    };
+    let frag = match m.get("fragment") {
+        Some(Value::Str(s)) => {
+            let t = s.trim();
+            if t.is_empty() { None } else { Some(t.to_string()) }
+        }
+        _ => None,
+    };
+    let scripting = match m.get("scripting") {
+        Some(Value::Bool(b)) => Some(*b),
+        _ => None,
+    };
+    (frag, scripting)
+}
+
+/// Wrap an HTML fragment `src` inside the minimal HTML5 context container matching `fragment`.
+pub(crate) fn wrap_fragment_html(src: &str, fragment: &str) -> String {
+    let tag_raw = fragment.split_whitespace().last().unwrap_or("div");
+    let tag: String = tag_raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect::<String>()
+        .to_ascii_lowercase();
+    match tag.as_str() {
+        "tr" => format!("<table><tbody><tr {FRAG_ATTR}=\"1\">{src}</tr></tbody></table>"),
+        "tbody" | "thead" | "tfoot" => format!("<table><{tag} {FRAG_ATTR}=\"1\">{src}</{tag}></table>"),
+        "colgroup" => format!("<table><colgroup {FRAG_ATTR}=\"1\">{src}</colgroup></table>"),
+        "table" => format!("<table {FRAG_ATTR}=\"1\">{src}</table>"),
+        "select" => format!("<select {FRAG_ATTR}=\"1\">{src}</select>"),
+        "svg" | "math" => format!("<{tag} {FRAG_ATTR}=\"1\">{src}</{tag}>"),
+        "" | "html" | "body" => format!("<div {FRAG_ATTR}=\"1\">{src}</div>"),
+        other => format!("<{other} {FRAG_ATTR}=\"1\">{src}</{other}>"),
     }
 }

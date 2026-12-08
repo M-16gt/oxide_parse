@@ -27,6 +27,11 @@ pub trait Engine: Send + Sync {
         let plain: Vec<(u64, String)> = docs.iter().map(|(id, s, _)| (*id, s.clone())).collect();
         self.resume(sess, &plain)
     }
+    /// Report failed sub-requests `(id, message)` so the session can apply their `on_error` policy.
+    fn fail_requests(&self, sess: &mut Session, failures: &[(u64, String)]) -> Result<()> {
+        let _ = (sess, failures);
+        Err(Error::Session(format!("the `{}` engine cannot handle failed requests", self.backend())))
+    }
     fn explain(&self) -> String;
     fn ir(&self) -> &Expr;
     fn backend(&self) -> &'static str;
@@ -226,6 +231,9 @@ impl Engine for FallbackEngine {
     fn resume_with_meta(&self, sess: &mut Session, docs: &[(u64, String, Option<Value>)]) -> Result<()> {
         self.inner.resume_with_meta(sess, docs)
     }
+    fn fail_requests(&self, sess: &mut Session, failures: &[(u64, String)]) -> Result<()> {
+        self.inner.fail_requests(sess, failures)
+    }
     fn explain(&self) -> String {
         format!(
             "warning: auto fell back to `{}` ({})\n{}",
@@ -277,6 +285,15 @@ impl AutoStreamEngine {
 #[cfg(feature = "engine-stream")]
 impl Engine for AutoStreamEngine {
     fn start(&self, src: &str, meta: Value) -> Result<Session> {
+        if crate::dom::meta_doc_opts(&meta).0.is_some() {
+            if self.strict {
+                return Err(Error::Exec {
+                    path: "$".into(),
+                    msg: "engine_strict: HTML fragment context requires a DOM engine".into(),
+                });
+            }
+            return self.fallback()?.start(src, meta);
+        }
         match self.stream.run_detailed_auto(src, &meta)? {
             crate::engines::stream::StreamOutcome::Done(value, errors) => {
                 Ok(Session::from_parts(value, errors))

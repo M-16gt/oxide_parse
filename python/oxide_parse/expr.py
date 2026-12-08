@@ -1292,7 +1292,7 @@ class Expr:
         """
         return self._then("parse_json")
 
-    def parse_html(self, schema: Any) -> "Expr":
+    def parse_html(self, schema: Any, *, fragment: Optional[str] = None) -> "Expr":
         """Parse a string value (e.g., HTML inside JSON or `iframe[srcdoc]`) with a sub-schema.
 
         Compiles `schema` on the `"auto"` HTML engine and executes it against the string value at this step, returning
@@ -1300,6 +1300,8 @@ class Expr:
 
         Args:
             schema: Sub-schema (`dict`, `list`, or `Expr`) applied to the parsed HTML fragment.
+            fragment: Optional HTML5 fragment context tag (for example `"table"`, `"tbody"`, `"tr"`, `"select"`,
+                `"svg"`, or `"math"`). When supplied, wraps the snippet in that container before parsing.
 
         Returns:
             New `Expr` yielding the extracted result from the HTML fragment, or `None` on missing input.
@@ -1309,8 +1311,14 @@ class Expr:
             >>> plan = compile(T["html"].parse_html(T.css("li").map(T.text())), backend="json")
             >>> plan.extract({"html": "<ul><li>A</li><li>B</li></ul>"})
             ['A', 'B']
+            >>> compile(T["row"].parse_html(T.css("td").map(T.text()), fragment="tr"), backend="json").extract({"row": "<td>1</td><td>2</td>"})
+            ['1', '2']
         """
-        return self._then({"parse_html": to_ir(schema)})
+        if fragment is None:
+            return self._then({"parse_html": to_ir(schema)})
+        if not isinstance(fragment, str) or not fragment:
+            raise ValueError("parse_html(): fragment must be a non-empty tag name string")
+        return self._then({"parse_html": {"schema": to_ir(schema), "fragment": fragment}})
 
     def link_header(self, rel: Optional[str] = "next") -> "Expr":
         """Parse an HTTP `Link` header string (RFC 8288) into a URL or `{rel: url}` map.
@@ -1481,6 +1489,7 @@ class Expr:
         meta: Any = None,
         *,
         format: Optional[str] = None,
+        on_error: Literal["raise", "null"] = "raise",
     ) -> "Expr":
         """Emit a zero-IO fetch request for a linked page and extract `schema` from its response.
 
@@ -1494,13 +1503,15 @@ class Expr:
             schema: Sub-schema extracted from the fetched page.
             meta: Optional dict/`Expr` passed as `meta` (`T.meta(...)`) into the sub-schema.
             format: Optional target response format (`"html"`, `"json"`, or `"xml"`) when crossing document formats.
+            on_error: Fetch/parse error policy: `"raise"` (default) propagates errors; `"null"` records a detailed
+                error entry and yields `None` (which trailing `.default(...)` can substitute).
 
         Returns:
             New `Expr` representing the linked sub-query.
 
         Raises:
             TypeError: If `request` or `schema` is `None`.
-            ValueError: If `format` is provided and not `"html"`, `"json"`, or `"xml"`.
+            ValueError: If `format` or `on_error` is invalid.
 
         Examples:
             >>> from oxide_parse import T, compile, follow
@@ -1513,11 +1524,15 @@ class Expr:
             raise TypeError("follow() needs `request` and `schema`")
         if format not in (None, "html", "json", "xml"):
             raise ValueError('follow(): format must be "html", "json", or "xml"')
+        if on_error not in ("raise", "null"):
+            raise ValueError('follow(): on_error must be "raise" or "null"')
         spec: Dict[str, Any] = {"request": to_ir(request), "schema": to_ir(schema)}
         if meta is not None:
             spec["meta"] = to_ir(meta)
         if format is not None:
             spec["format"] = format
+        if on_error != "raise":
+            spec["on_error"] = on_error
         return self._then({"follow": spec})
 
     def paginate(
@@ -1530,6 +1545,7 @@ class Expr:
         meta: Any = None,
         unique_by: Any = None,
         keep: Literal["first", "last"] = "first",
+        on_error: Literal["raise", "stop", "null"] = "raise",
     ) -> "Expr":
         """Collect `items` in order across pages linked by `next` requests (`fetch(**next)`).
 
@@ -1546,13 +1562,15 @@ class Expr:
             meta: Optional dict/`Expr` merged over parent `meta` on subsequent pages.
             unique_by: Optional key expression evaluated on each collected item to deduplicate across pages.
             keep: Duplicate handling when `unique_by` is set: `"first"` (default) or `"last"`.
+            on_error: Page fetch/parse error policy: `"raise"` (default) aborts; `"stop"` / `"null"` preserves
+                items collected from earlier pages and records a detailed error entry.
 
         Returns:
             New `Expr` accumulating the flattened list across pages.
 
         Raises:
             TypeError: If `items` or `next` is `None`.
-            ValueError: If `max_pages`/`max_items` is invalid or `keep` is not `"first"` or `"last"`.
+            ValueError: If `max_pages`/`max_items`, `keep`, or `on_error` is invalid.
 
         Examples:
             >>> from oxide_parse import T, compile, paginate
@@ -1568,6 +1586,8 @@ class Expr:
             raise TypeError("paginate() needs `items` and `next`")
         if keep not in ("first", "last"):
             raise ValueError('paginate(): keep must be "first" or "last"')
+        if on_error not in ("raise", "stop", "null"):
+            raise ValueError('paginate(): on_error must be "raise", "stop", or "null"')
         spec: Dict[str, Any] = {"items": to_ir(items), "next": to_ir(next)}
         if meta is not None:
             spec["meta"] = to_ir(meta)
@@ -1583,6 +1603,8 @@ class Expr:
             spec["unique_by"] = to_ir(unique_by)
         if keep != "first":
             spec["keep"] = keep
+        if on_error != "raise":
+            spec["on_error"] = on_error
         return self._then({"paginate": spec})
 
     # -- operators (sugar) -------------------------------------------------
@@ -1692,16 +1714,18 @@ def follow(
     meta: Any = None,
     *,
     format: Optional[str] = None,
+    on_error: Literal["raise", "null"] = "raise",
 ) -> Expr:
     """Emit a sub-query request (`fetch(**request)`) and apply `schema` to the fetched document.
 
-    Top-level shortcut for `T.follow(request, schema, meta, format=format)`.
+    Top-level shortcut for `T.follow(request, schema, meta, format=format, on_error=on_error)`.
 
     Args:
         request: URL string/`Expr` or request dict expression for `fetch(**request)`.
         schema: Extraction schema run against the fetched document.
         meta: Optional dict/`Expr` passed into the sub-schema as `meta`.
         format: Optional response format switch (`"html"`, `"json"`, or `"xml"`).
+        on_error: Fetch/parse error policy (`"raise"` or `"null"`).
 
     Returns:
         Sub-query `Expr`.
@@ -1712,7 +1736,7 @@ def follow(
         >>> compile(follow(T.css("a").attr("href").url(), T.css("b").text())).extract("<a href='/2'>2</a>", meta={"base_url": "https://ex.test"}, fetch=lambda url, **_: pages[url])
         'Hi'
     """
-    return T.follow(request, schema, meta, format=format)
+    return T.follow(request, schema, meta, format=format, on_error=on_error)
 
 
 def paginate(
@@ -1724,6 +1748,7 @@ def paginate(
     meta: Any = None,
     unique_by: Any = None,
     keep: Literal["first", "last"] = "first",
+    on_error: Literal["raise", "stop", "null"] = "raise",
 ) -> Expr:
     """Collect `items` in order across pages linked by `next` requests (`fetch(**next)`).
 
@@ -1737,6 +1762,7 @@ def paginate(
         meta: Optional dict/`Expr` merged with parent `meta` for subsequent pages.
         unique_by: Optional key expression evaluated per collected item to deduplicate across pages.
         keep: Duplicate policy when `unique_by` is set (`"first"` or `"last"`).
+        on_error: Page fetch/parse error policy (`"raise"`, `"stop"`, or `"null"`).
 
     Returns:
         Pagination `Expr` yielding a combined list.
@@ -1747,4 +1773,4 @@ def paginate(
         >>> compile(paginate(T.css("b").map(T.text()), T.css("a").attr("href").url())).extract(pages["https://ex.test/p1"], meta={"base_url": "https://ex.test/p1"}, fetch=lambda url, **_: pages[url])
         ['1', '2']
     """
-    return T.paginate(items, next, max_pages=max_pages, max_items=max_items, meta=meta, unique_by=unique_by, keep=keep)
+    return T.paginate(items, next, max_pages=max_pages, max_items=max_items, meta=meta, unique_by=unique_by, keep=keep, on_error=on_error)

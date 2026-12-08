@@ -1,0 +1,19 @@
+{
+  "weight": "210 g",
+  "interface": "USB-C",
+  "groups": [
+    {
+      "category": "Electronics",
+      "items": [
+        "Router",
+        "Switch"
+      ]
+    },
+    {
+      "category": "Cables",
+      "items": [
+        "Cat6A 2m"
+      ]
+    }
+  ]
+}

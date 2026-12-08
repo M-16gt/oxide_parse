@@ -12,6 +12,7 @@ Examples:
 from __future__ import annotations
 
 import asyncio
+import codecs
 import csv
 import inspect
 import io
@@ -20,6 +21,7 @@ import os
 import pathlib
 import re
 import warnings
+import zlib
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Literal, Optional, Sequence, Tuple, Union, overload
 
@@ -45,19 +47,100 @@ except ImportError:  # pragma: no cover
 _OFFLOAD_BYTES = 64 * 1024
 
 _META_CHARSET_RE = re.compile(
-    rb"""<meta[^>]+(?:charset\s*=\s*["']?\s*([a-zA-Z0-9._-]+)|http-equiv\s*=\s*["']?content-type["']?[^>]+charset\s*=\s*([a-zA-Z0-9._-]+))""",
+    rb"""<meta\b[^>]*?(?:charset\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"';>]+))|http-equiv\s*=\s*(?:"content-type"|'content-type'|content-type)\b[^>]*?content\s*=\s*(?:"[^"]*?charset\s*=\s*([^"';\s]+)|'[^']*?charset\s*=\s*([^';\s]+)|[^\s>]*?charset\s*=\s*([^\s"';>]+)))""",
     re.IGNORECASE,
 )
-_CT_CHARSET_RE = re.compile(r"charset\s*=\s*[\"']?\s*([a-zA-Z0-9._-]+)", re.IGNORECASE)
-_META_TAG_HINT_RE = re.compile(rb"<\s*meta\b", re.IGNORECASE)
-_UTF8_NAMES = {"utf-8", "utf8", "utf_8"}
+_XML_ENCODING_RE = re.compile(rb"""<\?xml\b[^>]*encoding\s*=\s*(?:"([^"]+)"|'([^']+)')""", re.IGNORECASE)
+_HTML_COMMENT_RE = re.compile(rb"<!--.*?-->", re.DOTALL)
+_CT_CHARSET_RE = re.compile(r"charset\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s;,]+))", re.IGNORECASE)
+_META_TAG_HINT_RE = re.compile(rb"<\s*(?:meta\b|\?xml\b)", re.IGNORECASE)
+_UTF8_NAMES = {"utf-8", "utf8", "utf_8", "unicode-1-1-utf-8"}
+# WHATWG Encoding Standard mappings relevant to HTML/web documents.
+_WHATWG_ALIASES: Dict[str, Optional[str]] = {
+    "iso-8859-1": "windows-1252",
+    "iso8859-1": "windows-1252",
+    "iso_8859-1": "windows-1252",
+    "iso_8859-1:1987": "windows-1252",
+    "latin1": "windows-1252",
+    "latin-1": "windows-1252",
+    "l1": "windows-1252",
+    "us-ascii": "windows-1252",
+    "ascii": "windows-1252",
+    "ansi_x3.4-1968": "windows-1252",
+    "cp819": "windows-1252",
+    "ibm819": "windows-1252",
+    "x-cp1252": "windows-1252",
+    "shift-jis": "cp932",
+    "shift_jis": "cp932",
+    "sjis": "cp932",
+    "ms_kanji": "cp932",
+    "x-sjis": "cp932",
+    "x-mac-roman": "mac_roman",
+    "macintosh": "mac_roman",
+    "mac": "mac_roman",
+    "utf-8": "utf-8",
+    "utf8": "utf-8",
+    "utf_8": "utf-8",
+    "utf-16": "utf-16",
+    "utf-16le": "utf-16-le",
+    "utf-16be": "utf-16-be",
+    "iso-2022-kr": None,
+    "csiso2022kr": None,
+    "hz-gb-2312": None,
+    "replacement": None,
+    "x-user-defined": None,
+}
+
+
+def _resolve_codec(label: Optional[str], *, allow_sig: bool = False) -> Optional[str]:
+    if not label:
+        return None
+    norm = label.strip().lower()
+    if not norm:
+        return None
+    if allow_sig and norm == "utf-8-sig":
+        return "utf-8-sig"
+    if norm in _WHATWG_ALIASES:
+        mapped = _WHATWG_ALIASES[norm]
+        if mapped is None:
+            return None
+        norm = mapped
+    elif norm in ("iso-8859-9", "latin5"):
+        norm = "cp1254"
+    elif norm in ("iso-8859-11", "tis-620", "windows-874", "dos-874"):
+        norm = "cp874"
+    elif norm in ("gbk", "gb2312", "x-gbk"):
+        norm = "gb18030"
+    elif norm in ("ks_c_5601-1987", "korean", "euc-kr", "cseuckr"):
+        norm = "cp949"
+    try:
+        codecs.lookup(norm)
+    except LookupError:
+        return None
+    return norm
 
 
 def _charset_from_content_type(content_type: Optional[str]) -> Optional[str]:
     if not content_type:
         return None
     m = _CT_CHARSET_RE.search(content_type)
-    return m.group(1).strip() if m else None
+    if not m:
+        return None
+    return (m.group(1) or m.group(2) or m.group(3) or "").strip() or None
+
+
+def _detect_bom_encoding(head: bytes) -> Optional[str]:
+    if head.startswith(b"\xef\xbb\xbf"):
+        return "utf-8-sig"
+    if head.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return "utf-16"
+    # BOM-less UTF-16 heuristic when document starts with ASCII markup in 16-bit code units.
+    if len(head) >= 4:
+        if head[0] == 0 and head[1] in (0x3C, 0x20, 0x0A, 0x0D, 0x09) and head[2] == 0:
+            return "utf-16-be"
+        if head[1] == 0 and head[0] in (0x3C, 0x20, 0x0A, 0x0D, 0x09) and head[3] == 0:
+            return "utf-16-le"
+    return None
 
 
 def _detect_html_encoding(
@@ -66,29 +149,44 @@ def _detect_html_encoding(
     encoding: Optional[str] = None,
     content_type: Optional[str] = None,
 ) -> Optional[str]:
-    if head.startswith(b"\xef\xbb\xbf"):
-        return "utf-8-sig"
-    if head.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return "utf-16"
-    if encoding:
-        return encoding.strip()
-    ct_enc = _charset_from_content_type(content_type)
-    if ct_enc:
+    bom = _detect_bom_encoding(head)
+    if bom is not None:
+        return bom
+    explicit = _resolve_codec(encoding, allow_sig=True)
+    if explicit is not None:
+        return explicit
+    ct_enc = _resolve_codec(_charset_from_content_type(content_type))
+    if ct_enc is not None:
         return ct_enc
     if _META_TAG_HINT_RE.search(head):
-        m = _META_CHARSET_RE.search(head)
-        if m:
-            raw = m.group(1) or m.group(2)
+        cleaned = _HTML_COMMENT_RE.sub(b" ", head)
+        for m in _META_CHARSET_RE.finditer(cleaned):
+            raw = next((g for g in m.groups() if g), None)
             if raw:
-                return raw.decode("ascii", errors="ignore").strip()
+                resolved = _resolve_codec(raw.decode("ascii", errors="ignore"))
+                if resolved is not None:
+                    # WHATWG spec: a meta-declared UTF-16 label on an ASCII-readable byte stream maps to UTF-8.
+                    if resolved in ("utf-16", "utf-16-le", "utf-16-be"):
+                        return "utf-8"
+                    return resolved
+        xm = _XML_ENCODING_RE.search(cleaned)
+        if xm:
+            raw_x = xm.group(1) or xm.group(2)
+            if raw_x:
+                resolved = _resolve_codec(raw_x.decode("ascii", errors="ignore"))
+                if resolved is not None:
+                    return resolved
     return None
 
 
 def _bytes_need_python_decode(raw: bytes, encoding: Optional[str] = None, content_type: Optional[str] = None) -> bool:
-    if encoding is not None or _charset_from_content_type(content_type) is not None:
-        return True
     head = raw[:2048]
-    if head.startswith((b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")):
+    if _detect_bom_encoding(head) is not None:
+        return True
+    if _resolve_codec(encoding, allow_sig=True) is not None:
+        return True
+    ct_enc = _resolve_codec(_charset_from_content_type(content_type))
+    if ct_enc is not None and ct_enc != "utf-8":
         return True
     detected = _detect_html_encoding(head)
     return detected is not None and detected.lower() not in _UTF8_NAMES
@@ -102,7 +200,7 @@ def decode_html(
     """Decode HTML bytes using BOM, explicit `encoding`, HTTP `Content-Type`, or `<meta charset>`.
 
     Falls back to UTF-8 with replacement characters when no charset hint is declared or when a declared charset
-    name is unknown to Python codecs.
+    name is unknown or disallowed under WHATWG encoding rules.
 
     Args:
         data: HTML text or raw bytes (`str`, `bytes`, or `bytearray`).
@@ -132,6 +230,296 @@ def decode_html(
         return raw.decode(enc, errors="replace")
     except LookupError:
         return raw.decode("utf-8", errors="replace")
+
+
+_PDF_STREAM_RE = re.compile(rb"(<<(?:(?!<<).)*?>>)?\s*stream(?:\r\n|\n|\r)(.*?)(?:\r\n|\n|\r)?endstream", re.DOTALL)
+_PDF_BFCHAR_RE = re.compile(rb"beginbfchar\s*(.*?)\s*endbfchar", re.DOTALL)
+_PDF_BFRANGE_RE = re.compile(rb"beginbfrange\s*(.*?)\s*endbfrange", re.DOTALL)
+_PDF_HEX_PAIR_RE = re.compile(rb"<([0-9A-Fa-f]+)>")
+_PDF_BFRANGE_LINE_RE = re.compile(rb"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*(?:\[(.*?)\]|<([0-9A-Fa-f]+)>)", re.DOTALL)
+
+
+def _pdf_hex_to_str(hex_bytes: str) -> str:
+    raw = bytes.fromhex(hex_bytes if len(hex_bytes) % 2 == 0 else f"0{hex_bytes}")
+    if len(raw) >= 2 and len(raw) % 2 == 0:
+        return raw.decode("utf-16-be", errors="replace")
+    return raw.decode("latin-1", errors="replace")
+
+
+def _pdf_parse_cmap(chunk: bytes, cmap: Dict[int, Tuple[int, str]]) -> None:
+    for block in _PDF_BFCHAR_RE.findall(chunk):
+        tokens = _PDF_HEX_PAIR_RE.findall(block)
+        for i in range(0, len(tokens) - 1, 2):
+            src_hex = tokens[i].decode("ascii")
+            dst_hex = tokens[i + 1].decode("ascii")
+            cmap[int(src_hex, 16)] = (len(src_hex), _pdf_hex_to_str(dst_hex))
+    for block in _PDF_BFRANGE_RE.findall(chunk):
+        for m in _PDF_BFRANGE_LINE_RE.finditer(block):
+            start_hex = m.group(1).decode("ascii")
+            end_hex = m.group(2).decode("ascii")
+            start = int(start_hex, 16)
+            end = int(end_hex, 16)
+            if end < start or end - start > 4096:
+                continue
+            width = len(start_hex)
+            if m.group(3) is not None:
+                arr = _PDF_HEX_PAIR_RE.findall(m.group(3))
+                for offset, h in enumerate(arr):
+                    if start + offset > end:
+                        break
+                    cmap[start + offset] = (width, _pdf_hex_to_str(h.decode("ascii")))
+            elif m.group(4) is not None:
+                base_val = int(m.group(4).decode("ascii"), 16)
+                for offset in range(end - start + 1):
+                    cmap[start + offset] = (width, chr(base_val + offset))
+
+
+def _pdf_decode_literal(raw: bytes) -> str:
+    out = bytearray()
+    i = 0
+    n = len(raw)
+    escapes = {ord("n"): 10, ord("r"): 13, ord("t"): 9, ord("b"): 8, ord("f"): 12}
+    while i < n:
+        ch = raw[i]
+        if ch == 92 and i + 1 < n:  # backslash
+            nxt = raw[i + 1]
+            if nxt in escapes:
+                out.append(escapes[nxt])
+                i += 2
+            elif nxt in (40, 41, 92):
+                out.append(nxt)
+                i += 2
+            elif 48 <= nxt <= 55:
+                end = min(i + 4, n)
+                oct_digits = bytes(b for b in raw[i + 1 : end] if 48 <= b <= 55)
+                if not oct_digits:
+                    out.append(nxt)
+                    i += 2
+                else:
+                    out.append(int(oct_digits, 8) & 0xFF)
+                    i += 1 + len(oct_digits)
+            elif nxt in (10, 13):
+                i += 3 if (nxt == 13 and i + 2 < n and raw[i + 2] == 10) else 2
+            else:
+                out.append(nxt)
+                i += 2
+        else:
+            out.append(ch)
+            i += 1
+    data = bytes(out)
+    if data.startswith(b"\xfe\xff"):
+        return data[2:].decode("utf-16-be", errors="replace")
+    return data.decode("cp1252", errors="replace")
+
+
+def _pdf_decode_hex_token(hex_str: str, cmap: Dict[int, Tuple[int, str]]) -> str:
+    clean = re.sub(r"\s+", "", hex_str)
+    if not clean:
+        return ""
+    if cmap:
+        widths = sorted({w for w, _ in cmap.values()}, reverse=True)
+        out: List[str] = []
+        pos = 0
+        matched_any = False
+        while pos < len(clean):
+            hit = None
+            for w in widths:
+                if pos + w <= len(clean):
+                    code = int(clean[pos : pos + w], 16)
+                    entry = cmap.get(code)
+                    if entry is not None and entry[0] == w:
+                        hit = (w, entry[1])
+                        break
+            if hit is not None:
+                out.append(hit[1])
+                pos += hit[0]
+                matched_any = True
+            else:
+                step = 2 if pos + 2 <= len(clean) else len(clean) - pos
+                code = int(clean[pos : pos + step], 16)
+                out.append(chr(code) if 32 <= code <= 126 else "")
+                pos += step
+        if matched_any:
+            return "".join(out)
+    raw = bytes.fromhex(clean if len(clean) % 2 == 0 else f"{clean}0")
+    if raw.startswith(b"\xfe\xff"):
+        return raw[2:].decode("utf-16-be", errors="replace")
+    if len(raw) >= 2 and len(raw) % 2 == 0 and any(raw[i] == 0 for i in range(0, len(raw), 2)):
+        return raw.decode("utf-16-be", errors="replace")
+    return raw.decode("cp1252", errors="replace")
+
+
+def _pdf_scan_text_ops(stream_bytes: bytes, cmap: Dict[int, Tuple[int, str]]) -> List[str]:
+    lines: List[str] = []
+    cur: List[str] = []
+    tokens: List[Tuple[str, Any]] = []
+    i = 0
+    n = len(stream_bytes)
+    while i < n:
+        c = stream_bytes[i]
+        if c <= 32:
+            i += 1
+            continue
+        if c == 37:  # % comment
+            nl = stream_bytes.find(b"\n", i)
+            i = n if nl < 0 else nl + 1
+            continue
+        if c == 40:  # ( literal string )
+            depth = 1
+            j = i + 1
+            while j < n and depth > 0:
+                b = stream_bytes[j]
+                if b == 92:
+                    j += 2
+                    continue
+                if b == 40:
+                    depth += 1
+                elif b == 41:
+                    depth -= 1
+                j += 1
+            tokens.append(("str", _pdf_decode_literal(stream_bytes[i + 1 : max(i + 1, j - 1)])))
+            i = j
+            continue
+        if c == 60:
+            if i + 1 < n and stream_bytes[i + 1] == 60:
+                tokens.append(("sym", "<<"))
+                i += 2
+                continue
+            end = stream_bytes.find(b">", i + 1)
+            if end < 0:
+                break
+            tokens.append(("str", _pdf_decode_hex_token(stream_bytes[i + 1 : end].decode("ascii", errors="ignore"), cmap)))
+            i = end + 1
+            continue
+        if c == 91:  # [
+            tokens.append(("sym", "["))
+            i += 1
+            continue
+        if c == 93:  # ]
+            tokens.append(("sym", "]"))
+            i += 1
+            continue
+        if c == 47:  # /Name
+            j = i + 1
+            while j < n and stream_bytes[j] > 32 and stream_bytes[j] not in b"()<>[]/%":
+                j += 1
+            tokens.append(("name", stream_bytes[i:j].decode("latin-1")))
+            i = j
+            continue
+        j = i
+        while j < n and stream_bytes[j] > 32 and stream_bytes[j] not in b"()<>[]/%":
+            j += 1
+        if j == i:
+            i += 1
+            continue
+        word = stream_bytes[i:j].decode("latin-1")
+        if word == "Tj":
+            if tokens and tokens[-1][0] == "str":
+                cur.append(tokens[-1][1])
+            tokens.clear()
+        elif word == "TJ":
+            if tokens and tokens[-1] == ("sym", "]"):
+                try:
+                    open_idx = len(tokens) - 1 - tokens[::-1].index(("sym", "["))
+                except ValueError:
+                    open_idx = -1
+                if open_idx >= 0:
+                    for kind, val in tokens[open_idx + 1 : -1]:
+                        if kind == "str":
+                            cur.append(val)
+                        elif kind == "num" and val < -120 and cur and not cur[-1].endswith(" "):
+                            cur.append(" ")
+            tokens.clear()
+        elif word in ("'", '"'):
+            if cur:
+                lines.append("".join(cur))
+                cur.clear()
+            if tokens and tokens[-1][0] == "str":
+                cur.append(tokens[-1][1])
+            tokens.clear()
+        elif word in ("T*", "Td", "TD", "Tm", "ET"):
+            if cur:
+                lines.append("".join(cur))
+                cur.clear()
+            tokens.clear()
+        else:
+            try:
+                tokens.append(("num", float(word)))
+            except ValueError:
+                tokens.append(("sym", word))
+        i = j
+    if cur:
+        lines.append("".join(cur))
+    return [ln for ln in (s.strip() for s in lines) if ln]
+
+
+def extract_pdf_text(
+    source: Union[str, os.PathLike[str], bytes, bytearray, Any],
+    *,
+    ocr: Optional[Callable[[bytes], str]] = None,
+) -> str:
+    """Extract readable text from a PDF document, invoking `ocr(pdf_bytes)` when no embedded text is present.
+
+    Supports uncompressed and `FlateDecode` PDF content streams as well as `ToUnicode` CMap tables, literal
+    PDF strings, and UTF-16BE / hex glyph strings without external dependencies.
+
+    Args:
+        source: Raw PDF `bytes`/`bytearray`, filesystem path (`str`/`PathLike`), or readable binary `.read()` stream.
+        ocr: Optional OCR fallback callback invoked with the raw PDF bytes when embedded text is empty.
+
+    Returns:
+        Extracted Unicode text joined with newlines.
+
+    Raises:
+        TypeError: If `source` is unsupported or `ocr` returns a non-string object.
+        ValueError: If the payload does not start with a `%PDF-` header.
+
+    Examples:
+        >>> from oxide_parse import extract_pdf_text
+        >>> pdf = b"%PDF-1.4\\n1 0 obj\\n<< /Length 36 >>\\nstream\\nBT /F1 12 Tf (Hello PDF) Tj ET\\nendstream\\nendobj\\n%%EOF"
+        >>> extract_pdf_text(pdf)
+        'Hello PDF'
+    """
+    if isinstance(source, (bytes, bytearray)):
+        raw = bytes(source)
+    elif isinstance(source, (str, os.PathLike)):
+        if isinstance(source, str) and source.startswith("%PDF-"):
+            raw = source.encode("latin-1")
+        else:
+            raw = pathlib.Path(source).read_bytes()
+    elif hasattr(source, "read"):
+        data = source.read()
+        raw = bytes(data) if isinstance(data, (bytes, bytearray)) else str(data).encode("latin-1")
+    else:
+        raise TypeError(f"extract_pdf_text() expects bytes, path, or binary stream, got {type(source).__name__}")
+
+    if not raw.lstrip().startswith(b"%PDF-"):
+        raise ValueError("extract_pdf_text(): invalid PDF payload (missing %PDF- header)")
+
+    decompressed_streams: List[bytes] = []
+    cmap: Dict[int, Tuple[int, str]] = {}
+    for m in _PDF_STREAM_RE.finditer(raw):
+        header = m.group(1) or b""
+        payload = m.group(2)
+        if b"/FlateDecode" in header or b"/Fl" in header:
+            try:
+                payload = zlib.decompress(payload)
+            except zlib.error:
+                continue
+        if b"beginbfchar" in payload or b"beginbfrange" in payload:
+            _pdf_parse_cmap(payload, cmap)
+        decompressed_streams.append(payload)
+
+    extracted: List[str] = []
+    for chunk in decompressed_streams:
+        extracted.extend(_pdf_scan_text_ops(chunk, cmap))
+    text = "\n".join(extracted).strip()
+    if not text and ocr is not None:
+        ocr_text = ocr(raw)
+        if not isinstance(ocr_text, str):
+            raise TypeError(f"extract_pdf_text(): ocr callback must return str, got {type(ocr_text).__name__}")
+        return ocr_text
+    return text
 
 
 def _is_response_like(obj: Any) -> bool:
@@ -199,12 +587,13 @@ def _unpack_envelope(
     content_type = headers.get("content-type") if isinstance(headers, dict) else None
 
     if isinstance(body, (bytes, bytearray)):
+        raw_bytes = bytes(body)
         if is_json:
-            ct_enc = resp_enc or _charset_from_content_type(content_type)
+            ct_enc = _detect_bom_encoding(raw_bytes[:4]) or _resolve_codec(resp_enc, allow_sig=True) or _resolve_codec(_charset_from_content_type(content_type))
             if ct_enc:
-                body = bytes(body).decode(ct_enc, errors="replace")
-        elif _bytes_need_python_decode(bytes(body), encoding=resp_enc, content_type=content_type):
-            body = decode_html(body, encoding=resp_enc, content_type=content_type)
+                body = raw_bytes.decode(ct_enc, errors="replace")
+        elif _bytes_need_python_decode(raw_bytes, encoding=resp_enc, content_type=content_type):
+            body = decode_html(raw_bytes, encoding=resp_enc, content_type=content_type)
 
     return body, merged_meta
 
@@ -428,6 +817,21 @@ class Session:
         items = [(i, self._payload(p)) for i, p in answers]
         size = sum(len(p[0] if isinstance(p, tuple) else p) for _, p in items if isinstance(p[0] if isinstance(p, tuple) else p, (str, bytes, bytearray)))
         await _maybe_thread(self._core.resume, size, items)
+
+    def fail(self, failures: Any) -> None:
+        """Report failed fetch requests `(request_id, error_message)` to apply their `on_error` policy.
+
+        Args:
+            failures: Iterable of `(request_id, message)` tuples for fetch requests that failed.
+
+        Examples:
+            >>> from oxide_parse import T, compile, follow
+            >>> sess = compile(follow(T.css("a").attr("href"), T.text(), on_error="null")).start("<a href='/x'>x</a>")
+            >>> sess.fail([(sess.pending()[0]["id"], "HTTP 404")])
+            >>> sess.result() is None
+            True
+        """
+        self._core.fail_fetches([(int(i), str(m)) for i, m in failures])
 
     def _payload(self, p: Any, encoding: Optional[str] = None) -> Any:
         if p is None or isinstance(p, dict):
@@ -1344,9 +1748,18 @@ class Plan:
                 return sess
             if fetches and fetch is None:
                 raise OxideParseError("schema contains follow/paginate(...) but no `fetch` was given")
-            answers: List[Tuple[int, Any]] = [
-                (r["id"], fetch(**r["params"])) for r in fetches  # type: ignore[misc]
-            ]
+            fetch_policy = {r["id"]: r.get("on_error", "raise") for r in fetches}
+            answers: List[Tuple[int, Any]] = []
+            failures: List[Tuple[int, str]] = []
+            for r in fetches:
+                try:
+                    raw = fetch(**r["params"])  # type: ignore[misc]
+                    answers.append((r["id"], sess._payload(raw, encoding=encoding)))
+                except Exception as exc:
+                    if fetch_policy.get(r["id"], "raise") != "raise":
+                        failures.append((r["id"], f"{type(exc).__name__}: {exc}"))
+                    else:
+                        raise
             # Decline after `repair_attempts` so invalid answers from a model never loop forever.
             live: List[Dict[str, Any]] = []
             for r in repairs:
@@ -1368,10 +1781,10 @@ class Plan:
                         errors = [{"path": p, "message": m} for p, m in sess._core.errors()]
                         r = {**r, "misses": [miss], "errors": errors}
                     answers.append((r["id"], repair(r)))
-            if encoding is not None:
-                sess._core.resume([(i, sess._payload(p, encoding=encoding)) for i, p in answers])
-            else:
-                sess.resume(answers)
+            if failures:
+                sess.fail(failures)
+            if answers:
+                sess._core.resume([(i, sess._payload(p, encoding=encoding) if isinstance(p, dict) or p is None else p) for i, p in answers])
             if validate_repair is not None and sess.done and any(isinstance(p, dict) and p for _, p in answers):
                 rejections = self._validate_repairs(validate_repair, answers, sess.overrides, sess._core.peek_result())
                 if rejections:
@@ -1710,10 +2123,11 @@ class Plan:
         if self._backend != "json":
             raise OxideParseError('extract_jsonl() requires a plan compiled with backend="json"')
         lines: Iterable[Union[str, bytes, bytearray]]
+        eff_enc = "utf-8-sig" if encoding.lower() in ("utf-8", "utf8") else encoding
         if isinstance(source, (bytes, bytearray)):
-            lines = bytes(source).decode(encoding, errors="replace").splitlines()
+            lines = bytes(source).decode(eff_enc, errors="replace").splitlines()
         elif isinstance(source, str):
-            lines = source.splitlines()
+            lines = source.lstrip("\ufeff").splitlines()
         else:
             lines = source
 
@@ -1723,8 +2137,8 @@ class Plan:
         results: List[Any] = []
         rec_idx = 0
         for line_no, raw in enumerate(lines, 1):
-            text = bytes(raw).decode(encoding, errors="replace") if isinstance(raw, (bytes, bytearray)) else raw
-            stripped = text.strip()
+            text = bytes(raw).decode(eff_enc, errors="replace") if isinstance(raw, (bytes, bytearray)) else raw
+            stripped = text.lstrip("\ufeff").strip()
             if not stripped:
                 continue
             try:
@@ -1803,19 +2217,49 @@ class Plan:
         if self._backend != "json":
             raise OxideParseError('extract_csv() requires a plan compiled with backend="json"')
         stream: Iterable[str]
+        eff_enc = "utf-8-sig" if encoding.lower() in ("utf-8", "utf8") else encoding
         if isinstance(source, (bytes, bytearray)):
-            stream = io.StringIO(bytes(source).decode(encoding, errors="replace"), newline="")
+            stream = io.StringIO(bytes(source).decode(eff_enc, errors="replace"), newline="")
         elif isinstance(source, str):
-            stream = io.StringIO(source, newline="")
+            stream = io.StringIO(source.lstrip("\ufeff"), newline="")
         else:
             stream = source
 
-        reader = csv.DictReader(stream, fieldnames=fieldnames, delimiter=delimiter, quotechar=quotechar)
+        raw_reader = csv.reader(stream, delimiter=delimiter, quotechar=quotechar)
+        if fieldnames is not None:
+            raw_headers = list(fieldnames)
+        else:
+            header_row = next(raw_reader, None)
+            if header_row is None:
+                return ([], []) if errors == "collect" else []
+            raw_headers = header_row
+
+        headers: List[str] = []
+        seen_headers: Dict[str, int] = {}
+        for col_idx, raw_h in enumerate(raw_headers):
+            h = (raw_h.lstrip("\ufeff") if col_idx == 0 else raw_h).strip()
+            if not h:
+                h = f"col_{col_idx}"
+            if h in seen_headers:
+                n = seen_headers[h] + 1
+                while f"{h}_{n}" in seen_headers:
+                    n += 1
+                seen_headers[h] = n
+                h = f"{h}_{n}"
+            seen_headers[h] = 1
+            headers.append(h)
+
         results: List[Any] = []
         failures: List[Dict[str, Any]] = []
-        for idx, row in enumerate(reader):
+        ncols = len(headers)
+        for idx, vals in enumerate(raw_reader):
+            row_dict: Dict[str, Any] = {
+                headers[c]: (vals[c] if c < len(vals) else None) for c in range(ncols)
+            }
+            if len(vals) > ncols:
+                row_dict["_extra"] = vals[ncols:]
             try:
-                results.append(self.extract(dict(row)))
+                results.append(self.extract(row_dict))
             except Exception as exc:
                 if errors == "raise":
                     raise
@@ -1963,15 +2407,21 @@ class Plan:
                 else:
                     live.append(r)
 
-            async def one_fetch(r: Dict[str, Any]) -> Tuple[int, Any]:
-                return r["id"], await call(fetch, **r["params"])  # type: ignore[arg-type]
+            async def one_fetch(r: Dict[str, Any]) -> Tuple[str, int, Any]:
+                try:
+                    raw = await call(fetch, **r["params"])  # type: ignore[arg-type]
+                    return ("ok", r["id"], sess._payload(raw, encoding=encoding))
+                except Exception as exc:
+                    if r.get("on_error", "raise") != "raise":
+                        return ("fail", r["id"], f"{type(exc).__name__}: {exc}")
+                    raise
 
-            async def one_repair(r: Dict[str, Any]) -> List[Tuple[int, Any]]:
-                return [(r["id"], await call(repair, r))]  # type: ignore[arg-type]
+            async def one_repair(r: Dict[str, Any]) -> List[Tuple[str, int, Any]]:
+                return [("ok", r["id"], await call(repair, r))]  # type: ignore[arg-type]
 
-            async def one_batch(batch: Dict[str, Any]) -> List[Tuple[int, Any]]:
+            async def one_batch(batch: Dict[str, Any]) -> List[Tuple[str, int, Any]]:
                 mapping = (await call(repair_batch, batch)) or {}  # type: ignore[arg-type]
-                return [(f["id"], {f["key"]: mapping[f["key"]]} if f["key"] in mapping else None) for f in batch["fields"]]
+                return [("ok", f["id"], {f["key"]: mapping[f["key"]]} if f["key"] in mapping else None) for f in batch["fields"]]
 
             jobs = [one_fetch(r) for r in fetches]
             if repair_batch is not None:
@@ -1980,12 +2430,26 @@ class Plan:
                 repair_jobs = [one_repair(r) for r in live]
             results = await asyncio.gather(*jobs, *repair_jobs)
             answers: List[Tuple[int, Any]] = list(declined)
+            failures: List[Tuple[int, str]] = []
             for res in results:
                 if isinstance(res, list):
-                    answers.extend(res)
+                    for _, rid, payload in res:
+                        answers.append((rid, payload))
                 else:
-                    answers.append(res)
-            await sess.aresume(answers)
+                    tag, rid, payload = res
+                    if tag == "fail":
+                        failures.append((rid, payload))
+                    else:
+                        answers.append((rid, payload))
+            if failures:
+                sess.fail(failures)
+            if answers:
+                size = sum(
+                    len(p[0] if isinstance(p, tuple) else p)
+                    for _, p in answers
+                    if isinstance(p[0] if isinstance(p, tuple) else p, (str, bytes, bytearray))
+                )
+                await _maybe_thread(sess._core.resume, size, answers)
             if validate_repair is not None and sess.done and any(isinstance(p, dict) and p for _, p in answers):
                 rejections = self._validate_repairs(validate_repair, answers, sess.overrides, sess._core.peek_result())
                 if rejections:

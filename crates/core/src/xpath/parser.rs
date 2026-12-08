@@ -643,7 +643,19 @@ fn make_path(start: Start, steps: Vec<Step>) -> Result<Expr, String> {
     let last = steps.len().saturating_sub(1);
     for (i, s) in steps.iter().enumerate() {
         if s.is_terminal() {
-            if i != last {
+            let allow_attr_step = s.axis == Axis::Attribute
+                && i < last
+                && matches!(
+                    steps[i + 1].axis,
+                    Axis::SelfAxis
+                        | Axis::DescendantOrSelf
+                        | Axis::Parent
+                        | Axis::Ancestor
+                        | Axis::AncestorOrSelf
+                        | Axis::Following
+                        | Axis::Preceding
+                );
+            if i != last && !allow_attr_step {
                 return Err("`@attr`, `text()`, and `comment()` steps are only supported as the last step of a path".into());
             }
             if !s.preds.is_empty() {

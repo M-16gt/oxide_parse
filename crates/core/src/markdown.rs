@@ -18,9 +18,9 @@ const BLOCKS: &[&str] = &[
 enum Kind {
     Root,
     Wrap(&'static str),
-    Link(Option<String>),
+    Link { href: Option<String>, title: Option<String> },
     Heading(usize),
-    Pre,
+    Pre(Option<String>),
     Quote,
     Cell,
 }
@@ -44,8 +44,8 @@ pub struct Renderer {
     /// fallback buffer returned if `frames` is ever unexpectedly empty
     scratch: String,
     tables: Vec<Table>,
-    /// (ordered, last number)
-    lists: Vec<(bool, usize)>,
+    /// (ordered, last number, marker column width)
+    lists: Vec<(bool, usize, usize)>,
     skip: usize,
     pre: usize,
     pending_space: bool,
@@ -75,6 +75,83 @@ fn lower_tag<'b>(name: &str, buf: &'b mut [u8; 16]) -> &'b str {
 
 fn squash(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn extract_lang_from_attrs(attr: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    if let Some(lang) = attr("data-lang").or_else(|| attr("data-language")) {
+        let t = lang.trim();
+        if !t.is_empty() && t.chars().all(|c| !c.is_whitespace() && c != '`') {
+            return Some(t.to_string());
+        }
+    }
+    if let Some(cls) = attr("class") {
+        for tok in cls.split_whitespace() {
+            if let Some(rest) = tok.strip_prefix("language-").or_else(|| tok.strip_prefix("lang-")) {
+                if !rest.is_empty() && !rest.contains('`') {
+                    return Some(rest.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn max_backtick_run(s: &str) -> usize {
+    let mut best = 0usize;
+    let mut cur = 0usize;
+    for b in s.bytes() {
+        if b == b'`' {
+            cur += 1;
+            if cur > best {
+                best = cur;
+            }
+        } else {
+            cur = 0;
+        }
+    }
+    best
+}
+
+fn format_dest(href: &str) -> String {
+    if href.bytes().any(|b| b.is_ascii_whitespace() || b == b'(' || b == b')' || b == b'<' || b == b'>') {
+        let escaped = href.replace('<', "%3C").replace('>', "%3E");
+        format!("<{escaped}>")
+    } else {
+        href.to_string()
+    }
+}
+
+fn format_title_suffix(title: Option<&str>) -> String {
+    match title.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(t) => {
+            let escaped = squash(t).replace('\\', "\\\\").replace('"', "\\\"");
+            format!(" \"{escaped}\"")
+        }
+        None => String::new(),
+    }
+}
+
+fn escape_unbalanced_brackets(s: &str) -> String {
+    let mut depth = 0i32;
+    let mut balanced = true;
+    for c in s.chars() {
+        match c {
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth < 0 {
+                    balanced = false;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    if balanced && depth == 0 {
+        s.to_string()
+    } else {
+        s.replace('[', "\\[").replace(']', "\\]")
+    }
 }
 
 impl Renderer {
@@ -197,19 +274,31 @@ impl Renderer {
                 } else {
                     0
                 };
-                self.lists.push((n == "ol", start));
+                self.lists.push((n == "ol", start, if n == "ol" { 3 } else { 2 }));
             }
             "li" => {
                 self.marker = false;
                 self.ensure_break(1);
                 self.pending_space = false;
-                let indent = "  ".repeat(self.lists.len().saturating_sub(1));
+                let indent_len: usize = self
+                    .lists
+                    .iter()
+                    .take(self.lists.len().saturating_sub(1))
+                    .map(|&(_, _, w)| w)
+                    .sum();
+                let indent = " ".repeat(indent_len);
                 let mark = match self.lists.last_mut() {
-                    Some((true, k)) => {
+                    Some((true, k, w)) => {
                         *k += 1;
-                        format!("{k}. ")
+                        let m = format!("{k}. ");
+                        *w = m.len();
+                        m
                     }
-                    _ => "- ".to_string(),
+                    Some((false, _, w)) => {
+                        *w = 2;
+                        "- ".to_string()
+                    }
+                    None => "- ".to_string(),
                 };
                 self.put(&indent);
                 self.put(&mark);
@@ -224,7 +313,15 @@ impl Renderer {
                 self.ensure_break(2);
                 self.pending_space = false;
                 self.pre += 1;
-                self.frames.push(Frame { kind: Kind::Pre, buf: String::new() });
+                let lang = extract_lang_from_attrs(attr);
+                self.frames.push(Frame { kind: Kind::Pre(lang), buf: String::new() });
+            }
+            "code" if self.pre > 0 => {
+                if let Some(Frame { kind: Kind::Pre(lang), .. }) = self.frames.last_mut() {
+                    if lang.is_none() {
+                        *lang = extract_lang_from_attrs(attr);
+                    }
+                }
             }
             "code" if self.pre == 0 => {
                 self.flush_space();
@@ -244,13 +341,18 @@ impl Renderer {
             }
             "a" => {
                 self.flush_space();
-                self.frames.push(Frame { kind: Kind::Link(attr("href")), buf: String::new() });
+                self.frames.push(Frame {
+                    kind: Kind::Link { href: attr("href"), title: attr("title") },
+                    buf: String::new(),
+                });
             }
             "img" => {
-                if let Some(src) = attr("src").filter(|s| !s.is_empty()) {
+                if let Some(src) = attr("src").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
                     self.flush_space();
                     let alt = squash(&attr("alt").unwrap_or_default()).replace('[', "(").replace(']', ")");
-                    self.put(&format!("![{alt}]({src})"));
+                    let dest = format_dest(&src);
+                    let title = format_title_suffix(attr("title").as_deref());
+                    self.put(&format!("![{alt}]({dest}{title})"));
                 }
             }
             "table" => {
@@ -290,6 +392,45 @@ impl Renderer {
         let inner = f.buf.trim();
         if !inner.is_empty() {
             self.put(&format!("{mark}{inner}{mark}"));
+        }
+    }
+
+    fn close_code_span(&mut self) {
+        if !matches!(self.frames.last().map(|f| &f.kind), Some(Kind::Wrap("`"))) {
+            return;
+        }
+        let Some(f) = self.frames.pop() else { return };
+        let inner = f.buf.trim();
+        if inner.is_empty() {
+            return;
+        }
+        if !inner.contains('`') {
+            self.put(&format!("`{inner}`"));
+            return;
+        }
+        // Shortest backtick run not occurring with exact length inside `inner` (CommonMark §6.1).
+        let mut run_lens: Vec<usize> = Vec::new();
+        let mut cur = 0usize;
+        for b in inner.bytes() {
+            if b == b'`' {
+                cur += 1;
+            } else if cur > 0 {
+                run_lens.push(cur);
+                cur = 0;
+            }
+        }
+        if cur > 0 {
+            run_lens.push(cur);
+        }
+        let mut k = 1usize;
+        while run_lens.contains(&k) {
+            k += 1;
+        }
+        let fence = "`".repeat(k);
+        if inner.starts_with('`') || inner.ends_with('`') {
+            self.put(&format!("{fence} {inner} {fence}"));
+        } else {
+            self.put(&format!("{fence}{inner}{fence}"));
         }
     }
 
@@ -347,31 +488,48 @@ impl Renderer {
             }
             "pre" => {
                 self.pre = self.pre.saturating_sub(1);
-                if matches!(self.frames.last().map(|f| &f.kind), Some(Kind::Pre)) {
+                if matches!(self.frames.last().map(|f| &f.kind), Some(Kind::Pre(_))) {
                     let Some(f) = self.frames.pop() else { return };
+                    let lang = match f.kind {
+                        Kind::Pre(l) => l.unwrap_or_default(),
+                        _ => String::new(),
+                    };
                     let code = f.buf.trim_end_matches('\n').to_string();
+                    let ticks = max_backtick_run(&code);
+                    let fence = "`".repeat(ticks.max(2) + 1);
                     self.marker = false;
                     self.ensure_break(2);
-                    self.put(&format!("```\n{code}\n```"));
+                    self.put(&format!("{fence}{lang}\n{code}\n{fence}"));
                     self.pending_space = false;
                     self.ensure_break(2);
                 }
             }
-            "code" => self.close_wrap("`"),
+            "code" => {
+                if self.pre == 0 {
+                    self.close_code_span();
+                }
+            }
             "strong" | "b" => self.close_wrap("**"),
             "em" | "i" => self.close_wrap("*"),
             "del" | "s" | "strike" => self.close_wrap("~~"),
             "a" => {
-                if matches!(self.frames.last().map(|f| &f.kind), Some(Kind::Link(_))) {
+                if matches!(self.frames.last().map(|f| &f.kind), Some(Kind::Link { .. })) {
                     let Some(f) = self.frames.pop() else { return };
-                    let inner = f.buf.trim().to_string();
-                    let href = match f.kind {
-                        Kind::Link(h) => h.map(|h| h.trim().to_string()).filter(|h| !h.is_empty()),
-                        _ => None,
+                    let inner = escape_unbalanced_brackets(f.buf.trim());
+                    let (href, title) = match f.kind {
+                        Kind::Link { href, title } => (
+                            href.map(|h| h.trim().to_string()).filter(|h| !h.is_empty()),
+                            title,
+                        ),
+                        _ => (None, None),
                     };
                     if !inner.is_empty() {
                         match href {
-                            Some(h) => self.put(&format!("[{inner}]({h})")),
+                            Some(h) => {
+                                let dest = format_dest(&h);
+                                let ts = format_title_suffix(title.as_deref());
+                                self.put(&format!("[{inner}]({dest}{ts})"));
+                            }
                             None => self.put(&inner),
                         }
                     }
@@ -468,12 +626,17 @@ fn render_table(t: &Table) -> String {
 /// Trim line ends and squeeze runs of blank lines (code fences are left alone).
 fn tidy(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
-    let mut in_fence = false;
+    let mut fence_len = 0usize;
     let mut blank = 0usize;
     for line in raw.split('\n') {
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
+        let trimmed = line.trim_start();
+        let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
+        if fence_len == 0 && ticks >= 3 {
+            fence_len = ticks;
+        } else if fence_len > 0 && ticks >= fence_len && trimmed[ticks..].trim().is_empty() {
+            fence_len = 0;
         }
+        let in_fence = fence_len > 0;
         let l = if in_fence { line } else { line.trim_end() };
         if !in_fence && l.is_empty() {
             blank += 1;

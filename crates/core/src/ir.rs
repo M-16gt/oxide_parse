@@ -36,6 +36,34 @@ pub enum Expr {
     Lit(serde_json::Value),
 }
 
+/// Specification for `parse_html`: plain schema or schema + fragment context.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ParseHtmlSpec {
+    Full {
+        schema: Box<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fragment: Option<String>,
+    },
+    Plain(Box<Expr>),
+}
+
+impl ParseHtmlSpec {
+    pub fn schema(&self) -> &Expr {
+        match self {
+            ParseHtmlSpec::Plain(s) => s,
+            ParseHtmlSpec::Full { schema, .. } => schema,
+        }
+    }
+
+    pub fn fragment(&self) -> Option<&str> {
+        match self {
+            ParseHtmlSpec::Plain(_) => None,
+            ParseHtmlSpec::Full { fragment, .. } => fragment.as_deref(),
+        }
+    }
+}
+
 /// One pipeline step. Operations that take an `Expr` evaluate it either per item
 /// (`map`, `flat_map`, `filter`) or against the pipeline's *context* (`default`, `eq`, `and`, `if`, `follow`, ...).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -246,7 +274,7 @@ pub enum Op {
     /// Parse a string as JSON; `key`/`at`/`map` then navigate the result (`__NEXT_DATA__`, JSON-LD).
     ParseJson,
     /// Parse an HTML string fragment (e.g., inside JSON or `iframe[srcdoc]`) with a sub-schema.
-    ParseHtml(Box<Expr>),
+    ParseHtml(ParseHtmlSpec),
     /// Parse an HTTP `Link` header string (RFC 8288): return URL for `rel` or `{rel: url}` map when `rel` is `None`.
     LinkHeader {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -273,6 +301,8 @@ pub enum Op {
         schema: Box<Expr>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         format: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_error: Option<String>,
     },
     /// Collect `items` across a chain of pages linked by `next` requests (`fetch(**next)`), stopping on `null` / empty /
     /// cycle, or once `max_pages` (initial page included) or `max_items` is reached.
@@ -289,6 +319,8 @@ pub enum Op {
         unique_by: Option<Box<Expr>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         keep: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_error: Option<String>,
     },
 }
 

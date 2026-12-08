@@ -26,6 +26,24 @@ pub(crate) enum JsonSeg {
     At(usize),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FetchOnError {
+    Raise,
+    Null,
+    Stop,
+}
+
+impl FetchOnError {
+    #[inline]
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            FetchOnError::Raise => "raise",
+            FetchOnError::Null => "null",
+            FetchOnError::Stop => "stop",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum COp {
     Select(usize),
@@ -100,7 +118,10 @@ pub(crate) enum COp {
     /// the selected leaf (the parsed text is cached per run, see `Eval::json_doc`)
     JsonPath(Vec<JsonSeg>),
     /// Parse an HTML string fragment with a standalone compiled plan (`format="auto"`).
-    ParseHtml(usize),
+    ParseHtml {
+        eng: usize,
+        fragment: Option<String>,
+    },
     /// Parse an HTTP `Link` header string (RFC 8288).
     LinkHeader(Option<String>),
     Eq(CExpr),
@@ -119,12 +140,14 @@ pub(crate) enum COp {
         /// operations that followed `follow(...)` in the pipeline: they moved into the sub-schema, but when no
         /// request is made (`request` is null) they still have to run, on `null` (`.default("-")`, `.required()`)
         on_null: Vec<COp>,
+        on_error: FetchOnError,
     },
     FollowForeign {
         request: CExpr,
         meta: CExpr,
         foreign: usize,
         on_null: Vec<COp>,
+        on_error: FetchOnError,
     },
     Paginate {
         pager: usize,
@@ -146,6 +169,7 @@ pub(crate) struct PaginateSpec {
     pub(crate) unique_by: Option<CExpr>,
     pub(crate) keep_last: bool,
     pub(crate) post: Vec<COp>,
+    pub(crate) on_error: FetchOnError,
 }
 
 /// A compiled, immutable, thread-safe extraction plan. `S` is the backend's selector type.
@@ -312,7 +336,9 @@ impl<S> Plan<S> {
             COp::Run(_) => "run".into(),
             COp::ParseJson => "parse_json".into(),
             COp::JsonPath(segs) => format!("json_path({} steps)", segs.len()),
-            COp::ParseHtml(i) => format!("parse_html(backend={})", self.html_subs[*i].backend()),
+            COp::ParseHtml { eng, fragment } => {
+                format!("parse_html(backend={}, fragment={fragment:?})", self.html_subs[*eng].backend())
+            }
             COp::LinkHeader(rel) => format!("link_header({rel:?})"),
             COp::Text => "text".into(),
             COp::Markdown { without } => format!("markdown(without={without:?})"),
@@ -455,8 +481,8 @@ fn has_subqueries_or_adaptive(e: &Expr) -> bool {
             | Op::StartsWith(b)
             | Op::EndsWith(b)
             | Op::And(b)
-            | Op::Or(b)
-            | Op::ParseHtml(b) => has_subqueries_or_adaptive(b),
+            | Op::Or(b) => has_subqueries_or_adaptive(b),
+            Op::ParseHtml(spec) => has_subqueries_or_adaptive(spec.schema()),
             Op::MapOpts { body, .. } => has_subqueries_or_adaptive(body),
             Op::ResolveUrl { base: Some(b), .. } => has_subqueries_or_adaptive(b),
             Op::Coalesce(es) => es.iter().any(has_subqueries_or_adaptive),
@@ -625,14 +651,19 @@ impl<D: Dom> Compiler<D> {
             }
             Op::NonEmpty => COp::NonEmpty,
             Op::ParseJson => COp::ParseJson,
-            Op::ParseHtml(sub) => {
+            Op::ParseHtml(spec) => {
+                let sub = spec.schema();
                 if has_subqueries_or_adaptive(sub) {
                     return Err(self.err("parse_html: sub-schema cannot contain follow, paginate, or adaptive"));
                 }
-                let eng = crate::engine::compile(sub, "auto")
+                let fragment = spec.fragment().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                let eng = crate::engine::compile(sub, if fragment.is_some() { "html" } else { "auto" })
                     .map_err(|e| self.err(format!("parse_html: {e}")))?;
                 self.html_subs.push(Arc::from(eng));
-                COp::ParseHtml(self.html_subs.len() - 1)
+                COp::ParseHtml {
+                    eng: self.html_subs.len() - 1,
+                    fragment,
+                }
             }
             Op::LinkHeader { rel } => COp::LinkHeader(rel.clone()),
             Op::Text => COp::Text,
@@ -760,12 +791,19 @@ impl<D: Dom> Compiler<D> {
             Op::If { cond, then, otherwise } => {
                 COp::If(self.nested("if.cond", cond)?, self.nested("if.then", then)?, self.nested("if.otherwise", otherwise)?)
             }
-            Op::Follow { request, meta, schema, format } => {
+            Op::Follow { request, meta, schema, format, on_error } => {
                 if let Some(fmt) = format.as_deref() {
                     if fmt != "html" && fmt != "json" && fmt != "xml" {
                         return Err(self.err(format!("follow: format must be \"html\", \"json\", or \"xml\", got {fmt:?}")));
                     }
                 }
+                let fetch_on_error = match on_error.as_deref() {
+                    None | Some("raise") => FetchOnError::Raise,
+                    Some("null") => FetchOnError::Null,
+                    Some(other) => {
+                        return Err(self.err(format!("follow: on_error must be \"raise\" or \"null\", got {other:?}")))
+                    }
+                };
                 let request = self.nested("follow.request", request)?;
                 let meta = match meta {
                     Some(m) => self.nested("follow.meta", m)?,
@@ -789,14 +827,21 @@ impl<D: Dom> Compiler<D> {
                         meta,
                         foreign: self.foreign_specs.len() - 1,
                         on_null: Vec::new(),
+                        on_error: fetch_on_error,
                     }
                 } else {
                     let schema = self.nested("follow.schema", schema)?;
                     self.subs.push(schema);
-                    COp::Follow { request, meta, sub: self.subs.len() - 1, on_null: Vec::new() }
+                    COp::Follow {
+                        request,
+                        meta,
+                        sub: self.subs.len() - 1,
+                        on_null: Vec::new(),
+                        on_error: fetch_on_error,
+                    }
                 }
             }
-            Op::Paginate { items, next, meta, max_pages, max_items, unique_by, keep } => {
+            Op::Paginate { items, next, meta, max_pages, max_items, unique_by, keep, on_error } => {
                 if *max_pages == Some(0) {
                     return Err(self.err("paginate: `max_pages` must be >= 1"));
                 }
@@ -808,6 +853,16 @@ impl<D: Dom> Compiler<D> {
                     Some("last") => true,
                     Some(other) => {
                         return Err(self.err(format!("paginate: keep must be \"first\" or \"last\", got {other:?}")))
+                    }
+                };
+                let fetch_on_error = match on_error.as_deref() {
+                    None | Some("raise") => FetchOnError::Raise,
+                    Some("stop") => FetchOnError::Stop,
+                    Some("null") => FetchOnError::Null,
+                    Some(other) => {
+                        return Err(self.err(format!(
+                            "paginate: on_error must be \"raise\", \"stop\", or \"null\", got {other:?}"
+                        )))
                     }
                 };
                 let items = self.nested("paginate.items", items)?;
@@ -829,6 +884,7 @@ impl<D: Dom> Compiler<D> {
                     unique_by,
                     keep_last,
                     post: Vec::new(),
+                    on_error: fetch_on_error,
                 });
                 COp::Paginate { pager: self.pagers.len() - 1 }
             }

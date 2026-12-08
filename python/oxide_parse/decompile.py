@@ -21,7 +21,7 @@ _UNIT_OPS = {
     "text", "own_texts", "doctype", "main_content", "html", "inner_html", "parent", "children", "root", "index", "first", "last", "count", "exists",
     "required", "non_empty", "strip", "lower", "upper", "int", "float", "bool", "parse_json", "not",
 }
-_EXPR_ARG = {"map", "flat_map", "filter", "default", "eq", "ne", "contains", "starts_with", "ends_with", "and", "or", "parse_html"}
+_EXPR_ARG = {"map", "flat_map", "filter", "default", "eq", "ne", "contains", "starts_with", "ends_with", "and", "or"}
 
 
 def expr_to_code(e: dict, lvl: int = 0) -> str:
@@ -186,12 +186,21 @@ def _op(o: Any, lvl: int) -> str:
     if name == "link_header":
         rel = arg.get("rel")
         return ".link_header()" if rel == "next" else f".link_header({rel!r})"
+    if name == "parse_html":
+        if isinstance(arg, dict) and "schema" in arg:
+            parts = [expr_to_code(arg["schema"], lvl)]
+            if arg.get("fragment") is not None:
+                parts.append(f"fragment={arg['fragment']!r}")
+            return ".parse_html(" + ", ".join(parts) + ")"
+        return f".parse_html({expr_to_code(arg, lvl)})"
     if name == "follow":
         parts = [f"request={expr_to_code(arg['request'], lvl)}", f"schema={expr_to_code(arg['schema'], lvl)}"]
         if arg.get("meta") is not None:
             parts.append(f"meta={expr_to_code(arg['meta'], lvl)}")
         if arg.get("format") is not None:
             parts.append(f"format={arg['format']!r}")
+        if arg.get("on_error") is not None and arg.get("on_error") != "raise":
+            parts.append(f"on_error={arg['on_error']!r}")
         return ".follow(" + ", ".join(parts) + ")"
     if name == "paginate":
         parts = [f"items={expr_to_code(arg['items'], lvl)}", f"next={expr_to_code(arg['next'], lvl)}"]
@@ -205,6 +214,8 @@ def _op(o: Any, lvl: int) -> str:
             parts.append(f"unique_by={expr_to_code(arg['unique_by'], lvl)}")
         if arg.get("keep") is not None and arg.get("keep") != "first":
             parts.append(f"keep={arg['keep']!r}")
+        if arg.get("on_error") is not None and arg.get("on_error") != "raise":
+            parts.append(f"on_error={arg['on_error']!r}")
         return ".paginate(" + ", ".join(parts) + ")"
     raise ValueError(f"unknown op {name!r}")
 

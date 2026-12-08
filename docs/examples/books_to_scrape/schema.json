@@ -1,0 +1,176 @@
+{
+  "object": {
+    "category": {
+      "pipe": [
+        {
+          "css": ".page-header h1"
+        },
+        "text",
+        "strip"
+      ]
+    },
+    "books": {
+      "pipe": [
+        {
+          "paginate": {
+            "items": {
+              "pipe": [
+                {
+                  "css": ".product_pod"
+                },
+                {
+                  "map_opts": {
+                    "body": {
+                      "object": {
+                        "title": {
+                          "pipe": [
+                            {
+                              "css": "h3 a"
+                            },
+                            {
+                              "attr": "title"
+                            }
+                          ]
+                        },
+                        "price": {
+                          "pipe": [
+                            {
+                              "css": ".price_color"
+                            },
+                            "text",
+                            {
+                              "price": {}
+                            },
+                            "required"
+                          ]
+                        },
+                        "in_stock": {
+                          "pipe": [
+                            {
+                              "css": ".instock"
+                            },
+                            "text",
+                            "strip",
+                            {
+                              "contains": {
+                                "lit": "In stock"
+                              }
+                            }
+                          ]
+                        },
+                        "rating": {
+                          "pipe": [
+                            {
+                              "css": ".star-rating"
+                            },
+                            {
+                              "attr": "class"
+                            },
+                            {
+                              "split": " "
+                            },
+                            {
+                              "at": 1
+                            }
+                          ]
+                        },
+                        "url": {
+                          "pipe": [
+                            {
+                              "css": "h3 a"
+                            },
+                            {
+                              "attr": "href"
+                            },
+                            {
+                              "resolve_url": {}
+                            }
+                          ]
+                        },
+                        "details": {
+                          "pipe": [
+                            {
+                              "follow": {
+                                "request": {
+                                  "pipe": [
+                                    {
+                                      "css": "h3 a"
+                                    },
+                                    {
+                                      "attr": "href"
+                                    },
+                                    {
+                                      "resolve_url": {}
+                                    }
+                                  ]
+                                },
+                                "schema": {
+                                  "object": {
+                                    "upc": {
+                                      "pipe": [
+                                        {
+                                          "xpath": ".//*[self::th or self::dt or self::td or self::label or self::strong or self::b or self::span or self::div][starts-with(normalize-space(.), 'UPC') and string-length(normalize-space(.)) <= string-length('UPC') + 3]/following-sibling::*[1]"
+                                        },
+                                        "text",
+                                        "strip"
+                                      ]
+                                    },
+                                    "description": {
+                                      "pipe": [
+                                        {
+                                          "css": "#product_description + p"
+                                        },
+                                        "text",
+                                        "strip"
+                                      ]
+                                    },
+                                    "stock": {
+                                      "pipe": [
+                                        {
+                                          "xpath": ".//*[self::th or self::dt or self::td or self::label or self::strong or self::b or self::span or self::div][starts-with(normalize-space(.), 'Availability') and string-length(normalize-space(.)) <= string-length('Availability') + 3]/following-sibling::*[1]"
+                                        },
+                                        "text",
+                                        {
+                                          "regex": {
+                                            "pattern": "(\\d+)\\s+available",
+                                            "group": 1
+                                          }
+                                        },
+                                        "int"
+                                      ]
+                                    }
+                                  }
+                                },
+                                "on_error": "null"
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    },
+                    "on_error": "skip"
+                  }
+                }
+              ]
+            },
+            "next": {
+              "pipe": [
+                {
+                  "css": "li.next a"
+                },
+                {
+                  "attr": "href"
+                },
+                {
+                  "resolve_url": {}
+                }
+              ]
+            },
+            "max_pages": 2,
+            "on_error": "stop"
+          }
+        }
+      ]
+    }
+  }
+}

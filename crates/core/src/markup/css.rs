@@ -147,10 +147,13 @@ enum Pseudo {
     Scope,
     Nth(i32, i32),
     NthLastChild(i32, i32),
+    NthOf(i32, i32, Vec<Complex>),
+    NthLastOf(i32, i32, Vec<Complex>),
     NthOfType(i32, i32),
     NthLastOfType(i32, i32),
     Not(Vec<Complex>),
     Is(Vec<Complex>),
+    Never,
     /// `:has(> a, b + c, ...)` or `:haschild(...)`
     Has(Vec<Rel>),
     /// `:contains("text")` (case-sensitive substring of the element's text)
@@ -172,6 +175,13 @@ enum Pseudo {
     Checked,
     Disabled,
     Enabled,
+    Required,
+    Optional,
+    ReadOnly,
+    ReadWrite,
+    PlaceholderShown,
+    DefaultPseudo,
+    Indeterminate,
 }
 
 /// A relative selector of `:has`, left to right: how the first compound relates to the anchor, then the chain.
@@ -525,6 +535,109 @@ impl<'s> P<'s> {
         })
     }
 
+    fn parse_nth_or_of(&mut self, name: &str) -> Result<(i32, i32, Option<Vec<Complex>>), String> {
+        if !self.eat(b'(') {
+            return self.err("expected '('");
+        }
+        let raw = self.paren_arg_raw()?;
+        // Look for top-level whitespace + `of` + whitespace outside nested parens/brackets/quotes.
+        let bytes = raw.as_bytes();
+        let mut pdepth = 0usize;
+        let mut bdepth = 0usize;
+        let mut quote: Option<u8> = None;
+        let mut split_at: Option<usize> = None;
+        let mut idx = 0usize;
+        while idx < bytes.len() {
+            let c = bytes[idx];
+            if c == b'\\' && idx + 1 < bytes.len() {
+                idx += 2;
+                continue;
+            }
+            if let Some(q) = quote {
+                if c == q {
+                    quote = None;
+                }
+                idx += 1;
+                continue;
+            }
+            if c == b'"' || c == b'\'' {
+                quote = Some(c);
+                idx += 1;
+                continue;
+            }
+            match c {
+                b'(' => pdepth += 1,
+                b')' => pdepth = pdepth.saturating_sub(1),
+                b'[' => bdepth += 1,
+                b']' => bdepth = bdepth.saturating_sub(1),
+                _ if pdepth == 0 && bdepth == 0 && c.is_ascii_whitespace() => {
+                    let mut k = idx + 1;
+                    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if k + 3 <= bytes.len()
+                        && (bytes[k] == b'o' || bytes[k] == b'O')
+                        && (bytes[k + 1] == b'f' || bytes[k + 1] == b'F')
+                        && bytes[k + 2].is_ascii_whitespace()
+                    {
+                        split_at = Some(idx);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            idx += 1;
+        }
+        if let Some(sp) = split_at {
+            let nth_part = &raw[..sp];
+            let (a, b) = parse_nth(nth_part).ok_or_else(|| format!("bad :{name} argument {raw:?}"))?;
+            let after_ws = raw[sp..].trim_start();
+            let sel_part = after_ws[2..].trim();
+            if sel_part.is_empty() {
+                return Err(format!("bad :{name} argument {raw:?}: expected selector list after 'of'"));
+            }
+            self.depth += 1;
+            if self.depth > MAX_NEST {
+                return Err(format!(":{name}(...) is nested too deeply"));
+            }
+            let list = parse_complex_list_strict(sel_part, self.depth)?;
+            self.depth -= 1;
+            Ok((a, b, Some(list)))
+        } else {
+            let (a, b) = parse_nth(&raw).ok_or_else(|| format!("bad :{name} argument {raw:?}"))?;
+            Ok((a, b, None))
+        }
+    }
+
+    fn forgiving_selector_list_arg(&mut self, name: &str) -> Result<Vec<Complex>, String> {
+        if !self.eat(b'(') {
+            return self.err("expected '('");
+        }
+        let raw = self.paren_arg_raw()?;
+        self.depth += 1;
+        if self.depth > MAX_NEST {
+            return Err(format!(":{name}(...) is nested too deeply"));
+        }
+        let branches = split_top_level_commas(&raw);
+        let mut list = Vec::new();
+        for branch in branches {
+            let t = branch.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let mut sub = P { b: t.as_bytes(), s: t, i: 0, depth: self.depth };
+            sub.skip_ws();
+            if let Ok(cx) = sub.complex(false) {
+                sub.skip_ws();
+                if sub.eof() {
+                    list.push(cx);
+                }
+            }
+        }
+        self.depth -= 1;
+        Ok(list)
+    }
+
     fn parse_nth_arg(&mut self, name: &str) -> Result<(i32, i32), String> {
         if !self.eat(b'(') {
             return self.err("expected '('");
@@ -587,20 +700,27 @@ impl<'s> P<'s> {
             "checked" => Pseudo::Checked,
             "disabled" => Pseudo::Disabled,
             "enabled" => Pseudo::Enabled,
+            "required" => Pseudo::Required,
+            "optional" => Pseudo::Optional,
+            "read-only" => Pseudo::ReadOnly,
+            "read-write" => Pseudo::ReadWrite,
+            "placeholder-shown" => Pseudo::PlaceholderShown,
+            "default" => Pseudo::DefaultPseudo,
+            "indeterminate" => Pseudo::Indeterminate,
             "input" => Pseudo::Input,
             "header" => Pseudo::Header,
             "button" => Pseudo::Button,
             "text" => Pseudo::TextInput,
             "selected" => Pseudo::Selected,
             "lang" => Pseudo::Lang(self.text_or_ident_arg()?.to_ascii_lowercase()),
-            "nth-child" => {
-                let (a, b) = self.parse_nth_arg("nth-child")?;
-                Pseudo::Nth(a, b)
-            }
-            "nth-last-child" => {
-                let (a, b) = self.parse_nth_arg("nth-last-child")?;
-                Pseudo::NthLastChild(a, b)
-            }
+            "nth-child" => match self.parse_nth_or_of("nth-child")? {
+                (a, b, Some(list)) => Pseudo::NthOf(a, b, list),
+                (a, b, None) => Pseudo::Nth(a, b),
+            },
+            "nth-last-child" => match self.parse_nth_or_of("nth-last-child")? {
+                (a, b, Some(list)) => Pseudo::NthLastOf(a, b, list),
+                (a, b, None) => Pseudo::NthLastChild(a, b),
+            },
             "nth-of-type" => {
                 let (a, b) = self.parse_nth_arg("nth-of-type")?;
                 Pseudo::NthOfType(a, b)
@@ -610,7 +730,14 @@ impl<'s> P<'s> {
                 Pseudo::NthLastOfType(a, b)
             }
             "not" => Pseudo::Not(self.selector_list_arg("not")?),
-            "is" | "where" => Pseudo::Is(self.selector_list_arg(&name)?),
+            "is" | "where" => {
+                let list = self.forgiving_selector_list_arg(&name)?;
+                if list.is_empty() {
+                    Pseudo::Never
+                } else {
+                    Pseudo::Is(list)
+                }
+            }
             "has" | "haschild" => {
                 let default_lead = if name == "haschild" { Comb::Child } else { Comb::Descendant };
                 if !self.eat(b'(') {
@@ -814,6 +941,67 @@ impl<'s> P<'s> {
         }
         Ok(Complex { parts })
     }
+}
+
+fn split_top_level_commas(raw: &str) -> Vec<&str> {
+    let b = raw.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut pdepth = 0usize;
+    let mut bdepth = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'\\' && i + 1 < b.len() {
+            i += 2;
+            continue;
+        }
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'"' || c == b'\'' {
+            quote = Some(c);
+            i += 1;
+            continue;
+        }
+        match c {
+            b'(' => pdepth += 1,
+            b')' => pdepth = pdepth.saturating_sub(1),
+            b'[' => bdepth += 1,
+            b']' => bdepth = bdepth.saturating_sub(1),
+            b',' if pdepth == 0 && bdepth == 0 => {
+                out.push(&raw[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push(&raw[start..]);
+    out
+}
+
+fn parse_complex_list_strict(src: &str, depth: usize) -> Result<Vec<Complex>, String> {
+    let mut p = P { b: src.as_bytes(), s: src, i: 0, depth };
+    let mut list = Vec::new();
+    loop {
+        p.skip_ws();
+        list.push(p.complex(false)?);
+        p.skip_ws();
+        if p.eat(b',') {
+            continue;
+        }
+        if p.eof() {
+            break;
+        }
+        return p.err("unexpected character");
+    }
+    Ok(list)
 }
 
 /// `an+b`, `odd`, `even`, `n`, `3`
@@ -1163,7 +1351,12 @@ fn compound_requires_attrs(c: &Compound) -> bool {
         || c.pseudos.iter().any(|p| {
             matches!(
                 p,
-                Pseudo::AnyLink | Pseudo::Link | Pseudo::Selected | Pseudo::Checked
+                Pseudo::AnyLink
+                    | Pseudo::Link
+                    | Pseudo::Selected
+                    | Pseudo::Checked
+                    | Pseudo::Required
+                    | Pseudo::PlaceholderShown
             )
         })
 }
@@ -1244,6 +1437,8 @@ fn compound_stream_unsupported(c: &Compound) -> Option<&'static str> {
             | Pseudo::LastOfType
             | Pseudo::OnlyChild
             | Pseudo::OnlyOfType
+            | Pseudo::NthOf(..)
+            | Pseudo::NthLastOf(..)
             | Pseudo::NthLastChild(..)
             | Pseudo::NthLastOfType(..)
             | Pseudo::Empty
@@ -1275,7 +1470,9 @@ fn complex_uses_type_index(c: &Complex) -> bool {
 fn compound_uses_type_index(c: &Compound) -> bool {
     c.pseudos.iter().any(|p| match p {
         Pseudo::FirstOfType | Pseudo::NthOfType(..) => true,
-        Pseudo::Not(list) | Pseudo::Is(list) => list.iter().any(complex_uses_type_index),
+        Pseudo::Not(list) | Pseudo::Is(list) | Pseudo::NthOf(_, _, list) | Pseudo::NthLastOf(_, _, list) => {
+            list.iter().any(complex_uses_type_index)
+        }
         Pseudo::Has(rels) => rels.iter().any(|r| r.compounds.iter().any(compound_uses_type_index)),
         _ => false,
     })
@@ -1287,8 +1484,10 @@ fn complex_uses_disabled(c: &Complex) -> bool {
 
 fn compound_uses_disabled(c: &Compound) -> bool {
     c.pseudos.iter().any(|p| match p {
-        Pseudo::Disabled | Pseudo::Enabled => true,
-        Pseudo::Not(list) | Pseudo::Is(list) => list.iter().any(complex_uses_disabled),
+        Pseudo::Disabled | Pseudo::Enabled | Pseudo::ReadOnly | Pseudo::ReadWrite => true,
+        Pseudo::Not(list) | Pseudo::Is(list) | Pseudo::NthOf(_, _, list) | Pseudo::NthLastOf(_, _, list) => {
+            list.iter().any(complex_uses_disabled)
+        }
         Pseudo::Has(rels) => rels.iter().any(|r| r.compounds.iter().any(compound_uses_disabled)),
         _ => false,
     })
@@ -1508,6 +1707,104 @@ fn is_checked_elem<E: ElemView>(e: &E) -> bool {
     }
 }
 
+fn is_requireable<E: ElemView>(e: &E) -> bool {
+    let n = e.name();
+    if n.eq_ignore_ascii_case("select") || n.eq_ignore_ascii_case("textarea") {
+        return true;
+    }
+    if n.eq_ignore_ascii_case("input") {
+        let non_req = e.attr("type").map_or(false, |t| {
+            matches!(
+                t.trim().to_ascii_lowercase().as_str(),
+                "hidden" | "button" | "submit" | "reset" | "image"
+            )
+        });
+        return !non_req;
+    }
+    false
+}
+
+fn is_read_write<E: ElemView>(e: &E) -> bool {
+    let n = e.name();
+    if n.eq_ignore_ascii_case("textarea") {
+        return !e.has_attr("readonly") && elem_disabled(e) != Some(true);
+    }
+    if n.eq_ignore_ascii_case("input") {
+        let non_editable = e.attr("type").map_or(false, |t| {
+            matches!(
+                t.trim().to_ascii_lowercase().as_str(),
+                "hidden" | "range" | "color" | "checkbox" | "radio" | "file" | "submit" | "image" | "reset" | "button"
+            )
+        });
+        return !non_editable && !e.has_attr("readonly") && elem_disabled(e) != Some(true);
+    }
+    e.attr("contenteditable").map_or(false, |v| {
+        let lv = v.trim().to_ascii_lowercase();
+        lv.is_empty() || lv == "true" || lv == "plaintext-only"
+    })
+}
+
+fn is_placeholder_shown<E: ElemView>(e: &E) -> bool {
+    let n = e.name();
+    let Some(ph) = e.attr("placeholder") else { return false };
+    if ph.is_empty() {
+        return false;
+    }
+    if n.eq_ignore_ascii_case("input") {
+        return e.attr("value").map_or(true, |v| v.is_empty());
+    }
+    if n.eq_ignore_ascii_case("textarea") {
+        return e.full_text().is_empty();
+    }
+    false
+}
+
+fn is_default_elem<E: ElemView>(e: &E) -> bool {
+    let n = e.name();
+    if n.eq_ignore_ascii_case("button") {
+        return e.attr("type").map_or(true, |t| t.trim().eq_ignore_ascii_case("submit"));
+    }
+    if n.eq_ignore_ascii_case("input") {
+        return e.attr("type").map_or(false, |t| {
+            let lt = t.trim().to_ascii_lowercase();
+            lt == "submit"
+                || lt == "image"
+                || ((lt == "checkbox" || lt == "radio") && e.has_attr("checked"))
+        });
+    }
+    if n.eq_ignore_ascii_case("option") {
+        return e.has_attr("selected");
+    }
+    false
+}
+
+fn is_indeterminate_elem<E: ElemView>(e: &E) -> bool {
+    let n = e.name();
+    if n.eq_ignore_ascii_case("input") {
+        return e.has_attr("indeterminate")
+            && e.attr("type").map_or(false, |t| t.trim().eq_ignore_ascii_case("checkbox"));
+    }
+    if n.eq_ignore_ascii_case("progress") {
+        return !e.has_attr("value");
+    }
+    false
+}
+
+fn nth_of_list_matches<E: ElemView>(a: i32, b: i32, list: &[Complex], e: &E, from_end: bool) -> bool {
+    if e.parent().is_none() || !list.iter().any(|cx| match_complex(cx, 0, e)) {
+        return false;
+    }
+    let mut idx = 1usize;
+    let mut cur = if from_end { e.next_sibling() } else { e.prev_sibling() };
+    while let Some(sib) = cur {
+        if list.iter().any(|cx| match_complex(cx, 0, &sib)) {
+            idx += 1;
+        }
+        cur = if from_end { sib.next_sibling() } else { sib.prev_sibling() };
+    }
+    nth_matches(a, b, idx)
+}
+
 fn elem_lang_matches<E: ElemView>(e: &E, want: &str) -> bool {
     let mut cur = Some(e.clone());
     while let Some(el) = cur {
@@ -1557,10 +1854,13 @@ fn match_compound_tail<E: ElemView>(c: &Compound, e: &E) -> bool {
             Pseudo::Scope => e.is_scope(),
             Pseudo::Nth(a, b) => nth_matches(*a, *b, e.child_index()),
             Pseudo::NthLastChild(a, b) => nth_matches(*a, *b, e.child_index_from_end()),
+            Pseudo::NthOf(a, b, list) => nth_of_list_matches(*a, *b, list, e, false),
+            Pseudo::NthLastOf(a, b, list) => nth_of_list_matches(*a, *b, list, e, true),
             Pseudo::NthOfType(a, b) => nth_matches(*a, *b, e.type_index()),
             Pseudo::NthLastOfType(a, b) => nth_matches(*a, *b, e.type_index_from_end()),
             Pseudo::Not(list) => !list.iter().any(|cx| match_complex(cx, 0, e)),
             Pseudo::Is(list) => list.iter().any(|cx| match_complex(cx, 0, e)),
+            Pseudo::Never => false,
             Pseudo::Has(rels) => rels.iter().any(|r| match_has(r, e)),
             Pseudo::Contains(t) => e.contains_text(t),
             Pseudo::ContainsOwn(t) => e.own_text().contains(t.as_str()),
@@ -1599,6 +1899,13 @@ fn match_compound_tail<E: ElemView>(c: &Compound, e: &E) -> bool {
             Pseudo::Checked => is_checked_elem(e),
             Pseudo::Disabled => elem_disabled(e) == Some(true),
             Pseudo::Enabled => elem_disabled(e) == Some(false),
+            Pseudo::Required => is_requireable(e) && e.has_attr("required"),
+            Pseudo::Optional => is_requireable(e) && !e.has_attr("required"),
+            Pseudo::ReadWrite => is_read_write(e),
+            Pseudo::ReadOnly => !is_read_write(e),
+            Pseudo::PlaceholderShown => is_placeholder_shown(e),
+            Pseudo::DefaultPseudo => is_default_elem(e),
+            Pseudo::Indeterminate => is_indeterminate_elem(e),
         };
         if !ok {
             return false;

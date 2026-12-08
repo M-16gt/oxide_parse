@@ -26,6 +26,7 @@ pub struct Tokenizer<'a> {
     /// open `<svg>` / `<math>` elements: only there does `<x/>` really close itself (HTML5)
     foreign: usize,
     xml_mode: bool,
+    scripting_enabled: bool,
 }
 
 const C_WS: u8 = 1;
@@ -163,6 +164,7 @@ impl<'a> Tokenizer<'a> {
             raw_until: None,
             foreign: 0,
             xml_mode: false,
+            scripting_enabled: false,
         }
     }
 
@@ -173,7 +175,12 @@ impl<'a> Tokenizer<'a> {
             raw_until: None,
             foreign: 0,
             xml_mode: true,
+            scripting_enabled: false,
         }
+    }
+
+    pub fn set_scripting_enabled(&mut self, enabled: bool) {
+        self.scripting_enabled = enabled;
     }
 
     pub fn pos(&self) -> usize {
@@ -393,7 +400,8 @@ impl<'a> Tokenizer<'a> {
             }
             // In HTML the slash of `<script src=x />` is ignored: the element stays open and its content is raw
             // text up to `</script>` (the tree rules in events.rs agree). Only inside svg/math is it self-closing.
-            if is_raw_text(name) && !(self_closing && self.foreign > 0) {
+            let raw_noscript = self.scripting_enabled && name.eq_ignore_ascii_case("noscript");
+            if (is_raw_text(name) || raw_noscript) && !(self_closing && self.foreign > 0) {
                 self.raw_until = Some(name);
             }
         }
@@ -517,6 +525,16 @@ pub fn find_attr<'a>(raw: &'a str, key: &str) -> Option<&'a str> {
     }
     attrs(raw)
         .find(|(n, _)| n.len() == key.len() && n.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v.unwrap_or(""))
+}
+
+/// Raw value of attribute `key` (case-sensitive for XML mode). A valueless attribute is `Some("")`.
+pub fn find_attr_exact<'a>(raw: &'a str, key: &str) -> Option<&'a str> {
+    if raw.len() < key.len() {
+        return None;
+    }
+    attrs(raw)
+        .find(|(n, _)| *n == key)
         .map(|(_, v)| v.unwrap_or(""))
 }
 

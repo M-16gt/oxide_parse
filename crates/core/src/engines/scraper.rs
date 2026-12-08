@@ -1,6 +1,6 @@
 //! `scraper` engine: html5ever (spec-compliant tree building) + `selectors` (full CSS).
 //! XPath comes from the generic evaluator in [`crate::xpath`].
-use crate::dom::{Dom, Walk};
+use crate::dom::{meta_doc_opts, wrap_fragment_html, Dom, Walk, FRAG_ATTR};
 use crate::engine::Engine;
 use crate::error::{Error, Result};
 use crate::exec::Session;
@@ -438,12 +438,14 @@ fn check_html_limits(src: &str) -> Result<()> {
 
 pub struct HtmlDoc {
     html: Html,
+    is_fragment: bool,
 }
 
 impl HtmlDoc {
     pub fn parse(src: &str) -> Self {
         HtmlDoc {
             html: Html::parse_document(src),
+            is_fragment: false,
         }
     }
 
@@ -452,13 +454,54 @@ impl HtmlDoc {
         Ok(Self::parse(src))
     }
 
-    pub fn dom(&self) -> HtmlDom<'_> {
-        HtmlDom { html: &self.html }
+    pub(crate) fn parse_checked_opts(src: &str, meta: &Value) -> Result<Self> {
+        let (frag, _) = meta_doc_opts(meta);
+        if let Some(f) = frag {
+            let wrapped = wrap_fragment_html(src, &f);
+            check_html_limits(&wrapped)?;
+            return Ok(HtmlDoc {
+                html: Html::parse_document(&wrapped),
+                is_fragment: true,
+            });
+        }
+        Self::parse_checked(src)
     }
+
+    pub fn dom(&self) -> HtmlDom<'_> {
+        let frag_root = if self.is_fragment {
+            find_frag_root(self.html.root_element())
+                .map(|el| el.value() as *const _ as usize)
+        } else {
+            None
+        };
+        HtmlDom {
+            html: &self.html,
+            frag_root_key: frag_root,
+        }
+    }
+}
+
+fn find_frag_root<'a>(root: ElementRef<'a>) -> Option<ElementRef<'a>> {
+    let mut stack = vec![root];
+    let mut visited = 0usize;
+    while let Some(el) = stack.pop() {
+        visited += 1;
+        if el.value().attr(FRAG_ATTR).is_some() {
+            return Some(el);
+        }
+        if visited > 16 {
+            break;
+        }
+        for c in el.children().filter_map(ElementRef::wrap) {
+            stack.push(c);
+        }
+    }
+    None
 }
 
 pub struct HtmlDom<'a> {
     html: &'a Html,
+    frag_root_key: Option<usize>,
 }
 
 impl<'a> Dom for HtmlDom<'a> {
@@ -472,6 +515,13 @@ impl<'a> Dom for HtmlDom<'a> {
     }
 
     fn root(&self) -> ElementRef<'a> {
+        if let Some(k) = self.frag_root_key {
+            if let Some(el) = find_frag_root(self.html.root_element()) {
+                if (el.value() as *const _ as usize) == k {
+                    return el;
+                }
+            }
+        }
         self.html.root_element()
     }
 
@@ -486,7 +536,7 @@ impl<'a> Dom for HtmlDom<'a> {
         first_only: bool,
         out: &mut Vec<ElementRef<'a>>,
     ) {
-        if *node == self.html.root_element() {
+        if self.frag_root_key.is_none() && *node == self.html.root_element() {
             let mut it = self.html.select(sel);
             if first_only {
                 if let Some(x) = it.next() {
@@ -508,7 +558,7 @@ impl<'a> Dom for HtmlDom<'a> {
     }
 
     fn select_first(&self, node: &ElementRef<'a>, sel: &Selector) -> Option<ElementRef<'a>> {
-        if *node == self.html.root_element() {
+        if self.frag_root_key.is_none() && *node == self.html.root_element() {
             self.html.select(sel).next()
         } else {
             node.select(sel).next()
@@ -602,7 +652,13 @@ impl<'a> Dom for HtmlDom<'a> {
     }
 
     fn parent(&self, node: &ElementRef<'a>) -> Option<ElementRef<'a>> {
-        node.parent().and_then(ElementRef::wrap)
+        let p = node.parent().and_then(ElementRef::wrap)?;
+        if let Some(fk) = self.frag_root_key {
+            if (p.value() as *const _ as usize) == fk {
+                return None;
+            }
+        }
+        Some(p)
     }
 
     fn prev_sibling(&self, node: &ElementRef<'a>) -> Option<ElementRef<'a>> {
@@ -647,6 +703,14 @@ impl<'a> Dom for HtmlDom<'a> {
         node.children()
             .filter_map(|c| c.value().as_text().map(|t| (&**t).to_owned()))
             .collect()
+    }
+
+    fn document_children(&self, out: &mut Vec<ElementRef<'a>>) {
+        if self.frag_root_key.is_some() {
+            self.children(&self.root(), out);
+        } else {
+            out.push(self.root());
+        }
     }
 
     fn comments(&self, node: &ElementRef<'a>, deep: bool) -> Vec<String> {
@@ -721,7 +785,7 @@ pub fn compile_with(
 
 impl Engine for Plan<Selector> {
     fn start(&self, src: &str, meta: Value) -> Result<Session> {
-        let doc = HtmlDoc::parse_checked(src)?;
+        let doc = HtmlDoc::parse_checked_opts(src, &meta)?;
         let mut sess = self.start_dom(&doc.dom(), meta)?;
         sess.attach_source(None, src);
         Ok(sess)
@@ -747,20 +811,43 @@ impl Engine for Plan<Selector> {
         if !local.is_empty() {
             {
                 let mut parsed: Vec<(u64, HtmlDoc, Option<&Value>)> = Vec::with_capacity(local.len());
+                let mut failed: Vec<(u64, String)> = Vec::new();
+                let empty_meta = Value::Null;
                 for &(i, h, m) in &local {
-                    parsed.push((i, HtmlDoc::parse_checked(h)?, m));
+                    let meta_ref = m.unwrap_or(&empty_meta);
+                    match HtmlDoc::parse_checked_opts(h, meta_ref) {
+                        Ok(doc) => parsed.push((i, doc, m)),
+                        Err(e) => {
+                            if sess
+                                .request_on_error(i)
+                                .is_some_and(|pol| pol != crate::plan::FetchOnError::Raise)
+                            {
+                                failed.push((i, e.to_string()));
+                            } else {
+                                return Err(e);
+                            }
+                        }
+                    }
                 }
-                let doms: Vec<(u64, HtmlDom<'_>, Option<&Value>)> =
-                    parsed.iter().map(|(i, d, m)| (*i, d.dom(), *m)).collect();
-                let refs: Vec<(u64, &HtmlDom<'_>, Option<&Value>)> =
-                    doms.iter().map(|(i, d, m)| (*i, d, *m)).collect();
-                self.resume_dom_with_meta(sess, &refs)?;
+                if !failed.is_empty() {
+                    Plan::fail_requests(self, sess, &failed)?;
+                }
+                if !parsed.is_empty() {
+                    let doms: Vec<(u64, HtmlDom<'_>, Option<&Value>)> =
+                        parsed.iter().map(|(i, d, m)| (*i, d.dom(), *m)).collect();
+                    let refs: Vec<(u64, &HtmlDom<'_>, Option<&Value>)> =
+                        doms.iter().map(|(i, d, m)| (*i, d, *m)).collect();
+                    self.resume_dom_with_meta(sess, &refs)?;
+                }
             }
             for (i, h, _) in local {
                 sess.attach_source(Some(i), h);
             }
         }
         Ok(())
+    }
+    fn fail_requests(&self, sess: &mut Session, failures: &[(u64, String)]) -> Result<()> {
+        Plan::fail_requests(self, sess, failures)
     }
     fn repair(&self, sess: &mut Session, answers: &[(u64, indexmap::IndexMap<String, String>)]) -> Result<()> {
         self.repair_with(sess, answers, &|css| Selector::parse(css).map(|_| ()).map_err(|e| e.to_string()), &mut |plan, sess, doc, src| {

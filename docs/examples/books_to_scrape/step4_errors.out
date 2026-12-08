@@ -1,0 +1,33 @@
+{
+  "data": [
+    {
+      "title": "A Light in the Attic",
+      "price": {
+        "amount": 51.77,
+        "currency": "GBP"
+      },
+      "details": {
+        "upc": "a897fe39b1053632",
+        "stock": 22
+      }
+    },
+    {
+      "title": "Unavailable Detail Book",
+      "price": {
+        "amount": 24.5,
+        "currency": "GBP"
+      },
+      "details": null
+    }
+  ],
+  "errors": [
+    {
+      "path": "$[1].price",
+      "message": "required: value is missing"
+    },
+    {
+      "path": "$[2].details",
+      "message": "RuntimeError: HTTP 503 for https://books.toscrape.com/catalogue/book_missing.html"
+    }
+  ]
+}

@@ -50,8 +50,8 @@ STRUCT_OPS: Dict[str, Dict[str, Tuple[Any, bool]]] = {
     "parse_srcset": {"pick": (("enum?", ("max", "min")), False), "min_width": ("posint?", False), "min_density": ("float?", False)},
     "price": {"decimal": ("str?", False), "currency": ("str?", False)},
     "link_header": {"rel": ("str?", False)},
-    "follow": {"request": ("expr", True), "meta": ("expr?", False), "schema": ("expr", True), "format": (("enum?", ("html", "json", "xml")), False)},
-    "paginate": {"items": ("expr", True), "next": ("expr", True), "meta": ("expr?", False), "max_pages": ("posint?", False), "max_items": ("posint?", False), "unique_by": ("expr?", False), "keep": (("enum?", ("first", "last")), False)},
+    "follow": {"request": ("expr", True), "meta": ("expr?", False), "schema": ("expr", True), "format": (("enum?", ("html", "json", "xml")), False), "on_error": (("enum?", ("raise", "null")), False)},
+    "paginate": {"items": ("expr", True), "next": ("expr", True), "meta": ("expr?", False), "max_pages": ("posint?", False), "max_items": ("posint?", False), "unique_by": ("expr?", False), "keep": (("enum?", ("first", "last")), False), "on_error": (("enum?", ("raise", "stop", "null")), False)},
 }  # fmt: skip
 
 EXPR_KINDS: Tuple[str, ...] = ("pipe", "object", "list", "lit")
@@ -150,6 +150,17 @@ def _op(op: Any, path: str, out: List[str]) -> None:
         _check_scalar(arg, "str", here, out)
     elif name in UINT_OPS:
         _check_scalar(arg, "uint", here, out)
+    elif name == "parse_html" and isinstance(arg, dict) and ("schema" in arg or "fragment" in arg):
+        _PARSE_HTML_SPEC = {"schema": ("expr", True), "fragment": ("str?", False)}
+        for field, (ftype, required) in _PARSE_HTML_SPEC.items():
+            if field not in arg:
+                if required:
+                    out.append(f"{here}.{field}: missing (required)")
+                continue
+            _check_scalar(arg[field], ftype, f"{here}.{field}", out)
+        for field in arg:
+            if field not in _PARSE_HTML_SPEC:
+                out.append(f"{here}.{field}: unknown field (known: {sorted(_PARSE_HTML_SPEC)})")
     elif name in EXPR_OPS:
         _expr(arg, here, out)
     elif name in EXPRLIST_OPS:
@@ -279,7 +290,28 @@ def build_schema() -> Dict[str, Any]:
     for n in UINT_OPS:
         ops.append(_one(n, {"type": "integer", "minimum": 0}))
     for n in EXPR_OPS:
-        ops.append(_one(n, {"$ref": "#/$defs/expr"}))
+        if n == "parse_html":
+            ops.append(
+                _one(
+                    n,
+                    {
+                        "anyOf": [
+                            {"$ref": "#/$defs/expr"},
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "schema": {"$ref": "#/$defs/expr"},
+                                    "fragment": _schema_of("str?"),
+                                },
+                                "required": ["schema"],
+                                "additionalProperties": False,
+                            },
+                        ]
+                    },
+                )
+            )
+        else:
+            ops.append(_one(n, {"$ref": "#/$defs/expr"}))
     for n in EXPRLIST_OPS:
         ops.append(_one(n, {"type": "array", "items": {"$ref": "#/$defs/expr"}}))
     for n, spec in STRUCT_OPS.items():

@@ -1,6 +1,7 @@
 # oxide_parse
 
 [![PyPI](https://img.shields.io/pypi/v/oxide-parse)](https://pypi.org/project/oxide-parse/)
+[![Документация](https://img.shields.io/badge/docs-GitHub%20Pages-teal)](https://m-16gt.github.io/oxide_parse/ru/)
 [![CI](https://github.com/M-16gt/oxide_parse/actions/workflows/ci.yml/badge.svg)](https://github.com/M-16gt/oxide_parse/actions/workflows/ci.yml)
 [![MIT license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
@@ -137,10 +138,11 @@ Text
 
 | Раздел | Ссылки |
 |---|---|
-| Карта документации | [docs/ru/index.md](docs/ru/index.md) |
+| Сайт документации | [m-16gt.github.io/oxide_parse/ru/](https://m-16gt.github.io/oxide_parse/ru/) · [docs/ru/index.md](docs/ru/index.md) |
+| Учебник и рецепты | [Учебник Books to Scrape](docs/ru/tutorial/index.md) · [20 практических рецептов](docs/ru/recipes/index.md) |
 | Руководства | [Быстрый старт](docs/ru/guide/01_quickstart.md) · [Шпаргалка по DSL](docs/ru/guide/02_dsl_cheatsheet.md) · [Выбор движка](docs/ru/guide/03_choosing_engine.md) · [HTML + JSON](docs/ru/guide/04_hybrid_html_json.md) · [Адаптивность и ремонт](docs/ru/guide/05_adaptive_and_repair.md) · [Follow и пагинация](docs/ru/guide/06_follow_and_crawling.md) · [RAG и миграция](docs/ru/guide/07_llm_rag_markdown.md) |
 | Промпты для ИИ | [Генерация схемы](docs/ru/ai/prompt_generate_schema.md) · [Миграция парсера](docs/ru/ai/prompt_migrate.md) · [Самовосстановление](docs/ru/ai/prompt_self_healing.md) |
-| Справочник | [Python API](docs/ru/reference/python_api.md) · [Спецификация IR](docs/ru/reference/ir_spec.md) · [CSS и XPath](docs/ru/reference/selectors_and_xpath.md) · [CLI](docs/ru/reference/cli.md) |
+| Справочник | [Python API](docs/ru/reference/python_api.md) · [Границы](docs/ru/reference/boundaries.md) · [Спецификация IR](docs/ru/reference/ir_spec.md) · [CSS и XPath](docs/ru/reference/selectors_and_xpath.md) · [CLI](docs/ru/reference/cli.md) |
 | Ядро и тесты | [Архитектура](docs/ru/architecture/overview.md) · [Соответствие стандартам](docs/ru/architecture/conformance.md) · [Бенчмарки](docs/ru/architecture/benchmarks.md) · [Публикация](docs/ru/architecture/publishing.md) · [Стандарт коммитов](docs/ru/architecture/commit_standard.md) · [Участие в разработке](CONTRIBUTING.ru.md) · [История изменений](CHANGELOG.ru.md) |
 | Индексы для LLM | [llms.txt](llms.txt) · [llms-full.txt](llms-full.txt) · [CLAUDE.ru.md](CLAUDE.ru.md) |
 

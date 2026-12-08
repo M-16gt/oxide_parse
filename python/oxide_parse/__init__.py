@@ -51,6 +51,7 @@ from .plan import (
     distill,
     engines,
     extract,
+    extract_pdf_text,
     ir_schema,
     markdown,
     validate_ir,
@@ -91,9 +92,10 @@ __all__ = [
     "RepairResult",
     "Session",
     "decode_html",
+    "extract_pdf_text",
     "distill",
     "markdown",
     "validate_ir",
     "ir_schema",
 ]
-__version__ = "9.1.4"
+__version__ = "9.1.5"

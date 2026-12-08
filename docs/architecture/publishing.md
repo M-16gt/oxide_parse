@@ -33,10 +33,16 @@ Update the version in `pyproject.toml`, `python/oxide_parse/__init__.py`, Cargo 
 
 ```powershell
 git push origin main
-git tag v9.1.4
-git push origin v9.1.4
+git tag v9.1.5
+git push origin v9.1.5
 ```
 
 Publishing runs after all platform builds and test jobs pass.
+
+## Bilingual Documentation Site (GitHub Pages)
+
+Workflow `.github/workflows/docs.yml` validates all Markdown examples (`pytest tests/test_docs_examples.py`) and builds the bilingual EN/RU MkDocs Material site (`mkdocs build --strict`). Deployment to `https://m-16gt.github.io/oxide_parse/` runs only from the public mirror on release tags (`v*`) or manual dispatch, so published docs always match the released PyPI version (`pip install oxide-parse`).
+
+In the public GitHub repository **About** panel, set the Website URL to `https://m-16gt.github.io/oxide_parse/`.
 
 References: [maturin distribution](https://www.maturin.rs/distribution), [PyPA GitHub Actions publishing guide](https://packaging.python.org/en/latest/guides/publishing-package-distribution-releases-using-github-actions-ci-cd-workflows/).

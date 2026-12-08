@@ -105,6 +105,12 @@ impl<'a> Events<'a> {
         Self::with_stack_capacity(src, 24)
     }
 
+    pub fn with_scripting(src: &'a str, scripting_enabled: bool) -> Self {
+        let mut ev = Self::with_stack_capacity(src, 24);
+        ev.tok.set_scripting_enabled(scripting_enabled);
+        ev
+    }
+
     pub fn with_stack_capacity(src: &'a str, cap: usize) -> Self {
         Events {
             tok: Tokenizer::new(src),
@@ -139,6 +145,11 @@ impl<'a> Events<'a> {
     #[inline]
     pub fn needs_dom_reparent(&self) -> bool {
         self.needs_dom_reparent
+    }
+
+    #[inline]
+    pub fn set_scripting_enabled(&mut self, on: bool) {
+        self.tok.set_scripting_enabled(on);
     }
 
     #[inline]
@@ -538,6 +549,10 @@ impl<'a> Events<'a> {
                 |el| el.flags & (F_TD_TH | F_TR | F_TSECTION) != 0 || el.tag() == TagId::CAPTION,
                 |el| el.flags & F_TABLE_SCOPE != 0 || el.tag() == TagId::COLGROUP,
             );
+        } else if f & (F_OPTION | F_OPTGROUP) != 0 && !self.in_select() {
+            if self.stack.last().is_some_and(|el| el.tag() == TagId::OPTION) {
+                self.close_to(self.stack.len() - 1);
+            }
         } else if f & F_OPTION != 0 {
             if let Some(i) = self.find_open_by(
                 |el| el.tag() == TagId::OPTION,

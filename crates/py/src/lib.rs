@@ -334,6 +334,7 @@ impl PySession {
                 "params": Value::Map(r.params.clone()).to_json(),
                 "meta": r.meta.to_json(),
                 "url": r.url(),
+                "on_error": r.on_error_str(),
             }));
         }
         for r in self.state.repairs() {
@@ -416,6 +417,13 @@ impl PySession {
         let engine = &self.engine;
         let state = &mut self.state;
         py.allow_threads(|| engine.reject_repairs(state, &rejections))
+            .map_err(err)
+    }
+
+    fn fail_fetches(&mut self, py: Python<'_>, failures: Vec<(u64, String)>) -> PyResult<()> {
+        let engine = &self.engine;
+        let state = &mut self.state;
+        py.allow_threads(|| engine.fail_requests(state, &failures))
             .map_err(err)
     }
 }

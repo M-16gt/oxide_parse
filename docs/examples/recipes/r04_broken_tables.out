@@ -1,0 +1,31 @@
+{
+  "grid": [
+    [
+      "Item",
+      "Plan",
+      "Note"
+    ],
+    [
+      "Core",
+      "Pro",
+      "Main"
+    ],
+    [
+      "Core",
+      "Nested caption",
+      "Nested caption"
+    ]
+  ],
+  "records": [
+    {
+      "Item": "Core",
+      "Plan": "Pro",
+      "Note": "Main"
+    },
+    {
+      "Item": "Core",
+      "Plan": "Nested caption",
+      "Note": "Nested caption"
+    }
+  ]
+}

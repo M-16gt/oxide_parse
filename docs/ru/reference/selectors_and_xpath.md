@@ -13,11 +13,11 @@
 | Потомок `a b` и прямой потомок `a > b` | да | да | да | |
 | Соседние комбинаторы `a + b`, `a ~ b` | нет | да | да | `auto` переключается на DOM |
 | Атрибуты `[a]`, `[a=v]`, `~=`, `\|=`, `^=`, `$=`, `*=`, флаги `i` и `s` | да | да | да | При дубликатах атрибутов побеждает первый |
-| `:first-child`, `:nth-child(an+b \| odd \| even)` | да | да | да | |
+| `:first-child`, `:nth-child(an+b \| odd \| even [of S])` | да | да | да | `of S` при сложной вложенности переключается на DOM |
 | `:first-of-type`, `:nth-of-type(an+b \| odd \| even)` | да | да | да | |
 | `:root` | да | да | да | |
-| `:not(...)`, `:is(...)`, `:where(...)` | да | да | да | Поддерживаются сложные аргументы; лимит вложенности 32 в `lite`/`stream` |
-| `:any-link`, `:checked`, `:disabled`, `:enabled` | да | да | нет | `auto` выбирает `stream` или `lite` |
+| `:not(...)`, `:is(...)`, `:where(...)` | да | да | да | Прощающие списки в `:is`/`:where` отбрасывают невалидные ветки; лимит вложенности 32 |
+| `:any-link`, `:checked`, `:disabled`, `:enabled`, `:required`, `:optional`, `:read-only`, `:read-write`, `:placeholder-shown`, `:default`, `:indeterminate` | да | да | частично | Состояния форм определяются по статическим HTML-атрибутам |
 | `:last-child`, `:only-child`, `:nth-last-child(...)` | нет | да | да | `auto` переключается на DOM |
 | `:last-of-type`, `:only-of-type`, `:nth-last-of-type(...)`, `:empty` | нет | да | да | `auto` переключается на DOM |
 | `:has(...)` (включая относительные `> a`, `+ b`, `~ c`) | нет | да | да | `auto` переключается на DOM |
@@ -44,8 +44,8 @@
 | `child`, `descendant`, `descendant-or-self` (`//`) | да |
 | `parent` (`..`), `ancestor`, `ancestor-or-self`, `self` (`.`) | да |
 | `following-sibling`, `preceding-sibling` | да |
-| `attribute` (`@attr`) | да |
-| `following`, `preceding`, `namespace` | нет (ошибка компиляции) |
+| `attribute` (`@attr`, `@*`) | да |
+| `following`, `preceding`, `namespace` | да (`lite`, `scraper`, `xml`) |
 
 ### Проверки узлов, операторы и функции
 
@@ -65,5 +65,5 @@
 
 Ограничения:
 1. Шаги `@attr` и `text()` допустимы только в качестве **конечного** шага пути.
-2. Пространства имён XML не поддерживаются (квалифицированные имена атрибутов вроде `@xml:lang` работают через поиск по имени атрибута).
-3. `//text()` сохраняет поэлементный порядок, а не перемешивает смешанные дочерние текстовые узлы между соседними элементами.
+2. В `backend="xml"` сопоставление элементов и атрибутов чувствительно к регистру, а пространства имён XML доступны через `local-name()`, `namespace-uri()` и `namespace::*`.
+3. Передача `meta={"fragment": "<tag>"}` оборачивает фрагмент в указанный контейнер HTML5, а `meta={"scripting": True|False}` переключает режим парсинга `<noscript>`.

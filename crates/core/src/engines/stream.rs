@@ -207,7 +207,7 @@ fn text_like_op(op: &COp) -> bool {
             | COp::JsonPath(_)
             | COp::JsJson(_)
             | COp::NextFlight { .. }
-            | COp::ParseHtml(_)
+            | COp::ParseHtml { .. }
             | COp::LinkHeader(_)
             | COp::Eq(_)
             | COp::Ne(_)
@@ -259,7 +259,7 @@ fn is_value_op(op: &COp) -> bool {
         | COp::Meta(_)
         | COp::JsJson(_)
         | COp::NextFlight { .. }
-        | COp::ParseHtml(_)
+        | COp::ParseHtml { .. }
         | COp::LinkHeader(_)
         | COp::ResolveUrl { base: None, .. }
         | COp::Exists => true,
@@ -780,6 +780,9 @@ impl StreamPlan {
         let mut cm_idx = 0usize;
         let mut cursor = 0usize;
         let mut events = Events::with_stack_capacity(src, if self.prog.stoppable { 8 } else { 24 });
+        if crate::dom::meta_doc_opts(meta).1 == Some(true) {
+            events.set_scripting_enabled(true);
+        }
         while let Some((ev, tag)) = events.next_tagged() {
             if ABORT_ON_QUIRK && events.needs_dom_reparent() {
                 return Ok(None);

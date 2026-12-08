@@ -10,8 +10,10 @@
 - `decompile(ir: dict, name: str = "schema") -> str` — преобразует IR обратно в исходный код Python DSL.
 - `if_(cond, then, otherwise=None) -> Expr` — условная ветка, вычисляемая в текущем контексте.
 - `coalesce(*alternatives) -> Expr` — первое не-`None` выражение из аргументов.
-- `follow(request, schema, meta=None) -> Expr` — подзапрос к связанному документу (см. «Подзапросы и пагинация» ниже).
-- `paginate(items, next, *, max_pages=None, max_items=None, meta=None) -> Expr` — собирает `items` со страниц, связанных запросами `next` (см. «Подзапросы и пагинация» ниже).
+- `follow(request, schema, meta=None, *, format=None, on_error="raise") -> Expr` — подзапрос к связанному документу (см. «Подзапросы и пагинация» ниже).
+- `paginate(items, next, *, max_pages=None, max_items=None, meta=None, unique_by=None, keep="first", on_error="raise") -> Expr` — собирает `items` со страниц, связанных запросами `next` (см. «Подзапросы и пагинация» ниже).
+- `decode_html(data, encoding=None, content_type=None) -> str` — декодер байтов HTML по правилам WHATWG (BOM > `encoding` > `Content-Type` > `<meta>` > `<?xml>`).
+- `extract_pdf_text(source, *, ocr=None) -> str` — извлекает встроенный текст PDF (`FlateDecode` / `ToUnicode` CMap) с опциональным откатом к `ocr(pdf_bytes)`.
 - `distill(html: str | bytes | bytearray, keep: int = 2, max_text: int = 80, max_chars: int = 20000) -> str` — компактный HTML-скелет для людей или LLM-промптов. Требует движок `lite`.
 - `markdown(html: str, selector: str = "body", *, without: str | None = None, backend: str = "html") -> str` — преобразует страницу или элемент в Markdown (`""`, если `selector` ничего не нашёл). Требует DOM-движок.
 - `validate_ir(ir, backend: str = "auto") -> list[str]` — возвращает все структурные проблемы и ошибки компиляции с их путями (`$.items[0].price: ...`). Принимает словарь IR, строку JSON или DSL-схему и никогда не выбрасывает исключений.
@@ -71,6 +73,7 @@
 - `T.bool()` — приведение к `bool`.
 - `T.url(base: Any = None)` — разрешение относительных URL по RFC 3986 относительно явного `base`, `meta["base_url"]` или `<base href>`.
 - `T.parse_json()` — разбор строки JSON; ошибки прерывают извлечение с указанием пути поля.
+- `T.parse_html(schema, *, fragment=None)` — разбор HTML-фрагмента из строки (`iframe[srcdoc]`, HTML внутри JSON) с опциональным контекстом HTML5 (`"tr"`, `"select"`, `"svg"`, ...).
 - `T.js_json(var: str | None = None)` — извлечение JSON-объекта или массива из JS-присваиваний или строк `JSON.parse("...")`.
 
 ### Гибридный HTML и примитивы плоской разметки
@@ -104,8 +107,8 @@
 
 > **Движки:** `lite` · `scraper` · `json` | **Откат в `auto`:** переключается на DOM
 
-- `follow(request, schema, meta=None)` / `T.follow(...)` — формирует запрос на загрузку другого документа. `request` — это выражение-словарь (`{"url": ..., "headers": ...}`) или сокращение в виде выражения URL. Драйверы вызывают `fetch(**request)`. Если `request` или `url` равны `None`, загрузка не выполняется, а результатом будет `None`. Передаёт `"url"` как `meta["base_url"]` в дочерний запуск.
-- `paginate(items, next, *, max_pages=None, max_items=None, meta=None)` / `T.paginate(...)` — проходит цепочку страниц и объединяет `items`:
+- `follow(request, schema, meta=None, *, format=None, on_error="raise")` / `T.follow(...)` — формирует запрос на загрузку другого документа. `request` — это выражение-словарь (`{"url": ..., "headers": ...}`) или сокращение в виде выражения URL. Драйверы вызывают `fetch(**request)`. Если `request` или `url` равны `None`, загрузка не выполняется, а результатом будет `None`. Передаёт `"url"` как `meta["base_url"]` в дочерний запуск. Задайте `on_error="null"`, чтобы сохранять ошибки и возвращать `None` (подменяемое через `.default(...)`).
+- `paginate(items, next, *, max_pages=None, max_items=None, meta=None, unique_by=None, keep="first", on_error="raise")` / `T.paginate(...)` — проходит цепочку страниц и объединяет `items`:
   - `items`: выражение, возвращающее `list` (или `None` -> `[]`) на начальной и каждой загруженной странице;
   - `next`: строка URL или выражение-словарь запроса для `fetch(**next)`; останавливается до загрузки при `None`, пустой строке, `"#"`, `javascript:...`, `"url": None` или обнаружении цикла;
   - `max_pages >= 1`: ограничение страниц с учётом начальной (защитный лимит по умолчанию без него: 10 000 страниц); `max_items >= 1`: ограничение элементов;
@@ -151,7 +154,9 @@
 - `sess.done -> bool` — `True`, когда не осталось запросов на загрузку (восстановление опционально).
 - `sess.overrides -> dict[str, str]` — селекторы, переданные при восстановлении в этой сессии.
 - `sess.resume(answers)` / `await sess.aresume(answers)` — передать `(id, document)`, `(id, {key: css})` или `(id, None)`.
+- `sess.fail(failures)` — передать ошибки загрузок `(id, message)`, чтобы сработали настроенные обработчики `on_error` (`"null"` / `"stop"`).
 - `sess.result() -> Any` / `sess.detailed() -> Detailed`.
+- `crawl(seeds, schema, *, fetch, ..., sort_query=True)` / `await acrawl(..., sort_query=True)` — обходчик в ширину с канонизацией URL (`sort_query=False` сохраняет исходный порядок параметров query-строки).
 
 ### `Detailed`, `RepairResult`, `EngineInfo`
 

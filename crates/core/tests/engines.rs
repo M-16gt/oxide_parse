@@ -499,3 +499,13 @@ fn conformance_head_ignores_stray_paragraph_end() {
         assert_eq!(run(engine, ir, "<p><hr></p>"), json!({"paragraphs": 2}), "{engine}");
     }
 }
+
+#[test]
+fn optgroup_outside_select_preserves_paragraph_text() {
+    let ir = Expr::from_json(r#"{"object":{"text":{"pipe":[{"css":"p"},"text"]}}}"#).unwrap();
+    let html = "<optgroup><p><optgroup>hello<select>";
+    for engine in ["lite", "stream", "scraper"] {
+        let plan = compile(&ir, engine).unwrap();
+        assert_eq!(plan.extract(html, Value::Null).unwrap().to_json(), json!({"text": "hello"}), "{engine}");
+    }
+}

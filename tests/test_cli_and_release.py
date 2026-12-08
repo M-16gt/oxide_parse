@@ -5,6 +5,8 @@ import io
 import json
 import pathlib
 import re
+import shutil
+import subprocess
 import tempfile
 
 import pytest
@@ -54,7 +56,32 @@ def test_versions_are_in_sync_everywhere():
     lock = (ROOT / "Cargo.lock").read_text(encoding="utf-8")
     for name in ("oxide_parse-core", "oxide_parse-py"):
         assert f'name = "{name}"\nversion = "{py}"' in lock, name
+    uv_lock = (ROOT / "uv.lock").read_text(encoding="utf-8")
+    assert f'name = "oxide-parse"\nversion = "{py}"' in uv_lock
+    if shutil.which("uv"):
+        res = subprocess.run(
+            ["uv", "lock", "--check", "--offline"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        assert res.returncode == 0, res.stderr or res.stdout
     assert f"v{py}" in (ROOT / "docs" / "architecture" / "publishing.md").read_text(encoding="utf-8")
+
+
+def test_workflows_pin_shas_and_avoid_bare_maturin_develop():
+    workflows = sorted((ROOT / ".github" / "workflows").glob("*.yml"))
+    assert workflows
+    pin_re = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$")
+    for wf in workflows:
+        text = wf.read_text(encoding="utf-8")
+        for lineno, line in enumerate(text.splitlines(), 1):
+            m = re.match(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)", line)
+            if m:
+                assert pin_re.match(m.group(1)), f"{wf.name}:{lineno} unpinned action: {m.group(1)}"
+    docs_wf = (ROOT / ".github" / "workflows" / "docs.yml").read_text(encoding="utf-8")
+    assert "maturin develop" not in docs_wf
 
 
 def test_stub_matches_the_native_module_when_it_is_built():

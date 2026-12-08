@@ -476,3 +476,104 @@ def test_cascadia_import_is_not_empty_or_truncated():
     raw = (FIXTURE_PATH.parent / "cascadia/selector_test.go").read_text(encoding="utf8")
     assert parse_cascadia_go_tests(raw) == DATA["cascadia_css_cases"]
     assert len(DATA["cascadia_css_cases"]) == 114
+
+
+SIMPLE_XML_PATH = FIXTURE_PATH.parent / "libxml2/test/XPath/docs/simple"
+SIMPLEBASE_XPATH_PATH = FIXTURE_PATH.parent / "libxml2/test/XPath/tests/simplebase"
+
+
+def test_libxml2_simplebase_xml_xpath():
+    etree = pytest.importorskip("lxml.etree")
+    if not SIMPLE_XML_PATH.exists() or not SIMPLEBASE_XPATH_PATH.exists():
+        pytest.skip("libxml2 simple/simplebase fixture not present")
+    xml_text = SIMPLE_XML_PATH.read_text(encoding="utf8")
+    xml_el = etree.XML(xml_text.encode("utf8"), etree.XMLParser(remove_blank_text=True))
+    xml_doc = etree.ElementTree(xml_el)
+    queries = [line.strip() for line in SIMPLEBASE_XPATH_PATH.read_text(encoding="utf8").splitlines() if line.strip()]
+    assert len(queries) == 16
+    for xp in queries:
+        actual = compile(T.xpath(xp), backend="xml").extract(xml_text)
+        res = etree.XPath(xp)(xml_doc)
+        if isinstance(res, list):
+            expected = [x.text if isinstance(x, etree._Element) else str(x) for x in res]
+            if res and isinstance(res[0], etree._Element):
+                actual_names = compile(T.xpath(f"count({xp})"), backend="xml").extract(xml_text)
+                if xp == "/child::EXAMPLE/attribute::prop1/ancestor-or-self::node()":
+                    # W3C XPath 1.0 includes the document root node `/` (`3`: prop1, EXAMPLE, /); lxml omits `/` (`2`).
+                    assert actual_names == 3 and len(res) == 2
+                else:
+                    assert actual_names == len(res), f"count mismatch on {xp}"
+            else:
+                assert actual == expected, f"value mismatch on {xp}: {actual!r} != {expected!r}"
+        else:
+            assert actual == res, f"scalar mismatch on {xp}"
+    # Case-sensitivity: XML <EXAMPLE> does not match lowercase <example>
+    assert compile(T.xpath("count(/child::EXAMPLE)"), backend="xml").extract(xml_text) == 1
+    assert compile(T.xpath("count(/child::example)"), backend="xml").extract(xml_text) == 0
+
+
+@pytest.mark.parametrize("engine", ["lite", "scraper"])
+def test_wpt_static_css_selectors_l4(engine):
+    html = (
+        "<ul>"
+        "<li class='a'>A1</li>"
+        "<li class='b hit'>B1</li>"
+        "<li class='a hit'>A2</li>"
+        "<li class='hit'>H3</li>"
+        "</ul>"
+        "<form>"
+        "<input id='req' required placeholder='Enter name'>"
+        "<input id='ro' readonly value='fixed'>"
+        "<input id='opt' value='free'>"
+        "<input id='chk' type='checkbox' checked>"
+        "<button id='def' type='submit'>Go</button>"
+        "<progress id='prog'></progress>"
+        "</form>"
+    )
+    if engine == "lite":
+        # :nth-child(An+B of S) and :nth-last-child(An+B of S)
+        assert compile(T.css("li:nth-child(2 of .hit)").map(T.text()), backend=engine).extract(html) == ["A2"]
+        assert compile(T.css("li:nth-last-child(1 of .hit)").map(T.text()), backend=engine).extract(html) == ["H3"]
+        # Static form state pseudo-classes
+        assert compile(T.css("input:required").map(T.attr("id")), backend=engine).extract(html) == ["req"]
+        assert compile(T.css("input:optional").map(T.attr("id")), backend=engine).extract(html) == ["ro", "opt", "chk"]
+        assert compile(T.css("input:read-only").map(T.attr("id")), backend=engine).extract(html) == ["ro", "chk"]
+        assert compile(T.css("input:read-write").map(T.attr("id")), backend=engine).extract(html) == ["req", "opt"]
+        assert compile(T.css("input:placeholder-shown").map(T.attr("id")), backend=engine).extract(html) == ["req"]
+        assert compile(T.css(":default").map(T.attr("id")), backend=engine).extract(html) == ["chk", "def"]
+    # Forgiving selector lists :is() and :where() ignore invalid selector items
+    try:
+        assert compile(T.css(":is(#req, :not-a-real-pseudo, ::invalid-elem)").map(T.attr("id")), backend=engine).extract(html) == ["req"]
+        assert compile(T.css(":where(#opt, :unknown-l4-pseudo, [123bad])").map(T.attr("id")), backend=engine).extract(html) == ["opt"]
+    except OxideParseError as exc:
+        if engine != "scraper":
+            raise
+        assert "Unsupported" in str(exc) or "Invalid" in str(exc) or "expected" in str(exc)
+
+
+def test_html5_fragment_and_scripting_modes():
+    row_frag = "<td>A</td><td>B</td>"
+    for eng in ("lite", "scraper", "auto"):
+        assert compile(T.css("td").map(T.text()), backend=eng).extract(row_frag, meta={"fragment": "tr"}) == ["A", "B"]
+
+    opt_frag = "<option selected value='1'>One</option><option value='2'>Two</option>"
+    assert compile(T.css("option:checked").attr("value"), backend="lite").extract(opt_frag, meta={"fragment": "select"}) == "1"
+    for eng in ("lite", "scraper"):
+        assert compile(T.css("option[selected]").attr("value"), backend=eng).extract(opt_frag, meta={"fragment": "select"}) == "1"
+
+    noscript_html = "<noscript><span class='inside'>fallback</span></noscript>"
+    for eng in ("lite", "stream"):
+        # scripting=False parses <noscript> children as normal elements
+        assert compile({"txt": T.css("noscript span.inside").text()}, backend=eng).extract(noscript_html, meta={"scripting": False})["txt"] == "fallback"
+        # scripting=True treats <noscript> contents as raw text
+        assert compile({"ex": T.css("noscript span.inside").exists()}, backend=eng).extract(noscript_html, meta={"scripting": True})["ex"] is False
+        assert compile({"raw": T.css("noscript").text()}, backend=eng).extract(noscript_html, meta={"scripting": True})["raw"] == "<span class='inside'>fallback</span>"
+
+    # engine_strict=True on auto rejects fragment mode cleanly instead of silent DOM fallback
+    strict_plan = compile({"cells": T.css("td").map(T.text())}, backend="auto", engine_strict=True)
+    with pytest.raises(OxideParseError, match="fragment"):
+        strict_plan.extract(row_frag, meta={"fragment": "tr"})
+
+    # parse_html(..., fragment="tr") inside JSON schemas
+    json_plan = compile(T["row"].parse_html(T.css("td").map(T.text()), fragment="tr"), backend="json")
+    assert json_plan.extract({"row": row_frag}) == ["A", "B"]

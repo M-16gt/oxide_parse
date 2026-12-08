@@ -48,14 +48,16 @@ def render_llms_txt() -> str:
 
 ## Documentation
 
-- [Documentation Index](docs/index.md): Guides, prompts, specs
+- [Documentation Index](docs/index.md): Showcase, entry points, and map
+- [Books to Scrape Tutorial](docs/tutorial/index.md): 5-step catalog extraction tutorial
+- [Practical Recipes](docs/recipes/index.md): 20 symptom-searchable recipes
 - [Quickstart](docs/guide/01_quickstart.md): Install, parser, errors, JSON round-trip
 - [DSL Cheatsheet](docs/guide/02_dsl_cheatsheet.md): Complete `T` examples
-- [Choosing an Engine](docs/guide/03_choosing_engine.md): `auto`, `stream`, `lite`, `scraper`, `xml`, `json`, `explain()`
+- [Choosing an Engine](docs/guide/03_choosing_engine.md): `auto`, `stream`, `lite`, `scraper`, `xml`, `json`
 - [Hybrid HTML + JSON](docs/guide/04_hybrid_html_json.md): `__NEXT_DATA__`, `js_json`, `json_ld`, `meta_tags`
-- [Adaptive & Repair](docs/guide/05_adaptive_and_repair.md): Fingerprints, `extract_or_repair`, `with_selectors`, `to_python`
-- [Follow & Pagination](docs/guide/06_follow_and_crawling.md): Sync/async `follow`, `paginate`, `Session`, `extract_batch`
-- [RAG, Markdown & Migration](docs/guide/07_llm_rag_markdown.md): `distill`, `markdown`, Crawl4AI & selector-map migration
+- [Adaptive & Repair](docs/guide/05_adaptive_and_repair.md): Fingerprints, `extract_or_repair`, `to_python`
+- [Follow & Pagination](docs/guide/06_follow_and_crawling.md): Sync/async `follow`, `paginate`, `Session`
+- [RAG, Markdown & Migration](docs/guide/07_llm_rag_markdown.md): `distill`, `markdown`, Crawl4AI migration
 
 ## AI Prompts & Specs
 

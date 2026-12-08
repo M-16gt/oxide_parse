@@ -77,8 +77,9 @@ IR — это промежуточное представление схемы �
 | `regex` | `pattern*: str`, `group?: uint` |
 | `regex_all` | `pattern*: str`, `group?: uint` |
 | `if` | `cond*: Expr`, `then*: Expr`, `otherwise*: Expr` |
-| `follow` | `request*: Expr`, `meta?: Expr \| null`, `schema*: Expr` |
-| `paginate` | `items*: Expr`, `next*: Expr`, `meta?: Expr \| null`, `max_pages?: posint \| null`, `max_items?: posint \| null` |
+| `parse_html` | `<Expr>` или `schema*: Expr`, `fragment?: str \| null` |
+| `follow` | `request*: Expr`, `meta?: Expr \| null`, `schema*: Expr`, `format?: "html" \| "json" \| "xml" \| null`, `on_error?: "raise" \| "null"` |
+| `paginate` | `items*: Expr`, `next*: Expr`, `meta?: Expr \| null`, `max_pages?: posint \| null`, `max_items?: posint \| null`, `unique_by?: Expr \| null`, `keep?: "first" \| "last"`, `on_error?: "raise" \| "stop" \| "null"` |
 
 ## Валидация IR
 
