@@ -9,7 +9,7 @@ use crate::error::Result;
 use crate::exec::Session;
 use crate::ir::Expr;
 use crate::markup::arena::{Doc, Kind, NIL};
-use crate::markup::css::{ElemView, Selector};
+use crate::markup::css::{class_has_token, ElemView, Selector};
 use crate::markup::events::is_void;
 use crate::markup::tag::TagId;
 use crate::markup::{entities, tokenizer};
@@ -551,6 +551,31 @@ impl<'d, 'a> Dom for LiteDom<'d, 'a> {
         }
         // bit k set = selector k still collects
         let mut active: u64 = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+        // For class-only groups the tag filter cannot discard any element.
+        // Decode the first class attribute once, including character references.
+        if !self.doc.xml_mode && sels.iter().all(|s| s.pure_class().is_some()) {
+            for idx in start..end {
+                if active == 0 {
+                    break;
+                }
+                if self.doc.tags[idx] < TagId::UNKNOWN.0 {
+                    continue;
+                }
+                let Some(classes) = self.attr_cow(idx as u32, "class") else { continue };
+                let mut bits = active;
+                while bits != 0 {
+                    let k = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    if sels[k].pure_class().is_some_and(|class| class_has_token(&classes, class)) {
+                        out[k].push(idx as u32);
+                        if first_only[k] {
+                            active &= !(1u64 << k);
+                        }
+                    }
+                }
+            }
+            return;
+        }
         let want_id = sels.iter().any(|s| s.hint_needs().0);
         let want_class = sels.iter().any(|s| s.hint_needs().1);
         let tags = &self.doc.tags;

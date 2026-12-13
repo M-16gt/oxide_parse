@@ -1378,7 +1378,7 @@ impl<S: Send + Sync> Plan<S> {
                 base_href: None,
                 groups_mode: false,
                 group_cur: None,
-                node_text_skips: HashMap::new(),
+                node_text_skips: None,
                 sample_phases,
                 sample_local: HashMap::new(),
                 skipped_sampled: HashSet::new(),
@@ -1479,7 +1479,7 @@ impl<S: Send + Sync> Plan<S> {
             base_href: Some(base_href.map(str::to_string)),
             groups_mode: false,
             group_cur: None,
-            node_text_skips: HashMap::new(),
+            node_text_skips: None,
             sample_phases: HashMap::new(),
             sample_local: HashMap::new(),
             skipped_sampled: HashSet::new(),
@@ -1770,7 +1770,7 @@ struct Eval<'a, D: Dom> {
     /// node keys of the group being mapped: selectors over exactly this group also match the group's own nodes
     group_cur: Option<Vec<usize>>,
     /// Descendant node keys (e.g. struck `<del>` subtrees inside a price container) excluded when reading node text
-    node_text_skips: HashMap<usize, HashSet<usize>>,
+    node_text_skips: Option<HashMap<usize, HashSet<usize>>>,
     /// Reuse the same per-key phase when rechecking a document.
     sample_phases: HashMap<String, u64>,
     /// Number of `mode="sampled"` checks evaluated so far in this pass per adaptive key.
@@ -2049,7 +2049,9 @@ impl<'a, D: Dom> Eval<'a, D> {
             }
             CExpr::Pipe(ops) => {
                 let mark = self.pending.len();
-                let saved_skips = std::mem::take(&mut self.node_text_skips);
+                // Most pipelines never filter price text. Do not seed a new
+                // HashMap per field, but still isolate nested pipelines on errors.
+                let saved_skips = self.node_text_skips.take();
                 let mut cur = ctx.clone();
                 let mut start = 0usize;
                 if let Some(first) = ops.first() {
@@ -2072,6 +2074,34 @@ impl<'a, D: Dom> Eval<'a, D> {
         }
     }
 
+    // Keep simple reads out of the large general operation dispatcher.
+    #[inline]
+    fn read_scalar(&self, op: &COp, cur: &Val<Nd<D>>) -> Result<Val<Nd<D>>> {
+        Ok(match op {
+            COp::Attr(name) => match self.first_node("attr", cur)? {
+                Some(n) => self
+                    .dom
+                    .attr(&n, name)
+                    .map(|s| Val::V(Value::Str(s)))
+                    .unwrap_or_else(null),
+                None => null(),
+            },
+            COp::Text => match self.first_node("text", cur)? {
+                Some(n) => {
+                    if let Some(skips) = self.node_text_skips.as_ref().and_then(|map| map.get(&self.dom.node_key(&n))) {
+                        let mut parts: Vec<String> = Vec::new();
+                        self.dom.text_parts(&n, skips, &mut parts);
+                        Val::V(Value::Str(parts.join("")))
+                    } else {
+                        Val::V(Value::Str(self.dom.text(&n)))
+                    }
+                }
+                None => null(),
+            },
+            _ => return self.err("read", "expected text or attribute operation".to_string()),
+        })
+    }
+
     fn run_ops(
         &mut self,
         ops: &'a [COp],
@@ -2083,7 +2113,7 @@ impl<'a, D: Dom> Eval<'a, D> {
         let mut i = 0usize;
         while i < ops.len() {
             if i + 1 < ops.len() {
-                if self.pending.is_empty() && self.node_text_skips.is_empty() {
+                if self.pending.is_empty() && self.node_text_skips.is_none() {
                     enum Conversion {
                         Float,
                         Int,
@@ -2168,6 +2198,9 @@ impl<'a, D: Dom> Eval<'a, D> {
                 // the value was missing *before* `default` put a fallback in its place: whatever this
                 // pipeline found for the adaptive store (a captcha block, an empty <span>) is no reference
                 self.pending.truncate(mark);
+            }
+            if i + 1 == ops.len() && matches!(op, COp::Text | COp::Attr(_)) {
+                return self.read_scalar(op, &cur);
             }
             cur = self.apply(op, cur, ctx, idx)?;
             i += 1;
@@ -2903,7 +2936,7 @@ impl<'a, D: Dom> Eval<'a, D> {
                                     if *mode == AdaptiveMode::Sampled {
                                         self.note_sampled_degradation(key);
                                     }
-                                    self.node_text_skips.insert(self.dom.node_key(&found[0]), skips);
+                                    self.node_text_skips.get_or_insert_with(HashMap::new).insert(self.dom.node_key(&found[0]), skips);
                                     return Ok(Val::Nodes(found));
                                 }
                                 adaptive::PriceContainerCheck::Ambiguous => {
@@ -2961,7 +2994,7 @@ impl<'a, D: Dom> Eval<'a, D> {
                                                     reject_struck,
                                                 )
                                             {
-                                                self.node_text_skips.insert(self.dom.node_key(first), skips);
+                                                self.node_text_skips.get_or_insert_with(HashMap::new).insert(self.dom.node_key(first), skips);
                                             }
                                         }
                                     }
@@ -3023,7 +3056,7 @@ impl<'a, D: Dom> Eval<'a, D> {
                                     if let adaptive::PriceContainerCheck::FilterSubtrees(skips) =
                                         adaptive::inspect_price_container(self.dom, first, &plan.sels[*all], reject_struck)
                                     {
-                                        self.node_text_skips.insert(self.dom.node_key(first), skips);
+                                        self.node_text_skips.get_or_insert_with(HashMap::new).insert(self.dom.node_key(first), skips);
                                     }
                                 }
                             }
@@ -3117,7 +3150,8 @@ impl<'a, D: Dom> Eval<'a, D> {
                     }
                     let mut skip: HashSet<usize> = self
                         .node_text_skips
-                        .get(&self.dom.node_key(&n))
+                        .as_ref()
+                        .and_then(|map| map.get(&self.dom.node_key(&n)))
                         .cloned()
                         .unwrap_or_default();
                     if let Some(w) = without {
@@ -3195,7 +3229,8 @@ impl<'a, D: Dom> Eval<'a, D> {
                 Some(n) => {
                     let mut skip: HashSet<usize> = self
                         .node_text_skips
-                        .get(&self.dom.node_key(&n))
+                        .as_ref()
+                        .and_then(|map| map.get(&self.dom.node_key(&n)))
                         .cloned()
                         .unwrap_or_default();
                     if let Some(w) = without {
@@ -3786,26 +3821,7 @@ impl<'a, D: Dom> Eval<'a, D> {
                     }
                 }
             }
-            COp::Attr(name) => match self.first_node("attr", &cur)? {
-                Some(n) => self
-                    .dom
-                    .attr(&n, name)
-                    .map(|s| Val::V(Value::Str(s)))
-                    .unwrap_or_else(null),
-                None => null(),
-            },
-            COp::Text => match self.first_node("text", &cur)? {
-                Some(n) => {
-                    if let Some(skips) = self.node_text_skips.get(&self.dom.node_key(&n)) {
-                        let mut parts: Vec<String> = Vec::new();
-                        self.dom.text_parts(&n, skips, &mut parts);
-                        Val::V(Value::Str(parts.join("")))
-                    } else {
-                        Val::V(Value::Str(self.dom.text(&n)))
-                    }
-                }
-                None => null(),
-            },
+            COp::Attr(_) | COp::Text => return self.read_scalar(op, &cur),
             COp::Html | COp::InnerHtml => {
                 let inner = matches!(op, COp::InnerHtml);
                 match self.first_node("html", &cur)? {
@@ -3833,14 +3849,30 @@ impl<'a, D: Dom> Eval<'a, D> {
                 Val::V(Value::Int(n as i64))
             }
             COp::Exists => Val::V(Value::Bool(self.is_truthy(&cur))),
-            COp::Map(body) => match self.items("map", cur)? {
-                Some(items) => Val::V(Value::List(self.map_items(body, &items, OnError::Raise)?)),
-                None => null(),
-            },
-            COp::MapSafe(body, mode) => match self.items("map", cur)? {
-                Some(items) => Val::V(Value::List(self.map_items(body, &items, *mode)?)),
-                None => null(),
-            },
+            COp::Map(body) | COp::MapSafe(body, _) => {
+                // Mapping one attribute over selected nodes cannot produce per-item
+                // errors. Preserve nulls without materializing a second Vec<Val>.
+                if let (Val::Nodes(nodes), CExpr::Pipe(ops)) = (&cur, body) {
+                    if let [COp::Attr(name)] = ops.as_slice() {
+                        let values = nodes.iter().map(|node| {
+                            if self.dom.node_is_null(node) {
+                                Value::Null
+                            } else {
+                                self.dom.attr(node, name).map_or(Value::Null, Value::Str)
+                            }
+                        }).collect();
+                        return Ok(Val::V(Value::List(values)));
+                    }
+                }
+                let mode = match op {
+                    COp::MapSafe(_, mode) => *mode,
+                    _ => OnError::Raise,
+                };
+                match self.items("map", cur)? {
+                    Some(items) => Val::V(Value::List(self.map_items(body, &items, mode)?)),
+                    None => null(),
+                }
+            }
             COp::FlatMap(body) => match self.items("flat_map", cur)? {
                 Some(items) => {
                     let mut out = Vec::new();

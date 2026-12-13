@@ -57,10 +57,15 @@ jobs:
             reference_target="$RUNNER_TEMP/oxide-parse-reference-target"
             (cd benchmark-base && CARGO_TARGET_DIR="$reference_target" "${bench[@]}" --no-run)
             "${bench[@]}" --no-run
-            for group in full_synthetic/scraper full_synthetic/lite full_synthetic/stream full_saved_html early_exit_without_full_parse; do
-              (cd benchmark-base && CARGO_TARGET_DIR="$reference_target" "${bench[@]}" -- "${options[@]}" --save-baseline reference "$group")
-              "${bench[@]}" -- "${options[@]}" --baseline reference "$group"
-            done
+            # Measure both revisions of each input consecutively.
+            mkdir -p "$CRITERION_HOME"
+            "${bench[@]}" -- --list --format terse | sed -n 's/: benchmark$//p' > benchmark-results/cases.txt
+            test -s benchmark-results/cases.txt
+            while IFS= read -r scenario <&3; do
+              (cd benchmark-base && CARGO_TARGET_DIR="$reference_target" "${bench[@]}" -- "${options[@]}" --save-baseline reference --exact "$scenario")
+              "${bench[@]}" -- "${options[@]}" --baseline reference --exact "$scenario"
+            done 3< benchmark-results/cases.txt
+            test "$(find "$CRITERION_HOME" -path '*/change/estimates.json' | wc -l)" -eq "$(wc -l < benchmark-results/cases.txt)"
             "${report[@]}" --max-regression 0.15
           else
             "${bench[@]}" -- "${options[@]}"

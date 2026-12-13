@@ -685,3 +685,34 @@ fn adaptive_loads_fingerprints_only_for_checked_cards() {
         }
     }
 }
+
+#[test]
+fn lite_fused_classes_preserve_order_entities_and_missing_values() {
+    let ir = Expr::from_json(r#"{"pipe":[{"css":"article"},{"map":{"object":{
+        "title":{"pipe":[{"css":".title"},"text"]},
+        "url":{"pipe":[{"css":".link"},{"attr":"href"}]},
+        "all":{"pipe":[{"css":".item"},{"map":{"pipe":["text"]}}]},
+        "missing":{"pipe":[{"css":".other"},"text"]}
+    }}}]}"#).unwrap();
+    let html = r#"<article><a CLASS="title&#32;link item" class="other" href="a&amp;b">A</a>
+        <b class="item title">B</b></article><article><a class="link">C</a></article>"#;
+    let expected = json!([
+        {"title":"A", "url":"a&b", "all":["A","B"], "missing":null},
+        {"title":null,"url":null,"all":[],"missing":null}
+    ]);
+    for backend in ["lite", "scraper"] {
+        let plan = compile(&ir, backend).unwrap();
+        assert_eq!(plan.extract(html, Value::Null).unwrap().to_json(), expected, "{backend}");
+    }
+}
+
+#[test]
+fn mapped_attrs_preserve_nulls_empty_values_and_order() {
+    let ir = Expr::from_json(r#"{"pipe":[{"css":"main a"},{"map":{"pipe":[{"attr":"href"}]}}]}"#).unwrap();
+    let src = r#"<main><a href="a&amp;b"></a><a></a><a href=""></a><a href="d"></a></main>"#;
+    for backend in ["lite", "scraper"] {
+        let plan = compile(&ir, backend).unwrap();
+        assert_eq!(plan.extract(src, Value::Null).unwrap().to_json(), json!(["a&b", null, "", "d"]));
+        assert_eq!(plan.extract("<main></main>", Value::Null).unwrap().to_json(), json!([]));
+    }
+}
