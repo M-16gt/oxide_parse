@@ -51,7 +51,21 @@ pub(crate) enum COp {
     SelectFirst(usize),
     SelectExists(usize),
     /// `multi`: a `map` follows, so a relocation after a redesign must find the whole list of records
-    Adaptive { sel: usize, all: usize, key: String, threshold: f64, multi: bool },
+    Adaptive {
+        sel: usize,
+        all: usize,
+        key: String,
+        threshold: f64,
+        multi: bool,
+        mode: crate::ir::AdaptiveMode,
+        role: Option<String>,
+        sample_rate: u32,
+    },
+    Repeated {
+        all: usize,
+        min_items: usize,
+        similarity: f64,
+    },
     Parent,
     Children,
     Root,
@@ -186,6 +200,7 @@ pub struct Plan<S> {
     pub(crate) ir: Expr,
     pub(crate) backend: &'static str,
     pub(crate) store: Arc<dyn Store>,
+    pub(crate) samples: Arc<adaptive::SampleTracker>,
 }
 
 impl Plan<()> {
@@ -204,6 +219,7 @@ impl Plan<()> {
             ir: Expr::Lit(serde_json::Value::Null),
             backend: "none",
             store: adaptive::default_store(),
+            samples: Arc::new(adaptive::SampleTracker::default()),
         }
     }
 }
@@ -252,6 +268,7 @@ impl<S> Plan<S> {
             ir: ir.clone(),
             backend: backend_name,
             store: store.unwrap_or_else(adaptive::default_store),
+            samples: Arc::new(adaptive::SampleTracker::default()),
         })
     }
 
@@ -311,7 +328,8 @@ impl<S> Plan<S> {
     fn label(&self, op: &COp) -> String {
         match op {
             COp::Select(i) => self.sel_label("select", *i),
-            COp::Adaptive { sel, key, .. } => format!("adaptive[css {:?} key={key:?}]", self.sel_src[*sel]),
+            COp::Adaptive { sel, key, mode, .. } => format!("adaptive[css {:?} key={key:?} mode={mode:?}]", self.sel_src[*sel]),
+            COp::Repeated { min_items, similarity, .. } => format!("repeated(min_items={min_items}, similarity={similarity})"),
             COp::XPath(i) => format!("xpath[{:?}]", self.xpaths[*i].source()),
             COp::SelectFirst(i) => self.sel_label("select_first", *i),
             COp::SelectExists(i) => self.sel_label("select_exists", *i),
@@ -469,7 +487,7 @@ fn has_subqueries_or_adaptive(e: &Expr) -> bool {
         Expr::List(es) => es.iter().any(has_subqueries_or_adaptive),
         Expr::Object(m) => m.values().any(has_subqueries_or_adaptive),
         Expr::Pipe(ops) => ops.iter().any(|op| match op {
-            Op::Follow { .. } | Op::Paginate { .. } | Op::Adaptive { .. } => true,
+            Op::Follow { .. } | Op::Paginate { .. } | Op::Adaptive { .. } | Op::Repeated { .. } => true,
             Op::Map(b)
             | Op::FlatMap(b)
             | Op::Filter(b)
@@ -590,7 +608,7 @@ impl<D: Dom> Compiler<D> {
         Ok(match op {
             Op::Css(s) => COp::Select(self.selector(s)?),
             Op::Xpath(s) => COp::XPath(self.xpath(s)?),
-            Op::Adaptive { css, key, threshold, list } => {
+            Op::Adaptive { css, key, threshold, list, mode, role, sample_rate } => {
                 if !D::XPATH {
                     return Err(self.err(format!(
                         "adaptive matching needs an engine with node introspection (scraper or lite), not `{}`",
@@ -603,6 +621,30 @@ impl<D: Dom> Compiler<D> {
                     key: key.clone(),
                     threshold: threshold.unwrap_or(0.5),
                     multi: list.unwrap_or(false),
+                    mode: mode.unwrap_or_default(),
+                    role: role.clone(),
+                    sample_rate: sample_rate.unwrap_or(10).max(1),
+                }
+            }
+            Op::Repeated { min_items, similarity } => {
+                if !D::XPATH {
+                    return Err(self.err(format!(
+                        "repeated discovery needs an engine with node introspection (scraper or lite), not `{}`",
+                        D::NAME
+                    )));
+                }
+                let mi = min_items.unwrap_or(3);
+                if mi < 2 {
+                    return Err(self.err("repeated: min_items must be >= 2"));
+                }
+                let sim = similarity.unwrap_or(0.85);
+                if !(0.0..=1.0).contains(&sim) {
+                    return Err(self.err("repeated: similarity must be between 0.0 and 1.0"));
+                }
+                COp::Repeated {
+                    all: self.selector("*")?,
+                    min_items: mi,
+                    similarity: sim,
                 }
             }
             Op::Parent => COp::Parent,

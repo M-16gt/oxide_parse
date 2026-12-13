@@ -1,5 +1,5 @@
 //! The engine registry: the backend-erased [`Engine`] trait and name-based compilation.
-use crate::adaptive::{AdaptiveMiss, Store};
+use crate::adaptive::{AdaptiveMiss, SampleTracker, Store};
 use crate::error::{Error, ErrorInfo, Result};
 use std::sync::Arc;
 use crate::exec::Session;
@@ -54,6 +54,10 @@ pub trait Engine: Send + Sync {
     }
     fn adaptive_store(&self) -> std::sync::Arc<dyn crate::adaptive::Store> {
         std::sync::Arc::new(crate::adaptive::MemoryStore::default())
+    }
+    /// Cross-document phase & degradation tracker for `mode="sampled"` adaptive selectors.
+    fn sample_tracker(&self) -> Option<&SampleTracker> {
+        None
     }
 
     /// One-shot extraction. Errors if the schema contains `follow` (use `start`/`resume` or `extract_with`).
@@ -259,6 +263,9 @@ impl Engine for FallbackEngine {
     }
     fn adaptive_store(&self) -> Arc<dyn Store> {
         self.inner.adaptive_store()
+    }
+    fn sample_tracker(&self) -> Option<&SampleTracker> {
+        self.inner.sample_tracker()
     }
 }
 

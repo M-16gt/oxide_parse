@@ -22,6 +22,7 @@ import functools
 import inspect
 import ipaddress
 import socket
+import unicodedata
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable, Deque, Dict, Iterable, List, Literal, Optional, Sequence, Set, Tuple, Union
@@ -115,8 +116,27 @@ def _ip_is_non_public(ip: Union[ipaddress.IPv4Address, ipaddress.IPv6Address]) -
     )
 
 
-def _is_non_public_host(host: str, *, resolve_dns: bool = False) -> bool:
+def _ascii_host(host: str) -> Optional[str]:
+    """Return `host` as lowercase ASCII (NFKC + IDNA/punycode), or `None` if invalid.
+
+    HTTP clients (httpx, browsers) map Unicode full stops (U+3002, U+FF0E, U+FF61) and fullwidth digits
+    to ASCII *after* URL splitting. Normalizing first ensures the private-network guard, `allowed_hosts`,
+    and crawl frontier deduplication evaluate the same host the transport connects to.
+    """
     h = host.strip().lower().rstrip(".")
+    if h.isascii():
+        return h
+    try:
+        return unicodedata.normalize("NFKC", h).encode("idna").decode("ascii").lower().rstrip(".")
+    except (UnicodeError, ValueError):
+        return None
+
+
+def _is_non_public_host(host: str, *, resolve_dns: bool = False) -> bool:
+    ascii_host = _ascii_host(host)
+    if ascii_host is None:  # not IDNA-encodable: fail closed
+        return True
+    h = ascii_host
     if h.startswith("[") and h.endswith("]"):
         h = h[1:-1]
     h_no_zone = h.split("%", 1)[0]
@@ -255,9 +275,17 @@ def validate_fetch_url(
         raise OxideParseError(f"blocked fetch URL {raw!r}: URLs containing userinfo credentials are rejected")
     if not parts.hostname:
         raise OxideParseError(f"blocked fetch URL {raw!r}: missing hostname")
-    host = parts.hostname.lower()
+    host = _ascii_host(parts.hostname)
+    if host is None:
+        raise OxideParseError(f"blocked fetch URL {raw!r}: host is not a valid IDNA name")
     if allowed_hosts is not None:
-        host_set = {h.strip().lower().rstrip(".") for h in allowed_hosts if isinstance(h, str) and h.strip()}
+        host_set = {
+            ah
+            for h in allowed_hosts
+            if isinstance(h, str) and h.strip()
+            for ah in (_ascii_host(h),)
+            if ah is not None
+        }
         if host.rstrip(".") not in host_set:
             raise OxideParseError(f"blocked fetch URL {raw!r}: host {host!r} is not in allowed_hosts")
     if not allow_private and _is_non_public_host(host, resolve_dns=resolve_dns):
@@ -369,7 +397,9 @@ def canonicalize_url(
     allowed_set = {s.strip().lower() for s in allowed_schemes if isinstance(s, str) and s.strip()}
     if scheme not in allowed_set or not parts.hostname:
         return None
-    host = parts.hostname.lower()
+    host = _ascii_host(parts.hostname)
+    if host is None:
+        return None
     host_fmt = f"[{host}]" if ":" in host else host
     auth = ""
     if not strip_userinfo and parts.username is not None:

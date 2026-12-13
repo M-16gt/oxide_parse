@@ -190,6 +190,22 @@ impl PyPlan {
         self.engine.adaptive_store().import_json(state).map_err(err)
     }
 
+    /// Snapshot `sampled` phase and escalation state as JSON so isolated plan copies preserve rotation.
+    fn export_sample_state(&self) -> String {
+        self.engine
+            .sample_tracker()
+            .map(|t| t.export_json())
+            .unwrap_or_else(|| r#"{"doc_seq":0,"escalated":{}}"#.to_string())
+    }
+
+    /// Restore `sampled` phase and escalation state from `export_sample_state()`.
+    fn import_sample_state(&self, state: &str) -> PyResult<()> {
+        if let Some(t) = self.engine.sample_tracker() {
+            t.import_json(state).map_err(pyo3::exceptions::PyValueError::new_err)?;
+        }
+        Ok(())
+    }
+
     #[getter]
     fn backend(&self) -> &'static str {
         self.engine.backend()

@@ -12,8 +12,8 @@ Public classes, functions, and methods of `oxide_parse` (`v0.9.0`). Usage exampl
 - `coalesce(*alternatives) -> Expr` — first non-`None` expression from the arguments.
 - `follow(request, schema, meta=None, *, format=None, on_error="raise") -> Expr` — sub-query on a linked document (see Sub-queries below).
 - `paginate(items, next, *, max_pages=None, max_items=None, meta=None, unique_by=None, keep="first", on_error="raise") -> Expr` — collect `items` across pages linked by `next` requests (see Sub-queries below).
-- `decode_html(data, encoding=None, content_type=None) -> str` — WHATWG-aware HTML byte decoder (BOM > `encoding` > `Content-Type` > `<meta>` > `<?xml>`).
-- `extract_pdf_text(source, *, ocr=None) -> str` — extract embedded PDF text (`FlateDecode` / `ToUnicode` CMap) with optional `ocr(pdf_bytes)` fallback.
+- `decode_html(data, encoding=None, content_type=None) -> str` — WHATWG-aware HTML byte decoder (BOM > `encoding` > `Content-Type` > `<meta>` > `<?xml>`; non-WHATWG and non-text codecs such as `utf-7` and `unicode_escape` are ignored and fall back to UTF-8).
+- `extract_pdf_text(source, *, ocr=None, allow_paths=True) -> str` — extract embedded PDF text (`FlateDecode` / `ToUnicode` CMap) with optional `ocr(pdf_bytes)` fallback. Enforces linear scanning and resource caps (128 MiB input, 64 MiB/stream, 128 MiB total, 65,536 CMap entries); pass `allow_paths=False` for untrusted `str`/`PathLike` inputs.
 - `distill(html: str | bytes | bytearray, keep: int = 2, max_text: int = 80, max_chars: int = 20000) -> str` — compact HTML skeleton for humans or LLM prompts. Requires the `lite` engine.
 - `markdown(html: str, selector: str = "body", *, without: str | None = None, backend: str = "html") -> str` — render the page or element to Markdown (`""` if `selector` matches nothing). Requires a DOM engine.
 - `validate_ir(ir, backend: str = "auto") -> list[str]` — return every structural/compilation problem with its path (`$.items[0].price: ...`). Accepts an IR dict, JSON string, or DSL schema, and never raises.
@@ -30,7 +30,7 @@ Public classes, functions, and methods of `oxide_parse` (`v0.9.0`). Usage exampl
 
 > **Engines:** `stream` · `lite` · `scraper` · `json` (for `key`/`at`/`slice`/`first`/`last`) | **Fallback on `auto`:** `css` (without `+ ~ :has :contains :last-child :only-child :nth-last-* :last-of-type :only-of-type :empty` or `adaptive`), `:scope`, `key`, `at`, `slice`, `rest`, `first`, `last` run on `stream`; `xpath`, `parent`, `children`, `root`, `adaptive` fall back to DOM.
 
-- `T.css(selector: str, *, adaptive: str | None = None, threshold: float | None = None)` — match CSS elements. With `adaptive="key"`, saves an element fingerprint on the first match and relocates the best candidate (`>= threshold`, default `0.5`) when selectors break. Passing `threshold` without `adaptive` raises `TypeError`.
+- `T.css(selector: str, *, adaptive: str | None = None, threshold: float | None = None, mode: str = "missing", role: str | None = None, sample_rate: float | int | None = None)` — match CSS elements. With `adaptive="key"`, saves an element fingerprint on the first match and relocates the best candidate (`>= threshold`, default `0.5`) when selectors break. `mode="verify" | "sampled" | "strict"` enables semantic verification against the learned fingerprint (ignoring struck price elements for price roles and applying ambiguity rejection in `"strict"` mode). Passing `threshold`, `mode`, `role`, or `sample_rate` without `adaptive` raises `TypeError`.
 - `T.xpath(selector: str)` — evaluate XPath 1.0 (DOM engines only).
 - `T.parent()` — parent element.
 - `T.children()` — child elements (on a single node, `map`/`count`/`first` also iterate its children).
@@ -87,6 +87,8 @@ All operations propagate `None` safely without raising.
 - `T.group_by(header: str, items: str | None = None)` — group flat child siblings starting at each `header`; must be followed by `.map(...)` whose context is each group.
   > **Engines:** `lite` · `scraper` | **Fallback on `auto`:** switches to DOM
 - `T.kv(label: str, *, exact: bool = True)` — sibling element (`following-sibling::*[1]`) next to a label in `th`/`dt`/`td`/`label`/`strong`/`b`/`span`/`div` (backed by XPath).
+- `T.label(labels: str | Sequence[str], *, relation: str = "next", exact: bool = True, exclude: Sequence[str] | None = None)` — locate value element by label synonyms and structural DOM relation (`"next"`, `"row"`, `"dd"`, `"for"`), excluding struck elements and negative labels (DOM engines).
+- `T.repeated(*, min_items: int = 2, similarity: float = 0.6)` — reference-free medoid discovery of the main repeating card container group (skipping header/nav/footer/ads).
   > **Engines:** `lite` · `scraper` | **Fallback on `auto`:** switches to DOM
 
 ### Collections, Null Handling, and Logic
@@ -132,7 +134,8 @@ All operations propagate `None` safely without raising.
 - Synchronous extraction:
   - `plan.extract(source, *, meta=None, fetch=None, repair=None, repair_batch=None) -> Any`
   - `plan.extract_detailed(source, *, meta=None, fetch=None, repair=None, repair_batch=None) -> Detailed`
-  - `plan.extract_or_repair(source, repair=None, *, meta=None, fetch=None, repair_batch=None) -> RepairResult`
+  - `plan.extract_or_repair(source, repair=None, *, meta=None, fetch=None, repair_batch=None, validate_repair=None, contract=None, validation_samples=None, protect_fingerprints=False, on_reject="pre_repair", dedup_fetch=False) -> RepairResult`
+    Repair passes replay both responses and exceptions in request order. With `dedup_fetch=True`, identical requests share the first outcome, including a timeout, for that extraction only.
   - `plan.extract_batch(sources: Iterable, *, threads: int | None = None, errors: str = "raise")` — Rayon batch execution with GIL released (`errors="collect"` returns `(results, failures)`).
   - `plan.extract_many(sources: Iterable) -> list` — shorthand for `extract_batch` with `errors="raise"`.
 - Async extraction:
@@ -176,3 +179,26 @@ All operations propagate `None` safely without raising.
 - `prompts.generate_prompt() -> str` — system prompt for schema generation from HTML.
 - `prompts.migrate_prompt(source="bs4") -> str` — system prompt for migrating from `"bs4"`, `"crawl4ai"`, `"scrapy"`, `"selectolax"`, or `"lxml"`.
 - `prompts.sources() -> list[str]` — supported migration prompt sources.
+- `prompts.variant_onboarding_prompt(kind="css") -> str` / `prompts.build_variant_onboarding_prompt(samples, *, fields=None, query=None, kind="css", distill_html=False, max_chars=40000) -> str` — prompts for onboarding one mutually exclusive template variant (`match` + `ir`, disallowing `follow`/`paginate`, with `insufficient_evidence` fallback).
+
+## Resilience (`oxide_parse.resilience` / `oxide_parse.routing`)
+
+Zero-IO contract validation, page classification, multi-template routing, versioned registries, drift monitoring, and isolated repair:
+
+- `FieldSpec(type="any", required=False, required_if=None, min_length=None, max_length=None, minimum=None, maximum=None, pattern=None, unique=False, min_coverage=None)`
+- `DataContract(kind="list", fields={}, constraints=(), min_records=1, unique_key=None, min_complete_ratio=None)` / `DataContract.from_dict(spec)`
+- `ContractViolationError(ValueError)` — raised under `on_violation="raise"` / `on_reject="raise"` (`.report`, `.detailed`).
+- `evaluate_contract(contract, result, *, list_field=None, expected_count=None, expected_records=None, id_key="id") -> ContractReport`
+- `classify_document(html, *, expected_template=None) -> PageClassification` — separates `"content"`, `"auth_wall"`, `"challenge_stub"`, `"incomplete_shell"`, and `"empty_results"`.
+- `template_fingerprint(html, *, url=None) -> dict` — structural DOM template signature and layout kind (`"desktop"` / `"mobile"`).
+- `compare_schemas(current_ir, candidate_ir, corpus, *, contract=None, backend="lite") -> dict` — compares regression across a corpus.
+- `generate_schema(samples, *, generate_fn, validation_samples=(), query=None, contract=None, expected_fields=None, output="ir", max_attempts=3, candidates=1, backend="lite", min_field_coverage=0.95, min_complete_ratio=0.95) -> GenerationResult`
+- `SmartPlan(schema, *, backend="lite", contract=None, repair=None, repair_batch=None, validation_samples=(), protect_fingerprints=True, on_violation="null", dedup_fetch=False, adaptive_store=None)`
+- `TemplateMatchSpec(root_css=None, required_css=(), forbidden_css=(), min_roots=1, max_roots=1, active_css=None, task="default", url_pattern=None)` — structural match rules for one template variant.
+- `StructuredSourceSpec.json_ld_product(name="ld", *, sku_path="sku", price_path="offers.price", extra_fields=None, resolve_refs=True, task="default")` — structured probe specification reconciled with DOM.
+- `TemplateVariant(name, schema_or_ir, match, *, contract=None, contract_version=1, adaptive_state=None)` / `derive_match_spec_from_ir(ir, *, task="default")`
+- `TemplateRouter(variants, *, structured_sources=(), contract=None, backend="lite", classify_pages=True, empty_ok_tasks=("search",), identity_fields=("sku",), reconcile_fields=None, coerce_scalars=True)` — `.probe(html, *, url="", task=None)`, `.route(...) -> RouteDecision`, `.route_items(...) -> CatalogRouteResult`, and `TemplateRouteError` (`RouteDecision.as_tuple() -> (status, data)`).
+  With page classification enabled, `route_items()` checks the entire page before splitting it. Inspect `page_status` for an auth wall, challenge, incomplete shell or empty results. For object schemas, the router checks locally available fields against structured sources before calling `follow` or `paginate`. Fields needing the response are checked afterwards. Declare numeric types in the contract to compare numeric strings with numbers.
+- `SchemaRegistry(root, *, resolve_mode="legacy")` — `.register(..., match=None)`, `.get_active(domain, template)`, `.list_active(domain, *, task=None)`, `.rollback(...)`, `.resolve(..., mode=None, task=None)`, `.register_structured_source(...)`, `.route(...)`, `.route_items(...)`, `.onboard_variant(...) -> VariantOnboardingResult`.
+- `DriftDetector(*, max_coverage_drop=0.10, min_count_ratio=0.5, max_median_shift=0.5)` — `.observe(records)` / `.check(records, *, contract=None) -> DriftReport`
+- `mutate_html(html, mutation, **kwargs) -> str` — deterministic DOM mutator for resilience tests (`rename_class`, `remove_class`, `change_id`, `add_wrapper`, `remove_wrapper`, `shuffle_children`, `insert_ad`, `add_struck_price`, `swap_tag`, `hash_classes`, `change_locale_price`, `mobile_layout`, `incomplete_shell`, `auth_wall`, `empty_results`).

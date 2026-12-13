@@ -130,3 +130,71 @@ misses: ['title', 'price']
 ```
 
 `plan.repair_request(broken_html)` собирает самодостаточный JSON-пакет со схемой, `misses` и дистиллированным скелетом страницы (или `None`, если ничего не сломалось), готовый к постановке в очередь на офлайн-восстановление. Готовый системный промпт см. в [docs/ai/prompt_self_healing.md](../ai/prompt_self_healing.md).
+
+## Adaptive v3 (`verify`, `sampled`, `strict`, `role`)
+
+По умолчанию `T.css(..., adaptive="key")` сохраняет режим `mode="missing"`: релокация срабатывает только когда базовый селектор не нашёл ни одного узла. Если после редизайна старый класс остался на элементе с другим смыслом (например, `<del class="price">100</del><strong class="now">70</strong>`), включите семантическую проверку:
+
+```python
+from oxide_parse import T, compile
+
+plan = compile(
+    {"price": T.css(".price", adaptive="price", mode="verify", role="price").text().price()},
+    backend="lite",
+)
+_ = plan.extract('<div><span class="price">$100</span></div>')
+out = plan.extract('<div><del class="price">$100</del><strong class="now">$70</strong></div>')
+assert out["price"]["amount"] == 70.0
+```
+
+- `mode="missing"` (по умолчанию) — релокация только при 0 совпадениях базового селектора.
+- `mode="verify"` — сверяет найденный узел с сохранённым отпечатком (исключая зачёркнутые `<del>`/`<s>`/`<strike>` элементы и дочерние зачёркнутые цены внутри контейнера для ценовой роли или когда эталон не был зачёркнут) и сужает/переносит селектор при падении оценки ниже `threshold`.
+- `mode="sampled"` — запускает проверку каждый `N`-й вызов (`sample_rate`, по умолчанию `10`, либо доля вроде `0.2`), смещая стартовую позицию карточки между документами и временно повышая режим до `verify` с повторной проверкой уже пройденных карточек документа при обнаружении деградации. У каждого адаптивного ключа своя стартовая позиция. Подстраница из `follow` или `paginate` сдвигает её только для ключей, которые использует.
+- `mode="strict"` — проверяет совпадение по отпечатку и отклоняет неоднозначных кандидатов по порогу отрыва (`min_margin`): при близкой оценке двух узлов или конкурирующих цен внутри контейнера возвращается `None` с записью в `misses`, а не случайный элемент.
+
+## Селекторы `T.label` и `T.repeated`
+
+- `T.label(labels, *, relation="next", exact=True, exclude=None)` находит значение по синонимам метки (например, `["Price", "Стоимость"]`) и структурной связи в DOM (`"next"`, `"row"`, `"dd"`, `"for"`), отсеивая зачёркнутые элементы и негативные метки вроде старой или ежемесячной цены.
+- `T.repeated(*, min_items=2, similarity=0.6)` автоматически выделяет основную группу повторяющихся карточек (медоид по структуре), игнорируя навигацию, шапку, подвал и одиночные рекламные блоки.
+
+## Контракты устойчивости, изолированный ремонт и реестр схем
+
+Модуль `oxide_parse.resilience` обеспечивает проверку качества данных и защиту сохранённых отпечатков без сетевого ввода-вывода:
+
+- `DataContract` и `evaluate_contract()` проверяют типы полей, `required` / `required_if`, `min_coverage`, `min_complete_ratio`, `unique_key` и безопасные AST-ограничения без `eval`/`exec`.
+- `plan.extract_or_repair(..., contract=..., validation_samples=[...], protect_fingerprints=True, on_reject="pre_repair"|"null"|"raise")` сначала классифицирует страницу (`auth_wall`, `challenge_stub`, `incomplete_shell`, `empty_results`) и проверяет кандидата ремонта на изолированной копии `Plan` в памяти до изменения `self` или `adaptive_store`, не возвращая ошибочные данные отклонённого ремонта.
+- `SchemaRegistry` хранит версии схем и отпечатков по ключу `(domain, template)` с проверкой контракта начиная с v1, атомарной записью и мгновенным откатом `rollback()`.
+- `SmartPlan` объединяет `Plan`, `DataContract`, классификатор страниц и изолированный ремонт в один высокоуровневый интерфейс, проверяя контракт при каждом вызове (`on_violation="null"|"raise"|"keep"`, `ContractViolationError`).
+
+### Маршрутизация нескольких шаблонов
+
+Когда один URL отдаёт несовместимые разметки (например, карточный DOM, таблицу или страницу только с JSON-LD), отделите распознавание шаблона от извлечения через `TemplateRouter` либо `SchemaRegistry.route()` / `SchemaRegistry.resolve(..., mode="auto")`:
+
+```python
+from oxide_parse import (
+    T,
+    DataContract,
+    FieldSpec,
+    StructuredSourceSpec,
+    TemplateMatchSpec,
+    TemplateRouter,
+    TemplateVariant,
+)
+
+contract = DataContract(
+    kind="object",
+    fields={"sku": FieldSpec(type="string", required=True), "price": FieldSpec(type="int", required=True)},
+)
+router = TemplateRouter(
+    [
+        TemplateVariant("card", {"sku": T.css("main[data-sku]").attr("data-sku"), "price": T.css("main[data-sku] .price").map(T.text().strip())}, TemplateMatchSpec(root_css="main[data-sku]")),
+        TemplateVariant("table", {"sku": T.css("table[data-sku]").attr("data-sku"), "price": T.css("table[data-sku] td").map(T.text().strip())}, TemplateMatchSpec(root_css="table[data-sku]")),
+    ],
+    structured_sources=[StructuredSourceSpec.json_ld_product("ld")],
+    contract=contract,
+)
+assert router.route('<table data-sku="42"><tr><td>70</td></tr></table>', expected={"sku": "42"}).as_tuple() == (
+    "table",
+    {"sku": "42", "price": 70},
+)
+```

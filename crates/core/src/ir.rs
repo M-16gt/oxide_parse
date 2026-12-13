@@ -4,6 +4,21 @@ use crate::error::{Error, Result};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
+/// Verification policy for `adaptive` CSS selectors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdaptiveMode {
+    /// Only relocate when the primary CSS selector matches nothing (default, zero hot-path overhead).
+    #[default]
+    Missing,
+    /// Verify primary matches against saved fingerprints / role guards and relocate if suspect.
+    Verify,
+    /// Periodically verify every Nth extraction (`sample_rate`, default 10).
+    Sampled,
+    /// Verify primary matches, require unambiguous relocation margin, and enforce semantic value checks.
+    Strict,
+}
+
 /// What `map` does when the body fails on one record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -156,6 +171,19 @@ pub enum Op {
         threshold: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         list: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<AdaptiveMode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sample_rate: Option<u32>,
+    },
+    /// Discover repeating sibling record containers structurally without prior fingerprints or CSS selectors.
+    Repeated {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_items: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        similarity: Option<f64>,
     },
     // collections
     Count,

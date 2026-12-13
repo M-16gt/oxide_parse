@@ -173,7 +173,20 @@ def _op(o: Any, lvl: int) -> str:
             parts.append(f"threshold={arg['threshold']!r}")
         if arg.get("list") is not None:
             parts.append(f"list={arg['list']!r}")
+        if arg.get("mode") is not None and arg.get("mode") != "missing":
+            parts.append(f"mode={arg['mode']!r}")
+        if arg.get("role") is not None:
+            parts.append(f"role={arg['role']!r}")
+        if arg.get("sample_rate") is not None:
+            parts.append(f"sample_rate={arg['sample_rate']!r}")
         return ".css(" + ", ".join(parts) + ")"
+    if name == "repeated":
+        parts = []
+        if arg.get("min_items") is not None and arg.get("min_items") != 3:
+            parts.append(f"min_items={arg['min_items']!r}")
+        if arg.get("similarity") is not None and arg.get("similarity") != 0.85:
+            parts.append(f"similarity={arg['similarity']!r}")
+        return ".repeated(" + ", ".join(parts) + ")"
     if name == "replace":
         return f".replace({arg['from']!r}, {arg['to']!r})"
     if name in ("regex", "regex_all"):

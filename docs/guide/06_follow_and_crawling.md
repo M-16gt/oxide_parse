@@ -174,7 +174,7 @@ With `errors="raise"` (default), the first failing document raises an exception 
 
 URLs extracted by `follow` or `paginate` are handed to your `fetch` callback. To restrict untrusted links, wrap that callback with `guard_fetch`, filter schemes with `T.url(schemes=("http", "https"))`, and keep `allow_private=False` in `crawl()` and `acrawl()`.
 
-The guard checks the URL given to the callback. DNS checks are opt-in with `resolve_dns=True`. For untrusted pages, also enforce destination policy in the HTTP transport and disable automatic redirects or validate every redirect target.
+The guard checks the URL given to the callback, NFKC/IDNA-normalizing hostnames (including Unicode dots and fullwidth digits) before `allowed_hosts` and private-network checks (`canonicalize_url` normalizes hosts the same way). DNS checks are opt-in with `resolve_dns=True`. For untrusted pages, also enforce destination policy in the HTTP transport and disable automatic redirects or validate every redirect target.
 
 ```python
 from oxide_parse import OxideParseError, T, compile, follow, guard_fetch

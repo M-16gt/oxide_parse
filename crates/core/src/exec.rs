@@ -4,7 +4,7 @@
 use crate::adaptive::{self, AdaptiveMiss};
 use crate::dom::{Dom, Walk};
 use crate::error::{fmt_path, Error, ErrorInfo, Result};
-use crate::ir::OnError;
+use crate::ir::{AdaptiveMode, OnError};
 use crate::plan::{CExpr, COp, JsonSeg, Plan};
 use crate::value::Value;
 use crate::xpath::{self, XValue};
@@ -1354,65 +1354,90 @@ impl<S: Send + Sync> Plan<S> {
         next_id: &mut u64,
         overrides: &'r HashMap<String, (String, S)>,
     ) -> Result<RunOut> {
-        let mut ev = Eval {
-            plan: self,
-            dom,
-            meta,
-            overrides,
-            root: dom.root(),
-            path: Vec::new(),
-            reqs: Vec::new(),
-            next_id: *next_id,
-            pending: Vec::new(),
-            errors: Vec::new(),
-            misses: Vec::new(),
-            prefetch: None,
-            json_cache: None,
-            json_nodes: HashMap::new(),
-            js_nodes: HashMap::new(),
-            base_href: None,
-            groups_mode: false,
-            group_cur: None,
-        };
-        let start = Val::Node(dom.root());
-        let v = match which {
-            DocKind::Root => ev.eval(&self.root, &start, None)?,
-            DocKind::Sub(i) => ev.eval(&self.subs[*i], &start, None)?,
-            DocKind::Foreign => {
-                return Err(Error::Session("internal error: cannot re-run foreign follow document locally".into()));
+        let next_id_start = *next_id;
+        self.samples.next_doc_phase();
+        let mut sample_phases = HashMap::new();
+        let mut forced_keys: HashSet<String> = HashSet::new();
+        for pass in 0..2 {
+            let mut ev = Eval {
+                plan: self,
+                dom,
+                meta,
+                overrides,
+                root: dom.root(),
+                path: Vec::new(),
+                reqs: Vec::new(),
+                next_id: next_id_start,
+                pending: Vec::new(),
+                errors: Vec::new(),
+                misses: Vec::new(),
+                prefetch: None,
+                json_cache: None,
+                json_nodes: HashMap::new(),
+                js_nodes: HashMap::new(),
+                base_href: None,
+                groups_mode: false,
+                group_cur: None,
+                node_text_skips: HashMap::new(),
+                sample_phases,
+                sample_local: HashMap::new(),
+                skipped_sampled: HashSet::new(),
+                force_verify_keys: forced_keys.clone(),
+                escalated_dirty: HashSet::new(),
+                verified_keys: HashSet::new(),
+                reverify_needed: false,
+            };
+            let start = Val::Node(dom.root());
+            let v = match which {
+                DocKind::Root => ev.eval(&self.root, &start, None)?,
+                DocKind::Sub(i) => ev.eval(&self.subs[*i], &start, None)?,
+                DocKind::Foreign => {
+                    return Err(Error::Session("internal error: cannot re-run foreign follow document locally".into()));
+                }
+                DocKind::Paginate {
+                    pager,
+                    acc_before,
+                    pages_before,
+                    seen_before,
+                    path,
+                } => {
+                    ev.path = path.iter().cloned().map(PathSeg::Owned).collect();
+                    ev.step_paginate(
+                        *pager,
+                        acc_before.clone(),
+                        *pages_before,
+                        seen_before.clone(),
+                        &start,
+                        None,
+                    )?
+                }
+            };
+            if pass == 0 && ev.reverify_needed {
+                sample_phases = ev.sample_phases;
+                forced_keys = ev.force_verify_keys;
+                continue;
             }
-            DocKind::Paginate {
-                pager,
-                acc_before,
-                pages_before,
-                seen_before,
-                path,
-            } => {
-                ev.path = path.iter().cloned().map(PathSeg::Owned).collect();
-                ev.step_paginate(
-                    *pager,
-                    acc_before.clone(),
-                    *pages_before,
-                    seen_before.clone(),
-                    &start,
-                    None,
-                )?
+            let v = ev.finalize(v);
+            // the extraction succeeded: now it is safe to remember what the adaptive selectors learned
+            for p in std::mem::take(&mut ev.pending) {
+                if p.heal || !self.store.contains(&p.key) {
+                    self.store.put(&p.key, &p.fp);
+                }
             }
-        };
-        let v = ev.finalize(v);
-        // the extraction succeeded: now it is safe to remember what the adaptive selectors learned
-        for p in std::mem::take(&mut ev.pending) {
-            if p.heal || !self.store.contains(&p.key) {
-                self.store.put(&p.key, &p.fp);
+            for k in &ev.verified_keys {
+                if !ev.escalated_dirty.contains(k) {
+                    self.samples.note_clean(k);
+                }
             }
+            *next_id = ev.next_id;
+            return Ok(RunOut {
+                value: v,
+                reqs: ev.reqs,
+                errors: ev.errors,
+                misses: ev.misses,
+            });
         }
-        *next_id = ev.next_id;
-        Ok(RunOut {
-            value: v,
-            reqs: ev.reqs,
-            errors: ev.errors,
-            misses: ev.misses,
-        })
+        Err(Error::Session("internal error: sampled re-verification pass did not complete".into()))
     }
 }
 
@@ -1454,6 +1479,14 @@ impl<S: Send + Sync> Plan<S> {
             base_href: Some(base_href.map(str::to_string)),
             groups_mode: false,
             group_cur: None,
+            node_text_skips: HashMap::new(),
+            sample_phases: HashMap::new(),
+            sample_local: HashMap::new(),
+            skipped_sampled: HashSet::new(),
+            force_verify_keys: HashSet::new(),
+            escalated_dirty: HashSet::new(),
+            verified_keys: HashSet::new(),
+            reverify_needed: false,
         };
         let ctx: Val<Nd<D>> = Val::V(Value::Null);
         let res = ev.run_ops(ops, Val::V(v), &ctx, idx);
@@ -1736,6 +1769,22 @@ struct Eval<'a, D: Dom> {
     groups_mode: bool,
     /// node keys of the group being mapped: selectors over exactly this group also match the group's own nodes
     group_cur: Option<Vec<usize>>,
+    /// Descendant node keys (e.g. struck `<del>` subtrees inside a price container) excluded when reading node text
+    node_text_skips: HashMap<usize, HashSet<usize>>,
+    /// Reuse the same per-key phase when rechecking a document.
+    sample_phases: HashMap<String, u64>,
+    /// Number of `mode="sampled"` checks evaluated so far in this pass per adaptive key.
+    sample_local: HashMap<String, u64>,
+    /// Adaptive keys that had at least one skipped check during pass 0.
+    skipped_sampled: HashSet<String>,
+    /// Keys forced into full verification (e.g. on pass 1 after late-card degradation).
+    force_verify_keys: HashSet<String>,
+    /// Keys that experienced degradation during this document (prevents clean decay).
+    escalated_dirty: HashSet<String>,
+    /// Sampled keys that ran full verification at least once in this document.
+    verified_keys: HashSet<String>,
+    /// Set when a sampled key detected degradation after an earlier card in the same doc was skipped.
+    reverify_needed: bool,
 }
 
 /// Results of the leading selectors of a record's fields, found by one `Dom::select_multi` walk.
@@ -2000,6 +2049,7 @@ impl<'a, D: Dom> Eval<'a, D> {
             }
             CExpr::Pipe(ops) => {
                 let mark = self.pending.len();
+                let saved_skips = std::mem::take(&mut self.node_text_skips);
                 let mut cur = ctx.clone();
                 let mut start = 0usize;
                 if let Some(first) = ops.first() {
@@ -2008,7 +2058,9 @@ impl<'a, D: Dom> Eval<'a, D> {
                         start = 1;
                     }
                 }
-                cur = self.run_ops(&ops[start..], cur, ctx, idx)?;
+                let pipe_res = self.run_ops(&ops[start..], cur, ctx, idx);
+                self.node_text_skips = saved_skips;
+                cur = pipe_res?;
                 if self.is_missing(&cur) {
                     // the pipeline produced nothing: do not let it teach the adaptive store anything
                     self.pending.truncate(mark);
@@ -2031,7 +2083,7 @@ impl<'a, D: Dom> Eval<'a, D> {
         let mut i = 0usize;
         while i < ops.len() {
             if i + 1 < ops.len() {
-                if self.pending.is_empty() {
+                if self.pending.is_empty() && self.node_text_skips.is_empty() {
                     enum Conversion {
                         Float,
                         Int,
@@ -2620,6 +2672,15 @@ impl<'a, D: Dom> Eval<'a, D> {
         }
     }
 
+    fn note_sampled_degradation(&mut self, key: &str) {
+        self.escalated_dirty.insert(key.to_string());
+        self.plan.samples.escalate(key, 8);
+        if self.skipped_sampled.contains(key) {
+            self.force_verify_keys.insert(key.to_string());
+            self.reverify_needed = true;
+        }
+    }
+
     fn str_op(
         &self,
         op: &str,
@@ -2710,6 +2771,9 @@ impl<'a, D: Dom> Eval<'a, D> {
                 key,
                 threshold,
                 multi,
+                mode,
+                role,
+                sample_rate,
             } => {
                 let ctxs: Vec<Nd<D>> = match &cur {
                     Val::Node(n) => vec![n.clone()],
@@ -2723,6 +2787,12 @@ impl<'a, D: Dom> Eval<'a, D> {
                     }
                 };
                 let plan = self.plan;
+                // Reserve a phase even on the first document that learns the fingerprint.
+                let phase = if *mode == AdaptiveMode::Sampled {
+                    *self.sample_phases.entry(key.clone()).or_insert_with(|| plan.samples.next_key_phase(key))
+                } else {
+                    0
+                };
                 let ov = self.overrides;
                 let (primary, css_now): (&D::Sel, &str) = match ov.get(key.as_str()) {
                     Some((css, s)) => (s, css.as_str()),
@@ -2742,18 +2812,180 @@ impl<'a, D: Dom> Eval<'a, D> {
                             fp,
                             heal: true,
                         });
-                    } else if !plan.store.contains(key)
-                        && !self.pending.iter().any(|p| !p.heal && p.key == *key)
-                    {
-                        let fp = adaptive::fingerprint(self.dom, &found[0], true);
-                        self.pending.push(PendingFp {
-                            key: key.clone(),
-                            fp,
-                            heal: false,
-                        });
+                        Val::Nodes(found)
+                    } else if overridden {
+                        Val::Nodes(found)
+                    } else {
+                        // get() clones the full fingerprint. Only load it for a real
+                        // verification. A missing healed key may also trigger file I/O.
+                        let base = match mode {
+                            AdaptiveMode::Missing => {
+                                if plan.store.contains(key) {
+                                    return Ok(Val::Nodes(found));
+                                }
+                                None
+                            }
+                            AdaptiveMode::Sampled if !plan.store.contains(key) => None,
+                            AdaptiveMode::Sampled => {
+                                let rate = u64::from(*sample_rate).max(1);
+                                let local = self.sample_local.entry(key.clone()).or_default();
+                                let position = phase.wrapping_add(*local);
+                                *local += 1;
+                                if position % rate != 0
+                                    && !self.force_verify_keys.contains(key)
+                                    && !plan.samples.is_escalated(key)
+                                {
+                                    self.skipped_sampled.insert(key.clone());
+                                    return Ok(Val::Nodes(found));
+                                }
+                                plan.store.get(key)
+                            }
+                            AdaptiveMode::Verify | AdaptiveMode::Strict => plan.store.get(key),
+                        };
+                        let Some(base) = base else {
+                            if !self.pending.iter().any(|p| !p.heal && p.key == *key) {
+                                let fp = adaptive::fingerprint(self.dom, &found[0], true);
+                                self.pending.push(PendingFp {
+                                    key: key.clone(),
+                                    fp,
+                                    heal: false,
+                                });
+                            }
+                            return Ok(Val::Nodes(found));
+                        };
+                        let healed_key = adaptive::healed_key(key);
+                        let healed = plan.store.get(&healed_key);
+                        let refs: Vec<&adaptive::Fingerprint> =
+                            std::iter::once(&base).chain(healed.iter()).collect();
+                        if *mode == AdaptiveMode::Sampled {
+                            self.verified_keys.insert(key.clone());
+                        }
+                        let price_role = adaptive::is_price_field(key, role.as_deref(), &base);
+                        let reject_struck = !adaptive::fp_was_struck(&base)
+                            && role.as_deref().map_or(true, |r| !r.eq_ignore_ascii_case("old_price"));
+                        let root_keys: HashSet<usize> = ctxs.iter().map(|c| self.dom.node_key(c)).collect();
+                        let dfp = adaptive::fingerprint(self.dom, &found[0], true);
+                        let struck_match = reject_struck
+                            && adaptive::node_is_non_current_price(self.dom, &found[0], &root_keys, price_role);
+                        let missing_digit = *mode == AdaptiveMode::Strict
+                            && price_role
+                            && !self.dom.text(&found[0]).chars().any(|c| c.is_ascii_digit());
+                        let multi_competitor = *mode == AdaptiveMode::Strict
+                            && !*multi
+                            && found.len() > 1
+                            && found.iter().skip(1).any(|other| {
+                                self.dom.text(other).trim() != self.dom.text(&found[0]).trim()
+                                    && (!reject_struck
+                                        || !adaptive::node_is_non_current_price(self.dom, other, &root_keys, price_role))
+                            });
+                        let mut container_ambiguous = false;
+                        if !struck_match && !missing_digit && !multi_competitor && price_role && !*multi {
+                            match adaptive::inspect_price_container(
+                                self.dom,
+                                &found[0],
+                                &plan.sels[*all],
+                                reject_struck,
+                            ) {
+                                adaptive::PriceContainerCheck::NarrowTo(clean_node) => {
+                                    if *mode == AdaptiveMode::Sampled {
+                                        self.note_sampled_degradation(key);
+                                    }
+                                    let mut fresh = adaptive::fingerprint(self.dom, &clean_node, true);
+                                    fresh.samples = base.samples.clone();
+                                    self.pending.push(PendingFp {
+                                        key: healed_key,
+                                        fp: fresh,
+                                        heal: true,
+                                    });
+                                    return Ok(Val::Nodes(vec![clean_node]));
+                                }
+                                adaptive::PriceContainerCheck::FilterSubtrees(skips) => {
+                                    if *mode == AdaptiveMode::Sampled {
+                                        self.note_sampled_degradation(key);
+                                    }
+                                    self.node_text_skips.insert(self.dom.node_key(&found[0]), skips);
+                                    return Ok(Val::Nodes(found));
+                                }
+                                adaptive::PriceContainerCheck::Ambiguous => {
+                                    container_ambiguous = true;
+                                }
+                                adaptive::PriceContainerCheck::Clean => {}
+                            }
+                        }
+                        let drift_match = !container_ambiguous
+                            && adaptive::verified_similarity_best(&refs, &dfp) < *threshold;
+                        if struck_match || drift_match || missing_digit || multi_competitor || container_ambiguous {
+                            if *mode == AdaptiveMode::Sampled {
+                                self.note_sampled_degradation(key);
+                            }
+                            let mut excluded: HashSet<usize> =
+                                if struck_match || drift_match || missing_digit || container_ambiguous {
+                                    found.iter().map(|n| self.dom.node_key(n)).collect()
+                                } else {
+                                    HashSet::new()
+                                };
+                            if container_ambiguous {
+                                let mut desc: Vec<Nd<D>> = Vec::new();
+                                for n in &found {
+                                    desc.clear();
+                                    self.dom.select(n, &plan.sels[*all], false, &mut desc);
+                                    excluded.extend(desc.iter().map(|d| self.dom.node_key(d)));
+                                }
+                            }
+                            let min_margin = if *mode == AdaptiveMode::Strict { 0.12 } else { 0.08 };
+                            let relocated = if *multi {
+                                adaptive::relocate_list(self.dom, &ctxs, &plan.sels[*all], &refs, *threshold)
+                            } else {
+                                adaptive::relocate_verified(
+                                    self.dom,
+                                    &ctxs,
+                                    &plan.sels[*all],
+                                    &refs,
+                                    *threshold,
+                                    min_margin,
+                                    &excluded,
+                                    reject_struck,
+                                    price_role,
+                                )
+                                .map(|(n, f)| (vec![n], f))
+                            };
+                            match relocated {
+                                Some((nodes, mut fresh)) => {
+                                    if price_role && !*multi {
+                                        if let Some(first) = nodes.first() {
+                                            if let adaptive::PriceContainerCheck::FilterSubtrees(skips) =
+                                                adaptive::inspect_price_container(
+                                                    self.dom,
+                                                    first,
+                                                    &plan.sels[*all],
+                                                    reject_struck,
+                                                )
+                                            {
+                                                self.node_text_skips.insert(self.dom.node_key(first), skips);
+                                            }
+                                        }
+                                    }
+                                    fresh.samples = base.samples.clone();
+                                    self.pending.push(PendingFp {
+                                        key: healed_key,
+                                        fp: fresh,
+                                        heal: true,
+                                    });
+                                    Val::Nodes(nodes)
+                                }
+                                None => {
+                                    self.note_miss(key, css_now, Some(base));
+                                    Val::Nodes(Vec::new())
+                                }
+                            }
+                        } else {
+                            Val::Nodes(found)
+                        }
                     }
-                    Val::Nodes(found)
                 } else if let Some(base) = plan.store.get(key) {
+                    if *mode == AdaptiveMode::Sampled {
+                        self.note_sampled_degradation(key);
+                    }
                     // the baseline (first learned fingerprint) is never overwritten; the last healed one is
                     // kept next to it, so repeated relocations on the new layout stay stable but one wrong
                     // relocation cannot erase what the element originally looked like
@@ -2761,13 +2993,40 @@ impl<'a, D: Dom> Eval<'a, D> {
                     let healed = plan.store.get(&healed_key);
                     let refs: Vec<&adaptive::Fingerprint> =
                         std::iter::once(&base).chain(healed.iter()).collect();
+                    let price_role = *mode != AdaptiveMode::Missing && !*multi && adaptive::is_price_field(key, role.as_deref(), &base);
+                    let reject_struck = !adaptive::fp_was_struck(&base)
+                        && role.as_deref().map_or(true, |r| !r.eq_ignore_ascii_case("old_price"));
                     let relocated = if *multi {
                         adaptive::relocate_list(self.dom, &ctxs, &plan.sels[*all], &refs, *threshold)
-                    } else {
+                    } else if *mode == AdaptiveMode::Missing {
                         adaptive::relocate(self.dom, &ctxs, &plan.sels[*all], &refs, *threshold).map(|(n, f)| (vec![n], f))
+                    } else {
+                        let min_margin = if *mode == AdaptiveMode::Strict { 0.12 } else { 0.08 };
+                        let empty_excl: HashSet<usize> = HashSet::new();
+                        adaptive::relocate_verified(
+                            self.dom,
+                            &ctxs,
+                            &plan.sels[*all],
+                            &refs,
+                            *threshold,
+                            min_margin,
+                            &empty_excl,
+                            reject_struck,
+                            price_role,
+                        )
+                        .map(|(n, f)| (vec![n], f))
                     };
                     match relocated {
                         Some((nodes, mut fresh)) => {
+                            if price_role && !*multi {
+                                if let Some(first) = nodes.first() {
+                                    if let adaptive::PriceContainerCheck::FilterSubtrees(skips) =
+                                        adaptive::inspect_price_container(self.dom, first, &plan.sels[*all], reject_struck)
+                                    {
+                                        self.node_text_skips.insert(self.dom.node_key(first), skips);
+                                    }
+                                }
+                            }
                             // the healed fingerprint remembers what the old one produced, until new values arrive
                             fresh.samples = base.samples.clone();
                             self.pending.push(PendingFp {
@@ -2786,6 +3045,27 @@ impl<'a, D: Dom> Eval<'a, D> {
                     self.note_miss(key, css_now, None);
                     Val::Nodes(Vec::new())
                 }
+            }
+            COp::Repeated { all, min_items, similarity } => {
+                let ctxs: Vec<Nd<D>> = match &cur {
+                    Val::Node(n) => vec![n.clone()],
+                    Val::Nodes(ns) => ns.clone(),
+                    Val::V(Value::Null) => return Ok(null()),
+                    other => {
+                        return self.err(
+                            "repeated",
+                            format!("selector expects a node, got {}", kind(other)),
+                        )
+                    }
+                };
+                let nodes = adaptive::discover_repeated(
+                    self.dom,
+                    &ctxs,
+                    &self.plan.sels[*all],
+                    *min_items,
+                    *similarity,
+                );
+                Val::Nodes(nodes)
             }
             COp::HasAttr(name) => Val::V(Value::Bool(match self.first_node("has_attr", &cur)? {
                 Some(n) => self.dom.attr(&n, name).is_some(),
@@ -2835,7 +3115,11 @@ impl<'a, D: Dom> Eval<'a, D> {
                         }
                         return Ok(Val::V(Value::Str(parts.join(sep.as_str()))));
                     }
-                    let mut skip: HashSet<usize> = HashSet::new();
+                    let mut skip: HashSet<usize> = self
+                        .node_text_skips
+                        .get(&self.dom.node_key(&n))
+                        .cloned()
+                        .unwrap_or_default();
                     if let Some(w) = without {
                         let mut gone: Vec<Nd<D>> = Vec::new();
                         self.dom.select(&n, &self.plan.sels[*w], false, &mut gone);
@@ -2909,7 +3193,11 @@ impl<'a, D: Dom> Eval<'a, D> {
             COp::Markdown { without } => match self.first_node("markdown", &cur)? {
                 None => null(),
                 Some(n) => {
-                    let mut skip: HashSet<usize> = HashSet::new();
+                    let mut skip: HashSet<usize> = self
+                        .node_text_skips
+                        .get(&self.dom.node_key(&n))
+                        .cloned()
+                        .unwrap_or_default();
                     if let Some(w) = without {
                         let mut gone: Vec<Nd<D>> = Vec::new();
                         self.dom.select(&n, &self.plan.sels[*w], false, &mut gone);
@@ -3507,7 +3795,15 @@ impl<'a, D: Dom> Eval<'a, D> {
                 None => null(),
             },
             COp::Text => match self.first_node("text", &cur)? {
-                Some(n) => Val::V(Value::Str(self.dom.text(&n))),
+                Some(n) => {
+                    if let Some(skips) = self.node_text_skips.get(&self.dom.node_key(&n)) {
+                        let mut parts: Vec<String> = Vec::new();
+                        self.dom.text_parts(&n, skips, &mut parts);
+                        Val::V(Value::Str(parts.join("")))
+                    } else {
+                        Val::V(Value::Str(self.dom.text(&n)))
+                    }
+                }
                 None => null(),
             },
             COp::Html | COp::InnerHtml => {

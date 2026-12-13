@@ -1,5 +1,12 @@
 # Changelog
 
+## 9.1.6
+
+- Route multiple HTML layouts with TemplateRouter and SchemaRegistry, reconcile DOM and JSON-LD, and validate candidate schemas on held-out examples.
+- Add adaptive verification, sampling, data contracts and Crawl4AI prompt helpers. Avoid loading fingerprints for unchanged selectors.
+- Preserve failed fetch occurrences during recovery, reject local conflicts before follow and classify catalogs before splitting them into items.
+- Bound XPath evaluation and update the English and Russian guides.
+
 ## 9.1.5
 
 - Support HTML fragment parsing contexts (`fragment=`), additional CSS and XPath cases, and paragraph text around `optgroup` outside `select`.

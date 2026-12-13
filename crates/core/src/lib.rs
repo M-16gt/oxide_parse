@@ -45,7 +45,7 @@ pub use engine::{available, compile, compile_with, compile_with_options, Detaile
 pub use error::{Error, ErrorInfo, Result};
 pub use indexmap::IndexMap;
 pub use exec::{RepairRequest, Request, Session};
-pub use ir::{Expr, OnError, Op};
+pub use ir::{AdaptiveMode, Expr, OnError, Op};
 pub use plan::Plan;
 pub use value::Value;
 

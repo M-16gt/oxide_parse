@@ -230,12 +230,18 @@ def _launch_cdp_browser(routes: dict[str, bytes]):
     try:
         active_file = pathlib.Path(tmp_dir) / "DevToolsActivePort"
         deadline = time.monotonic() + 15.0
-        while not active_file.exists() or active_file.stat().st_size == 0:
+        # Edge can hold an exclusive write handle briefly after creating the file.
+        while True:
+            try:
+                lines = active_file.read_text(encoding="utf-8").splitlines()
+            except (FileNotFoundError, PermissionError):
+                lines = []
+            if len(lines) >= 2 and lines[0].strip().isdigit():
+                cdp_port = int(lines[0].strip())
+                break
             if time.monotonic() > deadline:
                 raise TimeoutError("Timed out waiting for DevToolsActivePort")
             time.sleep(0.05)
-        lines = active_file.read_text(encoding="utf-8").splitlines()
-        cdp_port = int(lines[0].strip())
         # Discover page target WebSocket URL
         ws_url = None
         for _ in range(40):

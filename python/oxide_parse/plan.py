@@ -32,6 +32,44 @@ from .formats import FORMATS
 Backend = Union[Literal["html", "auto", "stream", "lite", "scraper", "json", "xml"], str]
 
 
+class _FetchReplay:
+    """Record fetch outcomes by `(request, occurrence)` so retries replay without merging distinct calls."""
+
+    def __init__(self, fn: Optional[Callable[..., Any]], *, dedup: bool = False) -> None:
+        self._fn = fn
+        self._dedup = dedup
+        self._tape: Dict[str, List[Tuple[Any, Optional[Exception]]]] = {}
+
+    def pass_fetcher(self) -> Optional[Callable[..., Any]]:
+        if self._fn is None:
+            return None
+        cursors: Dict[str, int] = {}
+        fn = self._fn
+        dedup = self._dedup
+        tape = self._tape
+
+        def _cached(**req: Any) -> Any:
+            key = json.dumps(req, sort_keys=True, default=str)
+            bucket = tape.setdefault(key, [])
+            idx = 0 if dedup else cursors.get(key, 0)
+            cursors[key] = idx + 1
+            if idx == len(bucket):
+                try:
+                    value = fn(**req)
+                except Exception as exc:
+                    # Failed calls also consume an occurrence, even under on_error="null".
+                    bucket.append((None, exc))
+                    raise
+                bucket.append((value, None))
+                return value
+            value, error = bucket[idx]
+            if error is not None:
+                raise error.with_traceback(None)
+            return value
+
+        return _cached
+
+
 class OxideParseFallbackWarning(UserWarning):
     """Warning emitted when `backend="auto"` falls back from `stream` to a DOM engine."""
 
@@ -91,6 +129,41 @@ _WHATWG_ALIASES: Dict[str, Optional[str]] = {
     "x-user-defined": None,
 }
 
+# Python codecs that WHATWG does not support. Honouring them lets an attacker-controlled `<meta charset>`,
+# `Content-Type` or XML declaration smuggle markup that is invisible in raw bytes (`+ADw-script+AD4-` in UTF-7,
+# `\u003cscript\u003e` in unicode_escape) past any sanitizer looking at the undecoded payload.
+_UNSAFE_CODEC_NAMES = frozenset(
+    {
+        "utf-7",
+        "utf_7",
+        "utf7",
+        "unicode-1-1-utf-7",
+        "unicode_escape",
+        "unicode-escape",
+        "raw_unicode_escape",
+        "raw-unicode-escape",
+        "punycode",
+        "idna",
+        "undefined",
+        "mbcs",
+        "oem",
+        "rot_13",
+        "rot13",
+        "base64_codec",
+        "base64",
+        "hex_codec",
+        "hex",
+        "bz2_codec",
+        "bz2",
+        "zlib_codec",
+        "zlib",
+        "uu_codec",
+        "uu",
+        "quopri_codec",
+        "quopri",
+    }
+)
+
 
 def _resolve_codec(label: Optional[str], *, allow_sig: bool = False) -> Optional[str]:
     if not label:
@@ -113,9 +186,13 @@ def _resolve_codec(label: Optional[str], *, allow_sig: bool = False) -> Optional
         norm = "gb18030"
     elif norm in ("ks_c_5601-1987", "korean", "euc-kr", "cseuckr"):
         norm = "cp949"
+    if norm in _UNSAFE_CODEC_NAMES:
+        return None
     try:
-        codecs.lookup(norm)
+        info = codecs.lookup(norm)
     except LookupError:
+        return None
+    if info.name in _UNSAFE_CODEC_NAMES or not getattr(info, "_is_text_encoding", True):
         return None
     return norm
 
@@ -200,7 +277,7 @@ def decode_html(
     """Decode HTML bytes using BOM, explicit `encoding`, HTTP `Content-Type`, or `<meta charset>`.
 
     Falls back to UTF-8 with replacement characters when no charset hint is declared or when a declared charset
-    name is unknown or disallowed under WHATWG encoding rules.
+    name is unknown, disallowed under WHATWG encoding rules (such as UTF-7), or not a text encoding.
 
     Args:
         data: HTML text or raw bytes (`str`, `bytes`, or `bytearray`).
@@ -232,11 +309,75 @@ def decode_html(
         return raw.decode("utf-8", errors="replace")
 
 
-_PDF_STREAM_RE = re.compile(rb"(<<(?:(?!<<).)*?>>)?\s*stream(?:\r\n|\n|\r)(.*?)(?:\r\n|\n|\r)?endstream", re.DOTALL)
-_PDF_BFCHAR_RE = re.compile(rb"beginbfchar\s*(.*?)\s*endbfchar", re.DOTALL)
-_PDF_BFRANGE_RE = re.compile(rb"beginbfrange\s*(.*?)\s*endbfrange", re.DOTALL)
+# --- PDF extraction limits (hostile PDFs must cost O(input), never O(input^2) or O(2^n) memory) ---------------------
+_PDF_MAX_INPUT_BYTES = 128 * 1024 * 1024
+_PDF_MAX_STREAMS = 20_000
+_PDF_MAX_STREAM_BYTES = 64 * 1024 * 1024
+_PDF_MAX_TOTAL_BYTES = 128 * 1024 * 1024
+_PDF_MAX_CMAP_ENTRIES = 65_536
+_PDF_MAX_CMAP_HEX_DIGITS = 8
+_PDF_MAX_TOKENS = 65_536
+_PDF_HEADER_WINDOW = 4096
 _PDF_HEX_PAIR_RE = re.compile(rb"<([0-9A-Fa-f]+)>")
-_PDF_BFRANGE_LINE_RE = re.compile(rb"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*(?:\[(.*?)\]|<([0-9A-Fa-f]+)>)", re.DOTALL)
+_PDF_CMAP_TOKEN_RE = re.compile(rb"<([0-9A-Fa-f]+)>|(\[)|(\])")
+
+
+def _pdf_limit_error(what: str, limit: int) -> ValueError:
+    return ValueError(f"extract_pdf_text(): {what} exceeds the {limit}-byte/entry safety limit")
+
+
+def _pdf_iter_streams(raw: bytes) -> List[Tuple[bytes, bytes]]:
+    """Return `(dictionary, payload)` for every `stream ... endstream` using linear `bytes.find`."""
+    out: List[Tuple[bytes, bytes]] = []
+    pos = 0
+    while True:
+        k = raw.find(b"stream", pos)
+        if k < 0:
+            break
+        s = k + 6
+        if k > 0 and (65 <= raw[k - 1] <= 90 or 97 <= raw[k - 1] <= 122):
+            pos = s
+            continue
+        if raw.startswith(b"\r\n", s):
+            s += 2
+        elif raw[s : s + 1] in (b"\n", b"\r"):
+            s += 1
+        else:
+            pos = s
+            continue
+        e = raw.find(b"endstream", s)
+        if e < 0:
+            break
+        lo = max(pos, k - _PDF_HEADER_WINDOW)
+        hs = raw.rfind(b"<<", lo, k)
+        seg = raw[hs:k].rstrip() if hs >= 0 else b""
+        header = seg if seg.endswith(b">>") else b""
+        if not header and b">>" in raw[s:e]:
+            # Likely a spurious `stream\n` inside comments or content before the real object dictionary.
+            pos = s
+            continue
+        payload = raw[s:e]
+        for eol in (b"\r\n", b"\n", b"\r"):
+            if payload.endswith(eol):
+                payload = payload[: -len(eol)]
+                break
+        out.append((header, payload))
+        if len(out) > _PDF_MAX_STREAMS:
+            raise _pdf_limit_error("number of streams", _PDF_MAX_STREAMS)
+        pos = e + 9
+    return out
+
+
+def _pdf_inflate(payload: bytes, budget: int) -> Optional[bytes]:
+    """Bounded FlateDecode: never materialize more than `budget` bytes (zip-bomb guard)."""
+    d = zlib.decompressobj()
+    try:
+        data = d.decompress(payload, budget + 1)
+    except zlib.error:
+        return None
+    if len(data) > budget or d.unconsumed_tail:
+        raise _pdf_limit_error("decompressed stream size", budget)
+    return data
 
 
 def _pdf_hex_to_str(hex_bytes: str) -> str:
@@ -246,32 +387,70 @@ def _pdf_hex_to_str(hex_bytes: str) -> str:
     return raw.decode("latin-1", errors="replace")
 
 
+def _pdf_cmap_blocks(chunk: bytes, begin: bytes, end: bytes) -> List[bytes]:
+    blocks: List[bytes] = []
+    pos = 0
+    while True:
+        b = chunk.find(begin, pos)
+        if b < 0:
+            break
+        b += len(begin)
+        e = chunk.find(end, b)
+        if e < 0:
+            break
+        blocks.append(chunk[b:e])
+        pos = e + len(end)
+    return blocks
+
+
+def _pdf_cmap_put(cmap: Dict[int, Tuple[int, str]], code: int, width: int, text: str) -> None:
+    if code not in cmap and len(cmap) >= _PDF_MAX_CMAP_ENTRIES:
+        raise _pdf_limit_error("ToUnicode CMap entry count", _PDF_MAX_CMAP_ENTRIES)
+    cmap[code] = (width, text)
+
+
 def _pdf_parse_cmap(chunk: bytes, cmap: Dict[int, Tuple[int, str]]) -> None:
-    for block in _PDF_BFCHAR_RE.findall(chunk):
+    for block in _pdf_cmap_blocks(chunk, b"beginbfchar", b"endbfchar"):
         tokens = _PDF_HEX_PAIR_RE.findall(block)
         for i in range(0, len(tokens) - 1, 2):
-            src_hex = tokens[i].decode("ascii")
-            dst_hex = tokens[i + 1].decode("ascii")
-            cmap[int(src_hex, 16)] = (len(src_hex), _pdf_hex_to_str(dst_hex))
-    for block in _PDF_BFRANGE_RE.findall(chunk):
-        for m in _PDF_BFRANGE_LINE_RE.finditer(block):
-            start_hex = m.group(1).decode("ascii")
-            end_hex = m.group(2).decode("ascii")
-            start = int(start_hex, 16)
-            end = int(end_hex, 16)
-            if end < start or end - start > 4096:
+            if len(tokens[i]) > _PDF_MAX_CMAP_HEX_DIGITS:
                 continue
+            src_hex = tokens[i].decode("ascii")
+            _pdf_cmap_put(cmap, int(src_hex, 16), len(src_hex), _pdf_hex_to_str(tokens[i + 1].decode("ascii")))
+    for block in _pdf_cmap_blocks(chunk, b"beginbfrange", b"endbfrange"):
+        toks = [(m.group(1), m.group(2), m.group(3)) for m in _PDF_CMAP_TOKEN_RE.finditer(block)]
+        i = 0
+        while i + 2 < len(toks):
+            a, b, c = toks[i], toks[i + 1], toks[i + 2]
+            if a[0] is None or b[0] is None or len(a[0]) > _PDF_MAX_CMAP_HEX_DIGITS or len(b[0]) > _PDF_MAX_CMAP_HEX_DIGITS:
+                i += 1
+                continue
+            start_hex, start, end = a[0].decode("ascii"), int(a[0], 16), int(b[0], 16)
             width = len(start_hex)
-            if m.group(3) is not None:
-                arr = _PDF_HEX_PAIR_RE.findall(m.group(3))
-                for offset, h in enumerate(arr):
+            if c[0] is not None:  # <start> <end> <dst>
+                i += 3
+                if end < start or end - start > 4096:
+                    continue
+                base_val = int(c[0], 16)
+                for offset in range(end - start + 1):
+                    cp = base_val + offset
+                    _pdf_cmap_put(cmap, start + offset, width, chr(cp) if cp <= 0x10FFFF else "\ufffd")
+            elif c[1] is not None:  # <start> <end> [ <dst> <dst> ... ]
+                j = i + 3
+                dsts: List[bytes] = []
+                while j < len(toks) and toks[j][2] is None:
+                    if toks[j][0] is not None:
+                        dsts.append(toks[j][0])
+                    j += 1
+                i = j + 1
+                if end < start or end - start > 4096:
+                    continue
+                for offset, h in enumerate(dsts):
                     if start + offset > end:
                         break
-                    cmap[start + offset] = (width, _pdf_hex_to_str(h.decode("ascii")))
-            elif m.group(4) is not None:
-                base_val = int(m.group(4).decode("ascii"), 16)
-                for offset in range(end - start + 1):
-                    cmap[start + offset] = (width, chr(base_val + offset))
+                    _pdf_cmap_put(cmap, start + offset, width, _pdf_hex_to_str(h.decode("ascii")))
+            else:
+                i += 1
 
 
 def _pdf_decode_literal(raw: bytes) -> str:
@@ -364,6 +543,8 @@ def _pdf_scan_text_ops(stream_bytes: bytes, cmap: Dict[int, Tuple[int, str]]) ->
             nl = stream_bytes.find(b"\n", i)
             i = n if nl < 0 else nl + 1
             continue
+        if len(tokens) >= _PDF_MAX_TOKENS:
+            tokens.clear()
         if c == 40:  # ( literal string )
             depth = 1
             j = i + 1
@@ -457,22 +638,28 @@ def extract_pdf_text(
     source: Union[str, os.PathLike[str], bytes, bytearray, Any],
     *,
     ocr: Optional[Callable[[bytes], str]] = None,
+    allow_paths: bool = True,
 ) -> str:
     """Extract readable text from a PDF document, invoking `ocr(pdf_bytes)` when no embedded text is present.
 
     Supports uncompressed and `FlateDecode` PDF content streams as well as `ToUnicode` CMap tables, literal
-    PDF strings, and UTF-16BE / hex glyph strings without external dependencies.
+    PDF strings, and UTF-16BE / hex glyph strings without external dependencies. Enforces linear scanning and
+    resource caps (128 MiB input, 20,000 streams, 64 MiB per decompressed stream, 128 MiB total decompressed,
+    65,536 CMap entries).
 
     Args:
         source: Raw PDF `bytes`/`bytearray`, filesystem path (`str`/`PathLike`), or readable binary `.read()` stream.
         ocr: Optional OCR fallback callback invoked with the raw PDF bytes when embedded text is empty.
+        allow_paths: When `False`, reject `str`/`PathLike` filesystem path inputs (pass raw `bytes` or streams when
+            handling untrusted inputs to avoid path probing).
 
     Returns:
         Extracted Unicode text joined with newlines.
 
     Raises:
         TypeError: If `source` is unsupported or `ocr` returns a non-string object.
-        ValueError: If the payload does not start with a `%PDF-` header.
+        ValueError: If the payload does not start with a `%PDF-` header, exceeds a safety limit, or
+            `allow_paths=False` receives a filesystem path.
 
     Examples:
         >>> from oxide_parse import extract_pdf_text
@@ -484,28 +671,40 @@ def extract_pdf_text(
         raw = bytes(source)
     elif isinstance(source, (str, os.PathLike)):
         if isinstance(source, str) and source.startswith("%PDF-"):
-            raw = source.encode("latin-1")
+            raw = source.encode("latin-1", errors="replace")
+        elif not allow_paths:
+            raise ValueError("extract_pdf_text(): filesystem paths are disabled when allow_paths=False")
         else:
-            raw = pathlib.Path(source).read_bytes()
+            path = pathlib.Path(source)
+            if path.stat().st_size > _PDF_MAX_INPUT_BYTES:
+                raise _pdf_limit_error("input size", _PDF_MAX_INPUT_BYTES)
+            raw = path.read_bytes()
     elif hasattr(source, "read"):
-        data = source.read()
-        raw = bytes(data) if isinstance(data, (bytes, bytearray)) else str(data).encode("latin-1")
+        try:
+            data = source.read(_PDF_MAX_INPUT_BYTES + 1)
+        except TypeError:
+            data = source.read()
+        raw = bytes(data) if isinstance(data, (bytes, bytearray)) else str(data).encode("latin-1", errors="replace")
     else:
         raise TypeError(f"extract_pdf_text() expects bytes, path, or binary stream, got {type(source).__name__}")
 
+    if len(raw) > _PDF_MAX_INPUT_BYTES:
+        raise _pdf_limit_error("input size", _PDF_MAX_INPUT_BYTES)
     if not raw.lstrip().startswith(b"%PDF-"):
         raise ValueError("extract_pdf_text(): invalid PDF payload (missing %PDF- header)")
 
     decompressed_streams: List[bytes] = []
     cmap: Dict[int, Tuple[int, str]] = {}
-    for m in _PDF_STREAM_RE.finditer(raw):
-        header = m.group(1) or b""
-        payload = m.group(2)
+    total = 0
+    for header, payload in _pdf_iter_streams(raw):
         if b"/FlateDecode" in header or b"/Fl" in header:
-            try:
-                payload = zlib.decompress(payload)
-            except zlib.error:
+            inflated = _pdf_inflate(payload, min(_PDF_MAX_STREAM_BYTES, _PDF_MAX_TOTAL_BYTES - total))
+            if inflated is None:
                 continue
+            payload = inflated
+        total += len(payload)
+        if total > _PDF_MAX_TOTAL_BYTES:
+            raise _pdf_limit_error("total stream size", _PDF_MAX_TOTAL_BYTES)
         if b"beginbfchar" in payload or b"beginbfrange" in payload:
             _pdf_parse_cmap(payload, cmap)
         decompressed_streams.append(payload)
@@ -1906,7 +2105,19 @@ class Plan:
         state = self.export_adaptive_store() if self._adaptive_store is None else None
         plan = Plan(ir, self._backend, adaptive_store=self._adaptive_store, adaptive_state=state, engine_strict=self._engine_strict, _ir=True)
         plan._core.forget_adaptive_keys(list(mapping))
+        plan._import_sample_state(self._export_sample_state())
         return plan
+
+    def _export_sample_state(self) -> Optional[str]:
+        fn = getattr(self._core, "export_sample_state", None)
+        return str(fn()) if fn is not None else None
+
+    def _import_sample_state(self, state: Optional[str]) -> None:
+        if state is None:
+            return
+        fn = getattr(self._core, "import_sample_state", None)
+        if fn is not None:
+            fn(state)
 
     def repair_request(self, source: Any, *, meta: Optional[dict] = None, max_chars: int = 20000) -> Optional[Dict[str, Any]]:
         """Run extraction and build a ready-to-send repair payload dictionary if any `adaptive` selector missed.
@@ -1956,8 +2167,17 @@ class Plan:
         fetch: Optional[Callable[..., Any]] = None,
         repair_batch: Optional[Callable[[Dict[str, Any]], Optional[Dict[str, str]]]] = None,
         validate_repair: Optional[Union[Callable[..., Any], Dict[str, Any]]] = None,
+        contract: Any = None,
+        validation_samples: Optional[Sequence[Any]] = None,
+        protect_fingerprints: bool = False,
+        on_reject: Literal["pre_repair", "null", "raise"] = "pre_repair",
+        dedup_fetch: bool = False,
     ) -> RepairResult:
         """Extract `source`, invoke `repair` / `repair_batch` on broken selectors, re-run, and return a patched `Plan`.
+
+        When `contract`, `validation_samples`, or `protect_fingerprints=True` are provided, repair candidates are
+        evaluated in an isolated in-memory `Plan` copy and rejected before mutating `self` or `adaptive_store` if
+        classification, holdout samples, or the `DataContract` fail.
 
         Args:
             source: Input document.
@@ -1966,6 +2186,16 @@ class Plan:
             fetch: Fetch callback if the schema uses `follow` or `paginate`.
             repair_batch: Batch repair callback grouping fields by container skeleton.
             validate_repair: Optional post-repair validator mapping or callable.
+            contract: Optional `DataContract` (or dict spec) that repaired output must satisfy before promotion.
+            validation_samples: Optional holdout documents that a repaired selector mapping must also pass on.
+            protect_fingerprints: When `True`, block `auth_wall` / `challenge_stub` / `incomplete_shell` inputs and avoid
+                mutating learned fingerprints on `empty_results` pages.
+            on_reject: Policy when a repair or post-check violates `contract` / `validation_samples`:
+                `"pre_repair"` (default, returns pre-repair output), `"null"` (returns `None`), or `"raise"`
+                (raises `ContractViolationError`).
+            dedup_fetch: When `False` (default), identical `fetch` requests replay by occurrence index within this
+                call so independent `follow` fields keep distinct responses. Exceptions also consume a position.
+                Set `True` to share the first response or exception across identical requests in this call.
 
         Returns:
             `RepairResult(data, plan, repaired, errors, misses)`.
@@ -1978,18 +2208,176 @@ class Plan:
             >>> res.repaired, res.data, res.plan.extract("<div><em class='new'>$9</em></div>")
             (True, {'price': '$5'}, {'price': '$9'})
         """
-        det = self._drive(
-            source,
-            meta,
-            fetch,
-            repair,
-            repair_batch=repair_batch,
-            validate_repair=validate_repair,
-            legacy_repair_payload=True,
-        ).detailed()
-        if det.repairs:
-            return RepairResult(det.data, self.with_selectors(det.repairs), True, det.errors, det.misses)
-        return RepairResult(det.data, self, False, det.errors, det.misses)
+        def _iso_copy(ir_doc: Any, state: Optional[str], sample_state: Optional[str] = None) -> "Plan":
+            copy = Plan(
+                ir_doc,
+                self._backend,
+                adaptive_store=None,
+                adaptive_state=state,
+                engine_strict=self._engine_strict,
+                _ir=True,
+            )
+            copy._import_sample_state(sample_state)
+            return copy
+
+        def _promote_state(src_plan: "Plan", dst_plan: "Plan", base_json: str) -> None:
+            new_json = src_plan.export_adaptive_store()
+            if new_json != base_json:
+                dst_plan.import_adaptive_store(new_json)
+            dst_plan._import_sample_state(src_plan._export_sample_state())
+
+        if protect_fingerprints and isinstance(source, str):
+            from .resilience import classify_document
+
+            pcls = classify_document(source)
+            if not pcls.is_valid_sample:
+                return RepairResult(
+                    None,
+                    self,
+                    False,
+                    [{"path": "$", "message": f"blocked {pcls.kind}: {pcls.reason}"}],
+                    [],
+                )
+            if pcls.kind == "empty_results":
+                empty_fetch = _FetchReplay(fetch, dedup=True).pass_fetcher() if dedup_fetch else fetch
+                iso_det = (
+                    _iso_copy(self._ir, self.export_adaptive_store(), self._export_sample_state())
+                    ._drive(source, meta, empty_fetch, None)
+                    .detailed()
+                )
+                return RepairResult(iso_det.data, self, False, iso_det.errors, [])
+
+        if contract is None and validation_samples is None:
+            direct_fetch = _FetchReplay(fetch, dedup=True).pass_fetcher() if dedup_fetch else fetch
+            det = self._drive(
+                source,
+                meta,
+                direct_fetch,
+                repair,
+                repair_batch=repair_batch,
+                validate_repair=validate_repair,
+                legacy_repair_payload=True,
+            ).detailed()
+            if det.repairs:
+                return RepairResult(det.data, self.with_selectors(det.repairs), True, det.errors, det.misses)
+            return RepairResult(det.data, self, False, det.errors, det.misses)
+
+        from .resilience import ContractViolationError, DataContract, evaluate_contract
+
+        dc = DataContract.from_dict(contract) if isinstance(contract, dict) else contract
+        source_replay = _FetchReplay(fetch, dedup=dedup_fetch)
+        base_state = self.export_adaptive_store()
+        base_sample_state = self._export_sample_state()
+        pre_plan = _iso_copy(self._ir, base_state, base_sample_state)
+        pre_det = pre_plan._drive(source, meta, source_replay.pass_fetcher(), None).detailed()
+        if not pre_det.misses:
+            if dc is not None:
+                pre_rep = evaluate_contract(dc, pre_det)
+                if not pre_rep.passed:
+                    self._import_sample_state(pre_plan._export_sample_state())
+                    msg = f"contract violation: {'; '.join(pre_rep.reasons)}"
+                    errs = [*pre_det.errors, {"path": "$", "message": msg}]
+                    out_val = None if on_reject == "null" else pre_det.data
+                    if on_reject == "raise":
+                        raise ContractViolationError(
+                            msg,
+                            report=pre_rep,
+                            detailed=Detailed(out_val, errs, pre_det.misses, {}),
+                        )
+                    return RepairResult(out_val, self, False, errs, pre_det.misses)
+            _promote_state(pre_plan, self, base_state)
+            return RepairResult(pre_det.data, self, False, pre_det.errors, pre_det.misses)
+
+        iso_det = (
+            _iso_copy(self._ir, base_state, base_sample_state)
+            ._drive(
+                source,
+                meta,
+                source_replay.pass_fetcher(),
+                repair,
+                repair_batch=repair_batch,
+                validate_repair=validate_repair,
+                legacy_repair_payload=True,
+            )
+            .detailed()
+        )
+        if not iso_det.repairs:
+            self._import_sample_state(pre_plan._export_sample_state())
+            if dc is not None:
+                miss_rep = evaluate_contract(dc, pre_det)
+                if not miss_rep.passed:
+                    msg = f"contract violation: {'; '.join(miss_rep.reasons)}"
+                    errs = [*pre_det.errors, {"path": "$", "message": msg}]
+                    out_val = None if on_reject == "null" else pre_det.data
+                    if on_reject == "raise":
+                        raise ContractViolationError(
+                            msg,
+                            report=miss_rep,
+                            detailed=Detailed(out_val, errs, pre_det.misses, {}),
+                        )
+                    return RepairResult(out_val, self, False, errs, pre_det.misses)
+            return RepairResult(pre_det.data, self, False, pre_det.errors, pre_det.misses)
+
+        reject_reason: Optional[str] = None
+        last_rep: Optional[Any] = None
+        verified_source_det: Optional[Detailed] = None
+        verified_cand_state: Optional[str] = None
+        verified_sample_state: Optional[str] = None
+        try:
+            seen: set = set()
+            cand_ir = _replace_adaptive(self._ir, iso_det.repairs, seen)
+            cand_plan = _iso_copy(cand_ir, base_state, base_sample_state)
+            cand_plan._core.forget_adaptive_keys(list(iso_det.repairs))
+            samples = [source, *(validation_samples or ())]
+            for idx, sample_doc in enumerate(samples):
+                sample_fetch = (
+                    source_replay.pass_fetcher()
+                    if idx == 0
+                    else _FetchReplay(fetch, dedup=dedup_fetch).pass_fetcher()
+                )
+                sample_det = cand_plan._drive(sample_doc, meta, sample_fetch, None).detailed()
+                if idx == 0:
+                    verified_source_det = sample_det
+                    verified_cand_state = cand_plan.export_adaptive_store()
+                    verified_sample_state = cand_plan._export_sample_state()
+                else:
+                    verified_sample_state = cand_plan._export_sample_state()
+                if dc is not None:
+                    rep = evaluate_contract(dc, sample_det)
+                    if not rep.passed:
+                        last_rep = rep
+                        reject_reason = f"sample {idx}: {'; '.join(rep.reasons)}"
+                        break
+                elif sample_det.errors or sample_det.misses or sample_det.data in (None, [], {}):
+                    reject_reason = f"sample {idx}: validation extraction returned incomplete or empty output"
+                    break
+        except (ValueError, KeyError, RuntimeError) as exc:
+            reject_reason = str(exc)
+
+        if reject_reason is not None or verified_source_det is None:
+            self._import_sample_state(pre_plan._export_sample_state())
+            reject_msg = f"repair rejected: {reject_reason or 'validation did not complete'}"
+            errs = [*pre_det.errors, {"path": "$", "message": reject_msg}]
+            out_val = None if on_reject == "null" else pre_det.data
+            if on_reject == "raise":
+                raise ContractViolationError(
+                    reject_msg,
+                    report=last_rep,
+                    detailed=Detailed(out_val, errs, pre_det.misses, {}),
+                )
+            return RepairResult(out_val, self, False, errs, pre_det.misses)
+
+        patched = self.with_selectors(iso_det.repairs)
+        if verified_cand_state:
+            patched.import_adaptive_store(verified_cand_state)
+        patched._import_sample_state(verified_sample_state)
+        return RepairResult(
+            verified_source_det.data,
+            patched,
+            True,
+            verified_source_det.errors,
+            verified_source_det.misses,
+        )
 
     def run_native(self, source: Any) -> int:
         """Parse and extract in Rust without constructing Python objects, returning extracted value count.

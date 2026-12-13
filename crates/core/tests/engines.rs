@@ -509,3 +509,179 @@ fn optgroup_outside_select_preserves_paragraph_text() {
         assert_eq!(plan.extract(html, Value::Null).unwrap().to_json(), json!({"text": "hello"}), "{engine}");
     }
 }
+
+#[test]
+fn adaptive_v3_price_container_struck_and_ambiguous_lite_and_scraper() {
+    let init_html = "<article><span class=\"price\">100</span></article>";
+    let compact_struck = "<article><span class=\"price\"><del>100</del><strong>70</strong></span></article>";
+    let loose_struck = "<article><span class=\"price\"><del>100</del>70</span></article>";
+    let multi_price = "<article><span class=\"price\"><strong>70</strong><strong>80</strong></span></article>";
+
+    for engine in ["lite", "scraper"] {
+        for mode in ["verify", "strict"] {
+            let ir = Expr::from_json(&format!(
+                r#"{{"object":{{"price":{{"pipe":[{{"adaptive":{{"css":".price","key":"price","mode":"{mode}","role":"price"}}}},"text","float"]}}}}}}"#
+            ))
+            .unwrap();
+            let p1 = compile(&ir, engine).unwrap();
+            assert_eq!(p1.extract(init_html, Value::Null).unwrap().to_json(), json!({"price": 100.0}), "{engine}/{mode}");
+            assert_eq!(p1.extract(compact_struck, Value::Null).unwrap().to_json(), json!({"price": 70.0}), "{engine}/{mode} compact");
+
+            let p2 = compile(&ir, engine).unwrap();
+            assert_eq!(p2.extract(init_html, Value::Null).unwrap().to_json(), json!({"price": 100.0}), "{engine}/{mode} init2");
+            assert_eq!(p2.extract(loose_struck, Value::Null).unwrap().to_json(), json!({"price": 70.0}), "{engine}/{mode} loose");
+        }
+
+        let strict_ir = Expr::from_json(
+            r#"{"object":{"price":{"pipe":[{"adaptive":{"css":".price","key":"price","mode":"strict","role":"price"}},"text","float"]}}}"#,
+        )
+        .unwrap();
+        let p3 = compile(&strict_ir, engine).unwrap();
+        assert_eq!(p3.extract(init_html, Value::Null).unwrap().to_json(), json!({"price": 100.0}));
+        let det = p3.extract_detailed(multi_price, Value::Null).unwrap();
+        assert_eq!(det.value.to_json(), json!({"price": null}), "{engine} ambiguous should yield null");
+        assert!(!det.misses.is_empty(), "{engine} ambiguous should emit miss");
+
+        // P0-05: field-order independence — raw must never inherit price's skipped <del> subtree
+        for ir_str in [
+            r#"{"object":{"raw":{"pipe":[{"css":".price"},"text"]},"price":{"pipe":[{"adaptive":{"css":".price","key":"price","mode":"strict","role":"price"}},"text","float"]}}}"#,
+            r#"{"object":{"price":{"pipe":[{"adaptive":{"css":".price","key":"price","mode":"strict","role":"price"}},"text","float"]},"raw":{"pipe":[{"css":".price"},"text"]}}}"#,
+        ] {
+            let p_ord = compile(&Expr::from_json(ir_str).unwrap(), engine).unwrap();
+            assert_eq!(
+                p_ord.extract(init_html, Value::Null).unwrap().to_json(),
+                json!({"raw": "100", "price": 100.0}),
+                "{engine} init order"
+            );
+            assert_eq!(
+                p_ord.extract(loose_struck, Value::Null).unwrap().to_json(),
+                json!({"raw": "10070", "price": 70.0}),
+                "{engine} compact loose order {ir_str}"
+            );
+        }
+
+        // Single text node with multiple competing prices (`<del>100</del>70 / 80` and `70 / 80`) -> null + miss
+        for amb_html in [
+            "<article><span class=\"price\"><del>100</del>70 / 80</span></article>",
+            "<article><span class=\"price\">70 / 80</span></article>",
+        ] {
+            let p_amb = compile(&strict_ir, engine).unwrap();
+            assert_eq!(p_amb.extract(init_html, Value::Null).unwrap().to_json(), json!({"price": 100.0}));
+            let d_amb = p_amb.extract_detailed(amb_html, Value::Null).unwrap();
+            assert_eq!(d_amb.value.to_json(), json!({"price": null}), "{engine} {amb_html}");
+            assert!(!d_amb.misses.is_empty(), "{engine} miss for {amb_html}");
+        }
+    }
+}
+
+#[test]
+fn adaptive_v3_sampled_phase_rotation_and_escalation_lite_and_scraper() {
+    let baseline = "<article><span class=\"price\">100</span></article><article><span class=\"price\">100</span></article>";
+    let both_changed = "<article><del class=\"price\">100</del><strong class=\"now\">70</strong></article><article><del class=\"price\">100</del><strong class=\"now\">70</strong></article>";
+    let second_only = "<article><span class=\"price\">100</span></article><article><del class=\"price\">100</del><strong class=\"now\">70</strong></article>";
+    let clean_one = "<article><span class=\"price\">100</span></article>";
+
+    let ir = Expr::from_json(
+        r#"{"pipe":[{"css":"article"},{"map":{"object":{"price":{"pipe":[{"adaptive":{"css":".price","key":"price","mode":"sampled","role":"price","sample_rate":2}},"text","float"]}}}}]}"#,
+    )
+    .unwrap();
+
+    for engine in ["lite", "scraper"] {
+        // 1. Report repro: 2 cards with sample_rate=2 never skip card index 1 repeatedly.
+        let plan = compile(&ir, engine).unwrap();
+        assert_eq!(
+            plan.extract(baseline, Value::Null).unwrap().to_json(),
+            json!([{"price": 100.0}, {"price": 100.0}]),
+            "{engine} baseline"
+        );
+        for run in 1..=3 {
+            assert_eq!(
+                plan.extract(both_changed, Value::Null).unwrap().to_json(),
+                json!([{"price": 70.0}, {"price": 70.0}]),
+                "{engine} run {run}"
+            );
+        }
+
+        // 2. Card index 1 only changed: phase rotation across documents catches it, and escalation decays after 8 clean docs.
+        let p2 = compile(&ir, engine).unwrap();
+        assert_eq!(
+            p2.extract(baseline, Value::Null).unwrap().to_json(),
+            json!([{"price": 100.0}, {"price": 100.0}])
+        );
+        assert_eq!(
+            p2.extract(second_only, Value::Null).unwrap().to_json(),
+            json!([{"price": 100.0}, {"price": 70.0}]),
+            "{engine} index-1 degradation caught on doc 1"
+        );
+        let tracker = p2.sample_tracker().expect("DOM engine exposes SampleTracker");
+        assert!(tracker.is_escalated("price"), "{engine} key should be escalated");
+
+        // 3. Continuity across exported/imported SampleTracker JSON (mirrors isolated Plan copies).
+        let snap_tracker = oxide_parse_core::adaptive::SampleTracker::default();
+        snap_tracker.import_json(&tracker.export_json()).unwrap();
+        assert!(snap_tracker.is_escalated("price"));
+
+        for _ in 0..8 {
+            assert_eq!(
+                p2.extract(clean_one, Value::Null).unwrap().to_json(),
+                json!([{"price": 100.0}])
+            );
+        }
+        assert!(!tracker.is_escalated("price"), "{engine} escalation should decay after 8 clean docs");
+    }
+}
+
+
+#[test]
+fn adaptive_loads_fingerprints_only_for_checked_cards() {
+    use oxide_parse_core::{adaptive::Fingerprint, compile_with, MemoryStore, Store};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[derive(Default)]
+    struct CountingStore {
+        inner: MemoryStore,
+        reads: AtomicUsize,
+    }
+
+    impl Store for CountingStore {
+        fn contains(&self, key: &str) -> bool {
+            self.inner.contains(key)
+        }
+
+        fn get(&self, key: &str) -> Option<Fingerprint> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.get(key)
+        }
+
+        fn put(&self, key: &str, fp: &Fingerprint) {
+            self.inner.put(key, fp);
+        }
+
+        fn keys(&self) -> Vec<String> {
+            self.inner.keys()
+        }
+    }
+
+    let page = "<article><span class=price>100</span></article>".repeat(12);
+    for engine in ["lite", "scraper"] {
+        for (mode, checks) in [("missing", 0), ("sampled", 3), ("verify", 12), ("strict", 12)] {
+            let mut op = json!({"css": ".price", "key": "price", "mode": mode});
+            if mode == "sampled" {
+                op["sample_rate"] = json!(4);
+            }
+            let ir = Expr::from_json(&json!({"pipe": [
+                {"css": "article"}, {"map": {"pipe": [{"adaptive": op}, "text"]}}
+            ]}).to_string()).unwrap();
+            let store = Arc::new(CountingStore::default());
+            let plan = compile_with(&ir, engine, Some(store.clone())).unwrap();
+            let expected = json!(vec!["100"; 12]);
+            assert_eq!(plan.extract(&page, Value::Null).unwrap().to_json(), expected);
+            assert!(store.contains("price"));
+            store.reads.store(0, Ordering::Relaxed);
+            assert_eq!(plan.extract(&page, Value::Null).unwrap().to_json(), expected);
+            // Each verification reads the original and the last healed fingerprint.
+            assert_eq!(store.reads.load(Ordering::Relaxed), 2 * checks, "{engine} {mode}");
+        }
+    }
+}

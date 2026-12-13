@@ -67,3 +67,4 @@ Constraints:
 1. `@attr` and `text()` steps are only valid as the **final** path step.
 2. In `backend="xml"`, element and attribute matching is case-sensitive and XML namespaces are queryable via `local-name()`, `namespace-uri()`, and `namespace::*`.
 3. Passing `meta={"fragment": "<tag>"}` wraps snippets in that HTML5 container, and `meta={"scripting": True|False}` switches `<noscript>` parsing mode.
+4. XPath evaluation memoizes root-anchored sub-paths (`//...` inside predicates) and enforces a 10,000,000-step safety budget per query to guard against pathological untrusted expressions.

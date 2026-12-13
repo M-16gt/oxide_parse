@@ -427,6 +427,694 @@ pub fn relocate_list<D: Dom>(dom: &D, roots: &[D::Node], all_sel: &D::Sel, fps: 
 }
 
 // ---------------------------------------------------------------------------------------------
+// Adaptive v3 (direct-match verification, role/struck-through guards) & structural discovery
+// ---------------------------------------------------------------------------------------------
+
+pub fn is_struck_tag(tag: &str) -> bool {
+    matches!(tag, "del" | "s" | "strike")
+}
+
+pub fn fp_was_struck(fp: &Fingerprint) -> bool {
+    is_struck_tag(&fp.tag) || fp.path.iter().any(|t| is_struck_tag(t))
+}
+
+pub fn is_price_field(key: &str, role: Option<&str>, base: &Fingerprint) -> bool {
+    if let Some(r) = role {
+        return matches!(
+            r.to_ascii_lowercase().as_str(),
+            "price" | "current_price" | "current_purchase_price"
+        );
+    }
+    let low_key = key.to_ascii_lowercase();
+    if low_key.contains("old_price") || low_key.contains("oldprice") {
+        return false;
+    }
+    if low_key.contains("price") {
+        return true;
+    }
+    base.samples.iter().any(|s| {
+        s.chars()
+            .any(|c| matches!(c, '$' | '€' | '£' | '₽' | '¥' | '₩' | '₹'))
+    })
+}
+
+fn contains_any_ascii_ci(haystack: &str, needles: &[&str]) -> bool {
+    let low = haystack.to_ascii_lowercase();
+    needles.iter().any(|n| low.contains(n))
+}
+
+const NON_CURRENT_PRICE_ATTR_TOKENS: &[&str] = &[
+    "old-price",
+    "old_price",
+    "was-price",
+    "was_price",
+    "original-price",
+    "orig-price",
+    "list-price",
+    "compare-at",
+    "strikethrough",
+    "line-through",
+    "installment",
+    "per-month",
+    "per_month",
+    "monthly",
+];
+
+const NON_CURRENT_PRICE_TEXT_TOKENS: &[&str] = &["/мес", "в месяц", "/mo", "per month"];
+
+pub fn node_is_non_current_price<D: Dom>(
+    dom: &D,
+    n: &D::Node,
+    stop_roots: &HashSet<usize>,
+    check_price_tokens: bool,
+) -> bool {
+    let mut attrs: Vec<(String, String)> = Vec::new();
+    let mut cur = Some(n.clone());
+    let mut depth = 0usize;
+    while let Some(el) = cur {
+        let key = dom.node_key(&el);
+        let tag = tag_of(dom, &el);
+        if is_struck_tag(&tag) {
+            return true;
+        }
+        attrs.clear();
+        dom.attrs(&el, &mut attrs);
+        for (k, v) in &attrs {
+            if k.eq_ignore_ascii_case("style") && v.to_ascii_lowercase().contains("line-through") {
+                return true;
+            }
+            if check_price_tokens
+                && matches!(
+                    k.to_ascii_lowercase().as_str(),
+                    "class" | "id" | "data-testid" | "data-role" | "aria-label"
+                )
+                && contains_any_ascii_ci(v, NON_CURRENT_PRICE_ATTR_TOKENS)
+            {
+                return true;
+            }
+        }
+        if stop_roots.contains(&key) || depth >= 16 {
+            break;
+        }
+        cur = dom.parent(&el);
+        depth += 1;
+    }
+    if check_price_tokens {
+        let txt = dom.text(n).to_ascii_lowercase();
+        if NON_CURRENT_PRICE_TEXT_TOKENS.iter().any(|t| txt.contains(t)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn descendant_is_non_current_price<D: Dom>(
+    dom: &D,
+    n: &D::Node,
+    container_key: usize,
+    check_price_tokens: bool,
+) -> bool {
+    let mut attrs: Vec<(String, String)> = Vec::new();
+    let mut cur = Some(n.clone());
+    let mut depth = 0usize;
+    while let Some(el) = cur {
+        let key = dom.node_key(&el);
+        if key == container_key {
+            break;
+        }
+        let tag = tag_of(dom, &el);
+        if is_struck_tag(&tag) {
+            return true;
+        }
+        attrs.clear();
+        dom.attrs(&el, &mut attrs);
+        for (k, v) in &attrs {
+            if k.eq_ignore_ascii_case("style") && v.to_ascii_lowercase().contains("line-through") {
+                return true;
+            }
+            if check_price_tokens
+                && matches!(
+                    k.to_ascii_lowercase().as_str(),
+                    "class" | "id" | "data-testid" | "data-role" | "aria-label"
+                )
+                && contains_any_ascii_ci(v, NON_CURRENT_PRICE_ATTR_TOKENS)
+            {
+                return true;
+            }
+        }
+        if depth >= 16 {
+            break;
+        }
+        cur = dom.parent(&el);
+        depth += 1;
+    }
+    if check_price_tokens {
+        let txt = dom.text(n).to_ascii_lowercase();
+        if NON_CURRENT_PRICE_TEXT_TOKENS.iter().any(|t| txt.contains(t)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Outcome of inspecting descendants of a candidate price node for struck or competing prices.
+pub enum PriceContainerCheck<N> {
+    Clean,
+    NarrowTo(N),
+    FilterSubtrees(HashSet<usize>),
+    Ambiguous,
+}
+
+fn is_thousands_space(ch: char) -> bool {
+    matches!(ch, ' ' | '\u{00a0}' | '\u{202f}')
+}
+
+/// Extract distinct formatted numeric amounts from text while keeping valid thousands/decimal groups intact.
+pub fn extract_price_numbers_from_text(s: &str, out: &mut Vec<String>) {
+    let chars: Vec<char> = s.chars().collect();
+    let n = chars.len();
+    let mut i = 0usize;
+    while i < n {
+        if !chars[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut group_len = 0usize;
+        let mut seen_decimal = false;
+        let mut seen_thousands_sep: Option<char> = None;
+        while i < n {
+            if chars[i].is_ascii_digit() {
+                group_len += 1;
+                i += 1;
+                continue;
+            }
+            let sep = chars[i];
+            if !seen_decimal && (sep == '.' || sep == ',') {
+                let mut dcount = 0usize;
+                while i + 1 + dcount < n && chars[i + 1 + dcount].is_ascii_digit() {
+                    dcount += 1;
+                }
+                if dcount == 3 && (1..=3).contains(&group_len) && seen_thousands_sep.map_or(true, |p| p == sep) {
+                    seen_thousands_sep = Some(sep);
+                    group_len = 0;
+                    i += 1;
+                    continue;
+                }
+                if dcount >= 1 && seen_thousands_sep != Some(sep) {
+                    seen_decimal = true;
+                    group_len = 0;
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            if !seen_decimal && (sep == '\'' || is_thousands_space(sep)) {
+                let mut dcount = 0usize;
+                while i + 1 + dcount < n && chars[i + 1 + dcount].is_ascii_digit() {
+                    dcount += 1;
+                }
+                let ok_group = (seen_thousands_sep.is_none() && (1..=3).contains(&group_len))
+                    || (seen_thousands_sep == Some(' ') && group_len == 3);
+                if dcount == 3 && ok_group {
+                    seen_thousands_sep = Some(if sep == '\'' { '\'' } else { ' ' });
+                    group_len = 0;
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            break;
+        }
+        let tok: String = chars[start..i].iter().collect();
+        if !tok.is_empty() && !out.contains(&tok) {
+            out.push(tok);
+        }
+    }
+}
+
+fn is_fractional_price_suffix<D: Dom>(dom: &D, n: &D::Node) -> bool {
+    let t = dom.text(n);
+    let tr = t.trim();
+    if tr.is_empty() || !tr.chars().any(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let tag = tag_of(dom, n);
+    if (tag == "sup" || tag == "sub") && tr.len() <= 4 {
+        return true;
+    }
+    if (tr.starts_with('.') || tr.starts_with(',')) && tr.len() <= 3 && tr[1..].chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    false
+}
+
+fn collect_minimal_price_texts<D: Dom>(
+    dom: &D,
+    n: &D::Node,
+    struck_keys: &HashSet<usize>,
+    out: &mut Vec<String>,
+) {
+    if struck_keys.contains(&dom.node_key(n)) {
+        return;
+    }
+    let mut kids: Vec<D::Node> = Vec::new();
+    dom.children(n, &mut kids);
+    let digit_kids: Vec<usize> = kids
+        .iter()
+        .enumerate()
+        .filter(|(_, ch)| {
+            !struck_keys.contains(&dom.node_key(ch))
+                && dom.text(ch).chars().any(|c| c.is_ascii_digit())
+        })
+        .map(|(i, _)| i)
+        .collect();
+
+    if digit_kids.is_empty() {
+        let t = dom.text(n).trim().to_string();
+        if t.chars().any(|c| c.is_ascii_digit()) {
+            out.push(t);
+        }
+        return;
+    }
+
+    // Two adjacent sibling pieces like <span>70</span><sup>99</sup> or <span>70</span><span>.99</span>
+    // represent one composite price rather than competing prices.
+    if digit_kids.len() == 2 && is_fractional_price_suffix(dom, &kids[digit_kids[1]]) {
+        let mut combined = dom.text(&kids[digit_kids[0]]).trim().to_string();
+        combined.push_str(dom.text(&kids[digit_kids[1]]).trim());
+        out.push(combined);
+        return;
+    }
+
+    let has_loose_direct = dom
+        .direct_texts(n)
+        .iter()
+        .any(|dt| dt.trim().chars().any(|c| c.is_ascii_digit()));
+    if has_loose_direct {
+        for dt in dom.direct_texts(n) {
+            let t = dt.trim();
+            if t.chars().any(|c| c.is_ascii_digit()) {
+                out.push(t.to_string());
+            }
+        }
+    }
+    for i in digit_kids {
+        collect_minimal_price_texts(dom, &kids[i], struck_keys, out);
+    }
+}
+
+/// Inspect a matched price container for struck-out prices (e.g. `<del>100</del><strong>70</strong>`)
+/// or multiple competing non-struck price values.
+pub fn inspect_price_container<D: Dom>(
+    dom: &D,
+    node: &D::Node,
+    all_sel: &D::Sel,
+    reject_struck: bool,
+) -> PriceContainerCheck<D::Node> {
+    let container_key = dom.node_key(node);
+    let mut desc: Vec<D::Node> = Vec::new();
+    dom.select(node, all_sel, false, &mut desc);
+    desc.retain(|d| dom.node_key(d) != container_key);
+    if desc.is_empty() {
+        let mut nums: Vec<String> = Vec::new();
+        extract_price_numbers_from_text(&dom.text(node), &mut nums);
+        return if nums.len() >= 2 {
+            PriceContainerCheck::Ambiguous
+        } else {
+            PriceContainerCheck::Clean
+        };
+    }
+
+    let mut struck_keys: HashSet<usize> = HashSet::new();
+    if reject_struck {
+        for d in &desc {
+            if descendant_is_non_current_price(dom, d, container_key, true) {
+                struck_keys.insert(dom.node_key(d));
+            }
+        }
+    }
+
+    let mut ancestor_of_struck: HashSet<usize> = HashSet::new();
+    for d in &desc {
+        let dk = dom.node_key(d);
+        if !struck_keys.contains(&dk) {
+            continue;
+        }
+        let mut cur = dom.parent(d);
+        let mut depth = 0usize;
+        while let Some(p) = cur {
+            let pk = dom.node_key(&p);
+            ancestor_of_struck.insert(pk);
+            if pk == container_key || depth >= 16 {
+                break;
+            }
+            cur = dom.parent(&p);
+            depth += 1;
+        }
+    }
+
+    let mut stack: Vec<D::Node> = vec![node.clone()];
+    let mut visited: HashSet<usize> = HashSet::new();
+    let mut clean_branches: Vec<D::Node> = Vec::new();
+    let mut loose_digit_texts: Vec<String> = Vec::new();
+    let mut extra_non_digit_text = false;
+    while let Some(cur) = stack.pop() {
+        let ck = dom.node_key(&cur);
+        if !visited.insert(ck) {
+            continue;
+        }
+        for dt in dom.direct_texts(&cur) {
+            let t = dt.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if t.chars().any(|c| c.is_ascii_digit()) {
+                loose_digit_texts.push(t.to_string());
+            } else {
+                extra_non_digit_text = true;
+            }
+        }
+        let mut kids: Vec<D::Node> = Vec::new();
+        dom.children(&cur, &mut kids);
+        for ch in kids {
+            let chk = dom.node_key(&ch);
+            if struck_keys.contains(&chk) {
+                continue;
+            }
+            if ancestor_of_struck.contains(&chk) {
+                stack.push(ch);
+            } else {
+                let txt = dom.text(&ch);
+                if txt.chars().any(|c| c.is_ascii_digit()) {
+                    clean_branches.push(ch);
+                } else if !txt.trim().is_empty() {
+                    extra_non_digit_text = true;
+                }
+            }
+        }
+    }
+
+    let mut price_values: Vec<String> = loose_digit_texts.clone();
+    for br in &clean_branches {
+        collect_minimal_price_texts(dom, br, &struck_keys, &mut price_values);
+    }
+    let mut distinct_prices: Vec<String> = Vec::new();
+    for p in price_values {
+        if !p.is_empty() {
+            extract_price_numbers_from_text(&p, &mut distinct_prices);
+        }
+    }
+
+    if struck_keys.is_empty() {
+        if distinct_prices.len() >= 2 {
+            PriceContainerCheck::Ambiguous
+        } else {
+            PriceContainerCheck::Clean
+        }
+    } else if distinct_prices.is_empty() || distinct_prices.len() >= 2 {
+        PriceContainerCheck::Ambiguous
+    } else if loose_digit_texts.is_empty() && !extra_non_digit_text {
+        if let [only] = clean_branches.as_slice() {
+            PriceContainerCheck::NarrowTo(only.clone())
+        } else {
+            PriceContainerCheck::FilterSubtrees(struck_keys)
+        }
+    } else {
+        PriceContainerCheck::FilterSubtrees(struck_keys)
+    }
+}
+
+/// Similarity variant used by Adaptive v3 verification/relocation: numeric price edits keep structure+shape weight.
+pub fn verified_similarity(a: &Fingerprint, b: &Fingerprint) -> f64 {
+    let mut ts = text_score(a, b);
+    if ts == 0.0 && !a.text.is_empty() && !b.text.is_empty() {
+        let sa = value_shape(&a.text);
+        if sa.contains(&b'#') && sa == value_shape(&b.text) {
+            ts = 0.65;
+        }
+    }
+    W_TAG * (a.tag == b.tag) as u8 as f64
+        + W_ATTRS * attrs_score(a, b)
+        + W_TEXT * ts
+        + W_PATH * path_score(a, b)
+        + W_PARENT * parent_score(a, b)
+        + W_SIBLINGS * siblings_score(a, b)
+        + W_CHILDREN * children_score(a, b)
+}
+
+pub fn verified_similarity_best(fps: &[&Fingerprint], cand: &Fingerprint) -> f64 {
+    fps.iter()
+        .map(|r| verified_similarity(r, cand))
+        .fold(0.0, f64::max)
+}
+
+/// Relocate with semantic guards and ambiguity margin checks.
+/// Returns `None` if no candidate reaches `threshold` or a distinct rival sits within `min_margin`.
+#[allow(clippy::too_many_arguments)]
+pub fn relocate_verified<D: Dom>(
+    dom: &D,
+    roots: &[D::Node],
+    all_sel: &D::Sel,
+    fps: &[&Fingerprint],
+    threshold: f64,
+    min_margin: f64,
+    excluded_keys: &HashSet<usize>,
+    reject_struck: bool,
+    price_role: bool,
+) -> Option<(D::Node, Fingerprint)> {
+    let root_keys: HashSet<usize> = roots.iter().map(|r| dom.node_key(r)).collect();
+    let base_is_leaf = fps.first().map_or(false, |b| b.children.is_empty());
+    let mut cands: Vec<D::Node> = Vec::new();
+    for r in roots {
+        dom.select(r, all_sel, false, &mut cands);
+    }
+    let mut seen: HashSet<usize> = HashSet::new();
+    let mut kids_tmp: Vec<D::Node> = Vec::new();
+    cands.retain(|n| {
+        let nk = dom.node_key(n);
+        if !seen.insert(nk) || excluded_keys.contains(&nk) {
+            return false;
+        }
+        if reject_struck && node_is_non_current_price(dom, n, &root_keys, price_role) {
+            return false;
+        }
+        if price_role {
+            if !dom.text(n).chars().any(|c| c.is_ascii_digit()) {
+                return false;
+            }
+            match inspect_price_container(dom, n, all_sel, reject_struck) {
+                PriceContainerCheck::Ambiguous | PriceContainerCheck::NarrowTo(_) => return false,
+                PriceContainerCheck::Clean | PriceContainerCheck::FilterSubtrees(_) => {}
+            }
+        }
+        if base_is_leaf {
+            kids_tmp.clear();
+            dom.children(n, &mut kids_tmp);
+            if kids_tmp.len() >= 2 {
+                return false;
+            }
+        }
+        true
+    });
+    if cands.is_empty() {
+        return None;
+    }
+
+    let mut ranked: Vec<(f64, D::Node)> = cands
+        .into_iter()
+        .map(|n| (light_best(fps, &fingerprint(dom, &n, false)), n))
+        .collect();
+    ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    ranked.truncate(64);
+
+    let mut scored: Vec<(f64, f64, D::Node, Fingerprint)> = Vec::with_capacity(ranked.len());
+    for (_, n) in ranked {
+        let f = fingerprint(dom, &n, true);
+        let s = verified_similarity_best(fps, &f);
+        let tb = sample_tiebreak(fps, &f);
+        scored.push((s, tb, n, f));
+    }
+    scored.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+    });
+
+    let (best_s, _best_tb, best_n, best_f) = scored.first()?.clone();
+    if best_s < threshold {
+        return None;
+    }
+    let rival_floor = threshold * 0.85;
+    for (rs, _rtb, _rn, rf) in scored.iter().skip(1) {
+        if *rs < rival_floor {
+            break;
+        }
+        if rf.text != best_f.text && (best_s - *rs) < min_margin {
+            return None;
+        }
+    }
+    Some((best_n, best_f))
+}
+
+fn is_chrome_container(tag: &str) -> bool {
+    matches!(
+        tag,
+        "nav" | "header" | "footer" | "aside" | "menu" | "script" | "style" | "select" | "datalist" | "head"
+    )
+}
+
+fn is_ad_outlier<D: Dom>(dom: &D, n: &D::Node, tag: &str) -> bool {
+    if is_chrome_container(tag) || tag == "iframe" {
+        return true;
+    }
+    let mut attrs: Vec<(String, String)> = Vec::new();
+    dom.attrs(n, &mut attrs);
+    for (k, v) in &attrs {
+        let kl = k.to_ascii_lowercase();
+        if kl == "data-ad" || kl == "data-ad-slot" {
+            return true;
+        }
+        if kl == "class" || kl == "id" {
+            for tok in v.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty()) {
+                let tl = tok.to_ascii_lowercase();
+                if matches!(tl.as_str(), "ad" | "ads" | "advert" | "advertisement" | "banner" | "promo" | "sponsor" | "sponsored") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Structurally discover the dominant repeating group of peer sibling cards below `roots` (§5.4).
+pub fn discover_repeated<D: Dom>(
+    dom: &D,
+    roots: &[D::Node],
+    all_sel: &D::Sel,
+    min_items: usize,
+    min_similarity: f64,
+) -> Vec<D::Node> {
+    let mut containers: Vec<D::Node> = Vec::new();
+    let mut seen: HashSet<usize> = HashSet::new();
+    for r in roots {
+        if seen.insert(dom.node_key(r)) {
+            containers.push(r.clone());
+        }
+        let mut desc: Vec<D::Node> = Vec::new();
+        dom.select(r, all_sel, false, &mut desc);
+        for d in desc {
+            if seen.insert(dom.node_key(&d)) {
+                containers.push(d);
+            }
+        }
+    }
+
+    let mut best_score = 0.0f64;
+    let mut best_group: Vec<D::Node> = Vec::new();
+    let mut children: Vec<D::Node> = Vec::new();
+    let mut grand: Vec<D::Node> = Vec::new();
+
+    for container in &containers {
+        let ctag = tag_of(dom, container);
+        let mut inside_chrome = false;
+        if is_chrome_container(&ctag) {
+            inside_chrome = true;
+        } else {
+            let mut p = dom.parent(container);
+            let mut hops = 0usize;
+            while let Some(up) = p {
+                if is_chrome_container(&tag_of(dom, &up)) {
+                    inside_chrome = true;
+                    break;
+                }
+                if hops >= 8 {
+                    break;
+                }
+                p = dom.parent(&up);
+                hops += 1;
+            }
+        }
+        if inside_chrome {
+            continue;
+        }
+
+        children.clear();
+        dom.children(container, &mut children);
+        if children.len() < min_items {
+            continue;
+        }
+
+        let mut by_tag: BTreeMap<String, Vec<D::Node>> = BTreeMap::new();
+        for ch in &children {
+            let t = tag_of(dom, ch);
+            if t.is_empty() || is_ad_outlier(dom, ch, &t) {
+                continue;
+            }
+            by_tag.entry(t).or_default().push(ch.clone());
+        }
+
+        for (_tag, group) in by_tag {
+            if group.len() < min_items {
+                continue;
+            }
+            let capped_len = group.len().min(64);
+            let fps: Vec<Fingerprint> = group.iter().map(|n| fingerprint(dom, n, false)).collect();
+            let mut medoid_idx = 0usize;
+            let mut medoid_sum = -1.0f64;
+            for i in 0..capped_len {
+                let mut sum = 0.0f64;
+                for j in 0..capped_len {
+                    sum += light_similarity(&fps[i], &fps[j]);
+                }
+                if sum > medoid_sum {
+                    medoid_sum = sum;
+                    medoid_idx = i;
+                }
+            }
+            let medoid_fp = &fps[medoid_idx];
+            let mut kept: Vec<D::Node> = Vec::new();
+            for (node, fp) in group.into_iter().zip(fps.iter()) {
+                if light_similarity(medoid_fp, fp) < min_similarity {
+                    continue;
+                }
+                grand.clear();
+                dom.children(&node, &mut grand);
+                if grand.is_empty() && dom.text(&node).trim().is_empty() {
+                    continue;
+                }
+                kept.push(node);
+            }
+            if kept.len() < min_items {
+                continue;
+            }
+            let has_digits = kept
+                .iter()
+                .take(4)
+                .any(|n| dom.text(n).chars().any(|c| c.is_ascii_digit()));
+            let child_complexity = (medoid_fp.children.len().min(6) as f64) * 0.6;
+            let nav_penalty = if matches!(ctag.as_str(), "ul" | "ol")
+                && medoid_fp.children.len() <= 1
+                && !has_digits
+            {
+                0.35
+            } else {
+                1.0
+            };
+            let score = (kept.len() as f64)
+                * (1.0 + child_complexity + if has_digits { 0.5 } else { 0.0 })
+                * nav_penalty;
+            if score > best_score {
+                best_score = score;
+                best_group = kept;
+            }
+        }
+    }
+
+    best_group
+}
+
+// ---------------------------------------------------------------------------------------------
 // stores
 // ---------------------------------------------------------------------------------------------
 
@@ -770,4 +1458,102 @@ impl Store for FileStore {
 
 pub(crate) fn default_store() -> Arc<dyn Store> {
     Arc::new(MemoryStore::default())
+}
+
+/// Coordinates cross-document phase rotation and temporary degradation escalation for `mode="sampled"` selectors.
+#[derive(Debug, Default)]
+pub struct SampleTracker {
+    doc_seq: AtomicU64,
+    phases: Mutex<BTreeMap<String, u64>>,
+    escalated_count: AtomicU64,
+    escalated: Mutex<BTreeMap<String, u32>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SampleTrackerState {
+    doc_seq: u64,
+    #[serde(default)]
+    phases: BTreeMap<String, u64>,
+    escalated: BTreeMap<String, u32>,
+}
+
+impl SampleTracker {
+    /// Reserve the starting card phase for one document pass.
+    pub fn next_doc_phase(&self) -> u64 {
+        self.doc_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Advance only selectors actually used by this document. A follow or
+    /// pagination step without this key must not shift its sampling schedule.
+    pub(crate) fn next_key_phase(&self, key: &str) -> u64 {
+        let mut phases = self.phases.lock().unwrap_or_else(|e| e.into_inner());
+        let next = phases.entry(key.to_owned()).or_default();
+        let phase = *next;
+        *next = phase.wrapping_add(1);
+        phase
+    }
+
+    /// Return whether `key` is temporarily escalated to `verify` after degradation.
+    pub fn is_escalated(&self, key: &str) -> bool {
+        if self.escalated_count.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        self.escalated
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .copied()
+            .unwrap_or(0)
+            > 0
+    }
+
+    /// Escalate `key` so subsequent documents run full verification for at least `budget` clean documents.
+    pub fn escalate(&self, key: &str, budget: u32) {
+        let mut map = self.escalated.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(key.to_string()).or_insert(0);
+        *entry = (*entry).max(budget);
+        self.escalated_count.store(map.len() as u64, Ordering::Relaxed);
+    }
+
+    /// Record a clean verified document for `key`, decaying any remaining escalation budget.
+    pub fn note_clean(&self, key: &str) {
+        if self.escalated_count.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let mut map = self.escalated.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(left) = map.get_mut(key) {
+            if *left <= 1 {
+                map.remove(key);
+            } else {
+                *left -= 1;
+            }
+            self.escalated_count.store(map.len() as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// Serialize phase and escalation state so isolated `Plan` copies preserve sampling continuity.
+    pub fn export_json(&self) -> String {
+        let map = self.escalated.lock().unwrap_or_else(|e| e.into_inner());
+        let state = SampleTrackerState {
+            doc_seq: self.doc_seq.load(Ordering::Relaxed),
+            phases: self.phases.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            escalated: map.clone(),
+        };
+        serde_json::to_string(&state).unwrap_or_else(|_| r#"{"doc_seq":0,"escalated":{}}"#.to_string())
+    }
+
+    /// Restore phase and escalation state exported by [`SampleTracker::export_json`].
+    pub fn import_json(&self, s: &str) -> std::result::Result<(), String> {
+        if s.trim().is_empty() {
+            return Ok(());
+        }
+        let state: SampleTrackerState =
+            serde_json::from_str(s).map_err(|e| format!("invalid sample tracker state: {e}"))?;
+        let mut map = self.escalated.lock().unwrap_or_else(|e| e.into_inner());
+        self.doc_seq.store(state.doc_seq, Ordering::Relaxed);
+        *self.phases.lock().unwrap_or_else(|e| e.into_inner()) = state.phases;
+        *map = state.escalated;
+        self.escalated_count.store(map.len() as u64, Ordering::Relaxed);
+        Ok(())
+    }
 }

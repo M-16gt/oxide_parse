@@ -13,7 +13,7 @@ Examples:
 from __future__ import annotations
 
 import builtins
-from typing import Any, Dict, List, Literal, Optional, Sequence
+from typing import Any, Dict, List, Literal, Optional, Sequence, Union
 
 
 class Expr:
@@ -78,6 +78,9 @@ class Expr:
         adaptive: Optional[str] = None,
         threshold: Optional[builtins.float] = None,
         list: Optional[builtins.bool] = None,
+        mode: Optional[Literal["missing", "verify", "sampled", "strict"]] = None,
+        role: Optional[str] = None,
+        sample_rate: Optional[builtins.int] = None,
     ) -> "Expr":
         """Match descendant elements using a CSS selector.
 
@@ -91,12 +94,18 @@ class Expr:
             adaptive: Unique fingerprint store key enabling structural self-healing.
             threshold: Minimum similarity score in `[0.0, 1.0]` for adaptive relocation (default `0.5`).
             list: Optional explicit flag forcing multi-element list relocation (`True`) or single-element relocation (`False`).
+            mode: Adaptive verification policy: `"missing"` (default, relocate only on empty match), `"verify"`
+                (validate direct matches against fingerprints and struck-through/role guards), `"sampled"` (verify
+                every `sample_rate` calls), or `"strict"` (verify direct matches and enforce ambiguity margin).
+            role: Optional semantic field role hint (e.g., `"current_price"` or `"old_price"`).
+            sample_rate: Sampling period (`>= 1`, default `10`) when `mode="sampled"`.
 
         Returns:
             New `Expr` holding the matched element(s).
 
         Raises:
-            TypeError: If `threshold` or `list` is given without `adaptive`.
+            TypeError: If adaptive-only options are given without `adaptive`.
+            ValueError: If `mode` or `sample_rate` is invalid.
 
         Examples:
             >>> from oxide_parse import T, compile
@@ -106,16 +115,32 @@ class Expr:
             >>> _ = p.extract('<div id="card"><span class="price">$50</span></div>')
             >>> p.extract('<div id="card"><span class="cost">$50</span></div>')
             '$50'
+            >>> p2 = compile(T.css(".price", adaptive="price", mode="verify", role="current_price").text().float(), backend="lite")
+            >>> _ = p2.extract('<article><span class="price">100</span></article>')
+            >>> p2.extract('<article><del class="price">100</del><strong class="now">70</strong></article>')
+            70.0
         """
         if adaptive is None:
-            if threshold is not None or list is not None:
-                raise TypeError("`threshold` and `list` only apply to adaptive selectors")
+            if threshold is not None or list is not None or mode is not None or role is not None or sample_rate is not None:
+                raise TypeError("`threshold`, `list`, `mode`, `role`, and `sample_rate` only apply to adaptive selectors")
             return self._then({"css": selector})
+        if mode is not None and mode not in ("missing", "verify", "sampled", "strict"):
+            raise ValueError('mode must be "missing", "verify", "sampled", or "strict"')
+        if sample_rate is not None and (
+            isinstance(sample_rate, builtins.bool) or not isinstance(sample_rate, builtins.int) or sample_rate < 1
+        ):
+            raise ValueError("sample_rate must be a positive integer (>= 1)")
         spec: Dict[str, Any] = {"css": selector, "key": adaptive}
         if threshold is not None:
             spec["threshold"] = threshold
         if list is not None:
             spec["list"] = builtins.bool(list)
+        if mode is not None:
+            spec["mode"] = mode
+        if role is not None:
+            spec["role"] = role
+        if sample_rate is not None:
+            spec["sample_rate"] = sample_rate
         return self._then({"adaptive": spec})
 
     def xpath(self, selector: str) -> "Expr":
@@ -771,6 +796,115 @@ class Expr:
         )
         tags = " or ".join(f"self::{t}" for t in ("th", "dt", "td", "label", "strong", "b", "span", "div"))
         return self._then({"xpath": f".//*[{tags}][{cond}]/following-sibling::*[1]"})
+
+    def label(
+        self,
+        labels: Union[str, Sequence[str]],
+        *,
+        relation: Literal["next", "row", "dd", "for"] = "next",
+        exact: builtins.bool = True,
+        exclude: Optional[Sequence[str]] = None,
+    ) -> "Expr":
+        """Locate a value element using human-readable label synonyms and structural relations (DOM engines only).
+
+        Useful when CSS class names are hashed or absent: finds any synonym in `labels`, excludes negative labels
+        such as old/monthly prices, ignores `<del>`/`<s>`/`<strike>` values, and resolves the related value node.
+
+        Args:
+            labels: Single label string or sequence of candidate label synonyms (e.g., `["Price", "Стоимость"]`).
+            relation: Structural relationship from label to value: `"next"` (default `following-sibling::*[1]`),
+                `"row"` (value cell in same `<tr>`/`<div>`/`<li>` row), `"dd"` (`<dt>` -> `<dd>`), or
+                `"for"` (`<label for="id">` -> target control).
+            exact: If `True` (default), allow at most 3 trailing punctuation/colon characters; if `False`, match
+                as a case-insensitive substring.
+            exclude: Negative label substrings to ignore (defaults to old/monthly price markers). Pass `()` to disable.
+
+        Returns:
+            New `Expr` pointing to the matching value element(s).
+
+        Raises:
+            ValueError: If `labels` is empty or `relation` is invalid.
+
+        Examples:
+            >>> from oxide_parse import T, compile
+            >>> html = '<div><div>Старая цена</div><div>99</div></div><div><div>Стоимость</div><div>79 990 ₽</div></div>'
+            >>> compile(T.label(["Цена", "Стоимость", "Price"]).text().price(), backend="lite").extract(html)
+            {'amount': 79990.0, 'currency': 'RUB'}
+        """
+        lbls = [labels] if isinstance(labels, str) else [str(x) for x in labels if str(x).strip()]
+        if not lbls:
+            raise ValueError("label() requires at least one non-empty label")
+        if relation not in ("next", "row", "dd", "for"):
+            raise ValueError('label(): relation must be "next", "row", "dd", or "for"')
+        norm_text = "translate(normalize-space(.), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')"
+        lbl_parts: List[str] = []
+        for raw_lbl in lbls:
+            low_lit = _xpath_literal(raw_lbl.lower())
+            orig_lit = _xpath_literal(raw_lbl)
+            if exact:
+                lbl_parts.append(
+                    f"((starts-with({norm_text}, {low_lit}) and string-length(normalize-space(.)) <= string-length({low_lit}) + 3)"
+                    f" or (starts-with(normalize-space(.), {orig_lit}) and string-length(normalize-space(.)) <= string-length({orig_lit}) + 3))"
+                )
+            else:
+                lbl_parts.append(f"(contains({norm_text}, {low_lit}) or contains(normalize-space(.), {orig_lit}))")
+        cond = "(" + " or ".join(lbl_parts) + ")"
+        neg_terms = (
+            ("old price", "was price", "original price", "list price", "monthly", "per month", "installment", "старая цена", "в месяц", "/мес")
+            if exclude is None
+            else tuple(str(x) for x in exclude if str(x))
+        )
+        excl_pred = ""
+        if neg_terms:
+            checks = [f"not(contains({norm_text}, {_xpath_literal(t.lower())}) or contains(normalize-space(.), {_xpath_literal(t)}))" for t in neg_terms]
+            excl_pred = "[" + " and ".join(checks) + "]"
+        tags = " or ".join(f"self::{t}" for t in ("th", "dt", "td", "label", "strong", "b", "span", "div", "p"))
+        safe_val = "not(self::del or self::s or self::strike)"
+        if relation == "next":
+            xp = f".//*[{tags}][{cond}]{excl_pred}/following-sibling::*[{safe_val}][1]"
+        elif relation == "dd":
+            xp = f".//dt[{cond}]{excl_pred}/following-sibling::dd[{safe_val}][1]"
+        elif relation == "for":
+            xp = f".//*[@id = .//label[{cond}]{excl_pred}/@for]"
+        else:
+            xp = (
+                f".//tr[.//th[{cond}]{excl_pred}]/td[{safe_val}][last()]"
+                f" | .//*[self::div or self::li][./*[{tags}][{cond}]{excl_pred}]/*[not({cond})][{safe_val}][last()]"
+            )
+        return self._then({"xpath": xp})
+
+    def repeated(self, *, min_items: builtins.int = 3, similarity: builtins.float = 0.85) -> "Expr":
+        """Discover a repeating group of structurally similar card siblings without CSS selectors or fingerprints.
+
+        Useful as a first-pass container selector on unfamiliar or hash-styled pages; ignores navigation bars, headers,
+        footers, and isolated ad blocks before running `.map({...})`. Requires a DOM engine.
+
+        Args:
+            min_items: Minimum sibling count required to form a group (`>= 2`, default `3`).
+            similarity: Minimum light structural similarity (`0.0..=1.0`, default `0.85`) against the group medoid.
+
+        Returns:
+            New `Expr` holding the discovered list of record elements.
+
+        Raises:
+            ValueError: If `min_items < 2` or `similarity` is outside `[0.0, 1.0]`.
+
+        Examples:
+            >>> from oxide_parse import T, compile
+            >>> html = '<div><div class="x"><a>A</a><span>10</span></div><div class="x"><a>B</a><span>20</span></div><div class="x"><a>C</a><span>30</span></div></div>'
+            >>> compile(T.repeated(min_items=3, similarity=0.8).map({"name": T.css("a").text(), "price": T.css("span").text().int()}), backend="lite").extract(html)
+            [{'name': 'A', 'price': 10}, {'name': 'B', 'price': 20}, {'name': 'C', 'price': 30}]
+        """
+        if isinstance(min_items, builtins.bool) or not isinstance(min_items, builtins.int) or min_items < 2:
+            raise ValueError("repeated(): min_items must be >= 2")
+        if isinstance(similarity, builtins.bool) or not isinstance(similarity, (builtins.int, builtins.float)) or not (0.0 <= similarity <= 1.0):
+            raise ValueError("repeated(): similarity must be between 0.0 and 1.0")
+        spec: Dict[str, Any] = {}
+        if min_items != 3:
+            spec["min_items"] = min_items
+        if similarity != 0.85:
+            spec["similarity"] = builtins.float(similarity)
+        return self._then({"repeated": spec})
 
     def has_attr(self, name: str) -> "Expr":
         """Check whether the first matched element defines attribute `name` (including boolean attributes).

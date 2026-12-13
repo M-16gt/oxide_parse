@@ -1,0 +1,904 @@
+{
+  "meta": {
+    "started_utc": "2026-11-26T12:04:08.278796+00:00",
+    "platform": "Windows-11-10.0.26200-SP0",
+    "processor": "Intel64 Family 6 Model 190 Stepping 0, GenuineIntel",
+    "cpu_count": 4,
+    "python": "3.13.7 (tags/v3.13.7:bcee1c3, Aug 14 2025, 14:15:11) [MSC v.1944 64 bit (AMD64)]",
+    "repeat": 5,
+    "cooldown_sec": 0.5,
+    "libraries": {
+      "oxide_parse": "0.9.0",
+      "frostwork": "0.2.2",
+      "selectolax": "1.0.2",
+      "lxml": "6.1.3",
+      "parsel": "1.12.1",
+      "scrapling": "0.5.1",
+      "bs4": "4.15.0",
+      "markdownify": "1.2.4",
+      "html2text": "2025.4.15",
+      "crawl4ai": "local-strategy"
+    },
+    "mode": "full",
+    "skipped": {},
+    "errors": {},
+    "native_sha256": "2c2a1ae61f72565a82e36eaa6cd10c6d92f7822085e8137e292f1f7ee1cdc3d9",
+    "engines": [
+      "scraper",
+      "lite",
+      "stream",
+      "json"
+    ],
+    "suite_sha256": {
+      "competitors.py": "6473dc69269791400717813664833e541622d73ad7ed363c1818e6f964f27883",
+      "generators.py": "1954e6b1429f0c2bbd9f6cdb705812b67341e6fe04aaffcbfa9136349dfdc1e6",
+      "run_all_benchmarks.py": "b1a82a0882b0db1adc65343b27a333f379867d5a800fc05675a4aa182901ffe5",
+      "suite_scenarios.py": "5907db05db638cd85b6b1977995d7a33eb3ad2c543a7d6ef37c1601feca6ed7a"
+    },
+    "build_config_sha256": {
+      "pyproject.toml": "4be3c083c8b053146ad04163b781b615c4fdfaee56804c2ce2cb2e1cd1629af8",
+      "Cargo.toml": "812d3b95e3eee4ab568bdab3dfb1a41add48a3db731c29c1077ba5376fda00b1",
+      "Cargo.lock": "6557518830f835b73cee2793b56610f9b617eb82d99bd220b4551a591cfd4653",
+      "crates/py/Cargo.toml": "d7261a728a2ae3c281807a5310c1ffeb893440cdf940a5ed77aba7ebf1d0731a"
+    },
+    "updated_utc": "2026-11-26T12:04:40.534109+00:00"
+  },
+  "sections": [
+    {
+      "scenario": "10_markdown_rag",
+      "label": "HTML -> Markdown for RAG (300 blocks, 103.5 KiB)",
+      "bytes": 106033,
+      "timings": {
+        "oxide_parse [scraper]": {
+          "min_ms": 4.9227,
+          "median_ms": 5.7803,
+          "mean_ms": 6.6395,
+          "iqr_ms": 2.1645,
+          "max_ms": 9.8815,
+          "samples_ms": [
+            7.3887,
+            5.2242,
+            5.7803,
+            4.9227,
+            9.8815
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "oxide_parse [lite]": {
+          "min_ms": 1.1431,
+          "median_ms": 1.299,
+          "mean_ms": 1.4693,
+          "iqr_ms": 0.1476,
+          "max_ms": 2.3632,
+          "samples_ms": [
+            1.1431,
+            1.3444,
+            2.3632,
+            1.299,
+            1.1968
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "markdownify": {
+          "min_ms": 151.3049,
+          "median_ms": 165.9285,
+          "mean_ms": 173.2777,
+          "iqr_ms": 25.1204,
+          "max_ms": 208.9873,
+          "samples_ms": [
+            182.6441,
+            165.9285,
+            151.3049,
+            157.5237,
+            208.9873
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "html2text": {
+          "min_ms": 99.5955,
+          "median_ms": 101.6855,
+          "mean_ms": 106.6391,
+          "iqr_ms": 10.0746,
+          "max_ms": 118.7624,
+          "samples_ms": [
+            101.5388,
+            99.5955,
+            101.6855,
+            111.6134,
+            118.7624
+          ],
+          "repeat": 5,
+          "validated": true
+        }
+      }
+    },
+    {
+      "scenario": "11a_scrapling_nested_5000",
+      "label": "Scrapling Bench: 5000 Nested Elements (408.5 KiB)",
+      "bytes": 418273,
+      "timings": {
+        "oxide_parse [scraper]": {
+          "min_ms": 26.9813,
+          "median_ms": 30.1259,
+          "mean_ms": 38.9256,
+          "iqr_ms": 9.7998,
+          "max_ms": 71.1588,
+          "samples_ms": [
+            38.0808,
+            30.1259,
+            28.281,
+            71.1588,
+            26.9813
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "oxide_parse [lite]": {
+          "min_ms": 5.2255,
+          "median_ms": 7.3311,
+          "mean_ms": 7.1653,
+          "iqr_ms": 0.8654,
+          "max_ms": 8.1997,
+          "samples_ms": [
+            8.1997,
+            7.9678,
+            5.2255,
+            7.1024,
+            7.3311
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "oxide_parse [stream]": {
+          "min_ms": 5.0471,
+          "median_ms": 7.4641,
+          "mean_ms": 7.0933,
+          "iqr_ms": 2.8908,
+          "max_ms": 8.8961,
+          "samples_ms": [
+            5.0471,
+            7.4641,
+            8.4751,
+            5.5843,
+            8.8961
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "scrapling": {
+          "min_ms": 113.3484,
+          "median_ms": 148.768,
+          "mean_ms": 143.7841,
+          "iqr_ms": 36.8598,
+          "max_ms": 184.9369,
+          "samples_ms": [
+            148.768,
+            154.3636,
+            113.3484,
+            184.9369,
+            117.5038
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "selectolax [lexbor]": {
+          "min_ms": 11.0499,
+          "median_ms": 13.029,
+          "mean_ms": 14.3893,
+          "iqr_ms": 6.497,
+          "max_ms": 18.9677,
+          "samples_ms": [
+            11.0499,
+            18.9677,
+            13.029,
+            17.6984,
+            11.2014
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "frostwork": {
+          "min_ms": 8.8378,
+          "median_ms": 10.1026,
+          "mean_ms": 10.7573,
+          "iqr_ms": 1.3963,
+          "max_ms": 14.8849,
+          "samples_ms": [
+            10.1026,
+            10.6787,
+            14.8849,
+            8.8378,
+            9.2824
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "parsel": {
+          "min_ms": 125.9162,
+          "median_ms": 146.8331,
+          "mean_ms": 152.6602,
+          "iqr_ms": 40.0601,
+          "max_ms": 187.1658,
+          "samples_ms": [
+            187.1658,
+            131.6629,
+            125.9162,
+            171.723,
+            146.8331
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "lxml [direct]": {
+          "min_ms": 55.5023,
+          "median_ms": 63.7601,
+          "mean_ms": 67.6036,
+          "iqr_ms": 3.6021,
+          "max_ms": 92.9317,
+          "samples_ms": [
+            61.111,
+            55.5023,
+            92.9317,
+            64.7131,
+            63.7601
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "bs4 + lxml": {
+          "min_ms": 489.0655,
+          "median_ms": 557.5661,
+          "mean_ms": 754.3584,
+          "iqr_ms": 107.5868,
+          "max_ms": 1504.9638,
+          "samples_ms": [
+            489.0655,
+            557.5661,
+            1504.9638,
+            663.8916,
+            556.3048
+          ],
+          "repeat": 5,
+          "validated": true
+        }
+      }
+    },
+    {
+      "scenario": "11b_scrapling_find_similar_500",
+      "label": "Scrapling Bench: find_similar vs adaptive list on 500 cards (52.2 KiB)",
+      "bytes": 53417,
+      "timings": {
+        "oxide_parse [lite] (adaptive list)": {
+          "min_ms": 7.5941,
+          "median_ms": 8.6103,
+          "mean_ms": 8.704,
+          "iqr_ms": 0.3644,
+          "max_ms": 9.9678,
+          "samples_ms": [
+            8.6103,
+            7.5941,
+            8.4918,
+            8.8562,
+            9.9678
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "oxide_parse [scraper] (adaptive list)": {
+          "min_ms": 8.6295,
+          "median_ms": 10.3792,
+          "mean_ms": 11.2104,
+          "iqr_ms": 2.0677,
+          "max_ms": 17.5354,
+          "samples_ms": [
+            8.6295,
+            17.5354,
+            10.3792,
+            8.7201,
+            10.7878
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "scrapling [find_similar]": {
+          "min_ms": 46.6767,
+          "median_ms": 48.2606,
+          "mean_ms": 55.9632,
+          "iqr_ms": 14.3263,
+          "max_ms": 75.4093,
+          "samples_ms": [
+            61.8979,
+            75.4093,
+            47.5716,
+            48.2606,
+            46.6767
+          ],
+          "repeat": 5,
+          "validated": true
+        }
+      }
+    },
+    {
+      "scenario": "12_selectolax_bench",
+      "label": "Selectolax Bench: Strip script/style + body text + 800 links (83.9 KiB)",
+      "bytes": 85904,
+      "timings": {
+        "oxide_parse [scraper]": {
+          "min_ms": 3.6107,
+          "median_ms": 4.1033,
+          "mean_ms": 4.5629,
+          "iqr_ms": 0.3671,
+          "max_ms": 6.6176,
+          "samples_ms": [
+            4.425,
+            4.0579,
+            3.6107,
+            6.6176,
+            4.1033
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "oxide_parse [lite]": {
+          "min_ms": 1.1153,
+          "median_ms": 1.2732,
+          "mean_ms": 1.6235,
+          "iqr_ms": 0.1528,
+          "max_ms": 3.0892,
+          "samples_ms": [
+            1.2732,
+            1.2436,
+            3.0892,
+            1.3964,
+            1.1153
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "oxide_parse [stream]": {
+          "min_ms": 0.9956,
+          "median_ms": 1.0975,
+          "mean_ms": 1.996,
+          "iqr_ms": 2.011,
+          "max_ms": 3.8838,
+          "samples_ms": [
+            0.9961,
+            3.0071,
+            1.0975,
+            3.8838,
+            0.9956
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "selectolax [lexbor]": {
+          "min_ms": 2.0754,
+          "median_ms": 2.1053,
+          "mean_ms": 2.3048,
+          "iqr_ms": 0.3301,
+          "max_ms": 2.8444,
+          "samples_ms": [
+            2.8444,
+            2.1053,
+            2.4145,
+            2.0754,
+            2.0844
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "lxml [direct]": {
+          "min_ms": 8.8212,
+          "median_ms": 11.0929,
+          "mean_ms": 12.0826,
+          "iqr_ms": 3.8223,
+          "max_ms": 18.74,
+          "samples_ms": [
+            11.0929,
+            12.7905,
+            8.9682,
+            18.74,
+            8.8212
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "parsel": {
+          "min_ms": 13.9915,
+          "median_ms": 15.4931,
+          "mean_ms": 15.7476,
+          "iqr_ms": 1.2732,
+          "max_ms": 17.1989,
+          "samples_ms": [
+            15.4931,
+            13.9915,
+            15.3907,
+            17.1989,
+            16.6639
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "bs4 + lxml": {
+          "min_ms": 91.3365,
+          "median_ms": 97.6277,
+          "mean_ms": 96.3023,
+          "iqr_ms": 7.1293,
+          "max_ms": 102.4077,
+          "samples_ms": [
+            91.3365,
+            91.5051,
+            97.6277,
+            98.6344,
+            102.4077
+          ],
+          "repeat": 5,
+          "validated": true
+        }
+      }
+    },
+    {
+      "scenario": "13a_frostwork_grouped_page",
+      "label": "Frostwork Bench: Grouped Page (header + 2000 offers, 334.2 KiB)",
+      "bytes": 342209,
+      "timings": {
+        "oxide_parse [scraper]": {
+          "min_ms": 30.5726,
+          "median_ms": 33.3166,
+          "mean_ms": 43.599,
+          "iqr_ms": 4.2564,
+          "max_ms": 85.8469,
+          "samples_ms": [
+            85.8469,
+            36.2576,
+            30.5726,
+            32.0012,
+            33.3166
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "oxide_parse [lite]": {
+          "min_ms": 9.8085,
+          "median_ms": 13.1607,
+          "mean_ms": 12.5754,
+          "iqr_ms": 0.3163,
+          "max_ms": 13.6808,
+          "samples_ms": [
+            13.2716,
+            13.6808,
+            12.9553,
+            9.8085,
+            13.1607
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "oxide_parse [stream]": {
+          "min_ms": 7.3859,
+          "median_ms": 8.2739,
+          "mean_ms": 8.9739,
+          "iqr_ms": 2.2657,
+          "max_ms": 10.6026,
+          "samples_ms": [
+            10.4365,
+            10.6026,
+            8.1708,
+            7.3859,
+            8.2739
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "frostwork": {
+          "min_ms": 12.8222,
+          "median_ms": 14.5699,
+          "mean_ms": 15.6416,
+          "iqr_ms": 2.9506,
+          "max_ms": 18.8104,
+          "samples_ms": [
+            18.8104,
+            14.5699,
+            17.478,
+            14.5274,
+            12.8222
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "selectolax [lexbor]": {
+          "min_ms": 46.9441,
+          "median_ms": 48.6777,
+          "mean_ms": 63.5415,
+          "iqr_ms": 14.2259,
+          "max_ms": 110.8798,
+          "samples_ms": [
+            110.8798,
+            62.7158,
+            48.4899,
+            48.6777,
+            46.9441
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "parsel": {
+          "min_ms": 183.254,
+          "median_ms": 217.9286,
+          "mean_ms": 226.2471,
+          "iqr_ms": 54.4292,
+          "max_ms": 277.8489,
+          "samples_ms": [
+            277.8489,
+            253.3167,
+            217.9286,
+            183.254,
+            198.8875
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "scrapling": {
+          "min_ms": 273.6232,
+          "median_ms": 346.7832,
+          "mean_ms": 344.6602,
+          "iqr_ms": 89.9914,
+          "max_ms": 414.0627,
+          "samples_ms": [
+            414.0627,
+            389.4116,
+            299.4202,
+            273.6232,
+            346.7832
+          ],
+          "repeat": 5,
+          "validated": true
+        }
+      }
+    },
+    {
+      "scenario": "13b_frostwork_first_only_early_exit",
+      "label": "Frostwork Bench: first_only Early Exit (1591 KiB)",
+      "bytes": 1629169,
+      "timings": {
+        "oxide_parse [scraper]": {
+          "min_ms": 58.628,
+          "median_ms": 65.5886,
+          "mean_ms": 69.995,
+          "iqr_ms": 11.6352,
+          "max_ms": 85.082,
+          "samples_ms": [
+            76.1559,
+            64.5207,
+            85.082,
+            58.628,
+            65.5886
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "oxide_parse [lite]": {
+          "min_ms": 9.4964,
+          "median_ms": 12.2241,
+          "mean_ms": 11.774,
+          "iqr_ms": 3.6804,
+          "max_ms": 14.0931,
+          "samples_ms": [
+            9.688,
+            14.0931,
+            13.3684,
+            12.2241,
+            9.4964
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "oxide_parse [stream]": {
+          "min_ms": 1.1446,
+          "median_ms": 1.7874,
+          "mean_ms": 1.8746,
+          "iqr_ms": 0.4695,
+          "max_ms": 3.2873,
+          "samples_ms": [
+            1.7874,
+            3.2873,
+            1.8117,
+            1.3422,
+            1.1446
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "frostwork [first_only]": {
+          "min_ms": 0.257,
+          "median_ms": 0.3351,
+          "mean_ms": 0.651,
+          "iqr_ms": 0.228,
+          "max_ms": 1.8745,
+          "samples_ms": [
+            0.2801,
+            0.257,
+            1.8745,
+            0.3351,
+            0.5081
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "selectolax [lexbor]": {
+          "min_ms": 27.1399,
+          "median_ms": 29.0689,
+          "mean_ms": 32.0544,
+          "iqr_ms": 6.2945,
+          "max_ms": 41.1639,
+          "samples_ms": [
+            34.5968,
+            29.0689,
+            28.3023,
+            41.1639,
+            27.1399
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "parsel": {
+          "min_ms": 218.8652,
+          "median_ms": 244.6147,
+          "mean_ms": 236.2871,
+          "iqr_ms": 26.4833,
+          "max_ms": 249.0416,
+          "samples_ms": [
+            218.8652,
+            247.6986,
+            244.6147,
+            249.0416,
+            221.2153
+          ],
+          "repeat": 5,
+          "validated": true
+        }
+      }
+    },
+    {
+      "scenario": "14_parsel_quotes_bench",
+      "label": "Parsel/Scrapy Quotes Bench (500 quotes with nested tags, 153.0 KiB)",
+      "bytes": 156626,
+      "timings": {
+        "oxide_parse [lite]": {
+          "min_ms": 3.4685,
+          "median_ms": 4.0221,
+          "mean_ms": 3.8572,
+          "iqr_ms": 0.5707,
+          "max_ms": 4.2482,
+          "samples_ms": [
+            4.0589,
+            4.2482,
+            3.4882,
+            3.4685,
+            4.0221
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "oxide_parse [scraper]": {
+          "min_ms": 11.6363,
+          "median_ms": 12.2177,
+          "mean_ms": 12.7965,
+          "iqr_ms": 1.8608,
+          "max_ms": 14.4771,
+          "samples_ms": [
+            11.6363,
+            12.2177,
+            13.7561,
+            11.8953,
+            14.4771
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "frostwork": {
+          "min_ms": 4.2397,
+          "median_ms": 4.5942,
+          "mean_ms": 4.9103,
+          "iqr_ms": 1.2405,
+          "max_ms": 5.9702,
+          "samples_ms": [
+            4.2534,
+            5.9702,
+            4.5942,
+            4.2397,
+            5.4939
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "selectolax [lexbor]": {
+          "min_ms": 17.6651,
+          "median_ms": 19.0899,
+          "mean_ms": 21.7342,
+          "iqr_ms": 1.0852,
+          "max_ms": 32.8315,
+          "samples_ms": [
+            20.0849,
+            32.8315,
+            17.6651,
+            19.0899,
+            18.9997
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "lxml [direct]": {
+          "min_ms": 46.7484,
+          "median_ms": 49.112,
+          "mean_ms": 50.9428,
+          "iqr_ms": 4.0439,
+          "max_ms": 61.1906,
+          "samples_ms": [
+            61.1906,
+            46.8095,
+            49.112,
+            46.7484,
+            50.8534
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "parsel": {
+          "min_ms": 69.5941,
+          "median_ms": 76.7384,
+          "mean_ms": 74.4653,
+          "iqr_ms": 7.3871,
+          "max_ms": 78.852,
+          "samples_ms": [
+            78.852,
+            76.7384,
+            69.5941,
+            69.8774,
+            77.2645
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "scrapling": {
+          "min_ms": 111.5799,
+          "median_ms": 130.8452,
+          "mean_ms": 129.5638,
+          "iqr_ms": 23.1391,
+          "max_ms": 143.1598,
+          "samples_ms": [
+            119.5476,
+            143.1598,
+            111.5799,
+            142.6867,
+            130.8452
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "bs4 + lxml": {
+          "min_ms": 271.2159,
+          "median_ms": 272.4033,
+          "mean_ms": 279.0792,
+          "iqr_ms": 1.7451,
+          "max_ms": 305.7711,
+          "samples_ms": [
+            272.1303,
+            272.4033,
+            273.8754,
+            271.2159,
+            305.7711
+          ],
+          "repeat": 5,
+          "validated": true
+        }
+      }
+    },
+    {
+      "scenario": "15_crawl4ai_nested_bench",
+      "label": "Crawl4AI Nested E-commerce Catalog (30x4 products, 92.9 KiB)",
+      "bytes": 95165,
+      "timings": {
+        "oxide_parse [lite]": {
+          "min_ms": 3.7058,
+          "median_ms": 3.9577,
+          "mean_ms": 4.1965,
+          "iqr_ms": 0.3139,
+          "max_ms": 5.1955,
+          "samples_ms": [
+            3.9577,
+            3.9049,
+            3.7058,
+            4.2188,
+            5.1955
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "oxide_parse [scraper]": {
+          "min_ms": 7.8893,
+          "median_ms": 9.2438,
+          "mean_ms": 9.8465,
+          "iqr_ms": 0.6631,
+          "max_ms": 13.4227,
+          "samples_ms": [
+            13.4227,
+            9.0067,
+            7.8893,
+            9.6698,
+            9.2438
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "crawl4ai [JsonCss]": {
+          "min_ms": 253.8966,
+          "median_ms": 334.8724,
+          "mean_ms": 320.2213,
+          "iqr_ms": 90.8392,
+          "max_ms": 389.2978,
+          "samples_ms": [
+            334.8724,
+            266.1002,
+            389.2978,
+            356.9394,
+            253.8966
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "crawl4ai [JsonXPath]": {
+          "min_ms": 117.2871,
+          "median_ms": 120.854,
+          "mean_ms": 123.3883,
+          "iqr_ms": 3.054,
+          "max_ms": 138.8181,
+          "samples_ms": [
+            121.5182,
+            118.4642,
+            120.854,
+            138.8181,
+            117.2871
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "selectolax [lexbor]": {
+          "min_ms": 15.9599,
+          "median_ms": 17.0661,
+          "mean_ms": 17.2235,
+          "iqr_ms": 2.0854,
+          "max_ms": 18.713,
+          "samples_ms": [
+            17.0661,
+            16.1466,
+            18.713,
+            18.232,
+            15.9599
+          ],
+          "repeat": 5,
+          "validated": true
+        },
+        "parsel": {
+          "min_ms": 63.7009,
+          "median_ms": 69.4003,
+          "mean_ms": 68.1652,
+          "iqr_ms": 5.6063,
+          "max_ms": 72.9745,
+          "samples_ms": [
+            69.4003,
+            63.7009,
+            70.1783,
+            72.9745,
+            64.572
+          ],
+          "repeat": 5,
+          "validated": true
+        }
+      }
+    }
+  ]
+}

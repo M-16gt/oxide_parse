@@ -12,8 +12,8 @@
 - `coalesce(*alternatives) -> Expr` — первое не-`None` выражение из аргументов.
 - `follow(request, schema, meta=None, *, format=None, on_error="raise") -> Expr` — подзапрос к связанному документу (см. «Подзапросы и пагинация» ниже).
 - `paginate(items, next, *, max_pages=None, max_items=None, meta=None, unique_by=None, keep="first", on_error="raise") -> Expr` — собирает `items` со страниц, связанных запросами `next` (см. «Подзапросы и пагинация» ниже).
-- `decode_html(data, encoding=None, content_type=None) -> str` — декодер байтов HTML по правилам WHATWG (BOM > `encoding` > `Content-Type` > `<meta>` > `<?xml>`).
-- `extract_pdf_text(source, *, ocr=None) -> str` — извлекает встроенный текст PDF (`FlateDecode` / `ToUnicode` CMap) с опциональным откатом к `ocr(pdf_bytes)`.
+- `decode_html(data, encoding=None, content_type=None) -> str` — декодер байтов HTML по правилам WHATWG (BOM > `encoding` > `Content-Type` > `<meta>` > `<?xml>`; кодеки вне WHATWG и нетекстовые преобразования вроде `utf-7` и `unicode_escape` игнорируются с откатом на UTF-8).
+- `extract_pdf_text(source, *, ocr=None, allow_paths=True) -> str` — извлекает встроенный текст PDF (`FlateDecode` / `ToUnicode` CMap) с опциональным откатом к `ocr(pdf_bytes)`. Применяет линейное сканирование и защитные лимиты (128 МиБ вход, 64 МиБ на поток, 128 МиБ суммарно, 65 536 записей CMap); передайте `allow_paths=False` для недоверенных `str`/`PathLike`.
 - `distill(html: str | bytes | bytearray, keep: int = 2, max_text: int = 80, max_chars: int = 20000) -> str` — компактный HTML-скелет для людей или LLM-промптов. Требует движок `lite`.
 - `markdown(html: str, selector: str = "body", *, without: str | None = None, backend: str = "html") -> str` — преобразует страницу или элемент в Markdown (`""`, если `selector` ничего не нашёл). Требует DOM-движок.
 - `validate_ir(ir, backend: str = "auto") -> list[str]` — возвращает все структурные проблемы и ошибки компиляции с их путями (`$.items[0].price: ...`). Принимает словарь IR, строку JSON или DSL-схему и никогда не выбрасывает исключений.
@@ -30,7 +30,7 @@
 
 > **Движки:** `stream` · `lite` · `scraper` · `json` (для `key`/`at`/`slice`/`first`/`last`) | **Откат в `auto`:** `css` (без `+ ~ :has :contains :last-child :only-child :nth-last-* :last-of-type :only-of-type :empty` и `adaptive`), `:scope`, `key`, `at`, `slice`, `rest`, `first`, `last` работают в `stream`; `xpath`, `parent`, `children`, `root`, `adaptive` переключаются на DOM.
 
-- `T.css(selector: str, *, adaptive: str | None = None, threshold: float | None = None)` — поиск элементов по CSS. При `adaptive="key"` сохраняет отпечаток элемента при первом совпадении и находит лучшего кандидата (`>= threshold`, по умолчанию `0.5`), когда селекторы ломаются. Передача `threshold` без `adaptive` вызывает `TypeError`.
+- `T.css(selector: str, *, adaptive: str | None = None, threshold: float | None = None, mode: str = "missing", role: str | None = None, sample_rate: float | int | None = None)` — поиск элементов по CSS. При `adaptive="key"` сохраняет отпечаток элемента при первом совпадении и находит лучшего кандидата (`>= threshold`, по умолчанию `0.5`), когда селекторы ломаются. `mode="verify" | "sampled" | "strict"` включает семантическую сверку с отпечатком (игнорируя зачёркнутые цены для ценовой роли и отклоняя неоднозначных кандидатов в режиме `"strict"`). Передача `threshold`, `mode`, `role` или `sample_rate` без `adaptive` вызывает `TypeError`.
 - `T.xpath(selector: str)` — вычисление XPath 1.0 (только DOM-движки).
 - `T.parent()` — родительский элемент.
 - `T.children()` — дочерние элементы (на одном узле `map`/`count`/`first` также итерируют по его дочерним элементам).
@@ -87,6 +87,8 @@
 - `T.group_by(header: str, items: str | None = None)` — группирует плоские соседние дочерние элементы, начиная с каждого `header`; должен сопровождаться `.map(...)`, контекстом которого является каждая группа.
   > **Движки:** `lite` · `scraper` | **Откат в `auto`:** переключается на DOM
 - `T.kv(label: str, *, exact: bool = True)` — соседний элемент (`following-sibling::*[1]`) рядом с меткой в `th`/`dt`/`td`/`label`/`strong`/`b`/`span`/`div` (реализовано через XPath).
+- `T.label(labels: str | Sequence[str], *, relation: str = "next", exact: bool = True, exclude: Sequence[str] | None = None)` — поиск значения по синонимам метки и структурной связи в DOM (`"next"`, `"row"`, `"dd"`, `"for"`) с исключением зачёркнутых элементов и негативных меток (DOM-движки).
+- `T.repeated(*, min_items: int = 2, similarity: float = 0.6)` — автоматическое обнаружение медоида основной группы повторяющихся карточек без эталона (игнорируя header/nav/footer/рекламу).
   > **Движки:** `lite` · `scraper` | **Откат в `auto`:** переключается на DOM
 
 ### Коллекции, обработка null и логика
@@ -132,7 +134,8 @@
 - Синхронное извлечение:
   - `plan.extract(source, *, meta=None, fetch=None, repair=None, repair_batch=None) -> Any`
   - `plan.extract_detailed(source, *, meta=None, fetch=None, repair=None, repair_batch=None) -> Detailed`
-  - `plan.extract_or_repair(source, repair=None, *, meta=None, fetch=None, repair_batch=None) -> RepairResult`
+  - `plan.extract_or_repair(source, repair=None, *, meta=None, fetch=None, repair_batch=None, validate_repair=None, contract=None, validation_samples=None, protect_fingerprints=False, on_reject="pre_repair", dedup_fetch=False) -> RepairResult`
+    При восстановлении схемы ответы и исключения воспроизводятся в порядке вызовов. С `dedup_fetch=True` одинаковые запросы получают первый результат, включая таймаут, в пределах одного извлечения.
   - `plan.extract_batch(sources: Iterable, *, threads: int | None = None, errors: str = "raise")` — пакетное выполнение на Rayon с освобождением GIL (`errors="collect"` возвращает `(results, failures)`).
   - `plan.extract_many(sources: Iterable) -> list` — сокращение для `extract_batch` с `errors="raise"`.
 - Асинхронное извлечение:
@@ -176,3 +179,26 @@
 - `prompts.generate_prompt() -> str` — системный промпт для генерации схемы из HTML.
 - `prompts.migrate_prompt(source="bs4") -> str` — системный промпт для миграции из `"bs4"`, `"crawl4ai"`, `"scrapy"`, `"selectolax"` или `"lxml"`.
 - `prompts.sources() -> list[str]` — поддерживаемые источники промптов миграции.
+- `prompts.variant_onboarding_prompt(kind="css") -> str` / `prompts.build_variant_onboarding_prompt(samples, *, fields=None, query=None, kind="css", distill_html=False, max_chars=40000) -> str` — промпты для подключения нового взаимоисключающего варианта шаблона (`match` + `ir`, без `follow`/`paginate`, с отказом `insufficient_evidence`).
+
+## Устойчивость и маршрутизация (`oxide_parse.resilience` / `oxide_parse.routing`)
+
+Проверка контрактов без сетевого ввода-вывода, классификация страниц, маршрутизация нескольких шаблонов, версионный реестр схем, контроль дрейфа и изолированный ремонт:
+
+- `FieldSpec(type="any", required=False, required_if=None, min_length=None, max_length=None, minimum=None, maximum=None, pattern=None, unique=False, min_coverage=None)`
+- `DataContract(kind="list", fields={}, constraints=(), min_records=1, unique_key=None, min_complete_ratio=None)` / `DataContract.from_dict(spec)`
+- `ContractViolationError(ValueError)` — выбрасывается в режиме `on_violation="raise"` / `on_reject="raise"` (`.report`, `.detailed`).
+- `evaluate_contract(contract, result, *, list_field=None, expected_count=None, expected_records=None, id_key="id") -> ContractReport`
+- `classify_document(html, *, expected_template=None) -> PageClassification` — различает `"content"`, `"auth_wall"`, `"challenge_stub"`, `"incomplete_shell"` и `"empty_results"`.
+- `template_fingerprint(html, *, url=None) -> dict` — структурная сигнатура шаблона и тип раскладки (`"desktop"` / `"mobile"`).
+- `compare_schemas(current_ir, candidate_ir, corpus, *, contract=None, backend="lite") -> dict` — выявляет регрессии на корпусе страниц.
+- `generate_schema(samples, *, generate_fn, validation_samples=(), query=None, contract=None, expected_fields=None, output="ir", max_attempts=3, candidates=1, backend="lite", min_field_coverage=0.95, min_complete_ratio=0.95) -> GenerationResult`
+- `SmartPlan(schema, *, backend="lite", contract=None, repair=None, repair_batch=None, validation_samples=(), protect_fingerprints=True, on_violation="null", dedup_fetch=False, adaptive_store=None)`
+- `TemplateMatchSpec(root_css=None, required_css=(), forbidden_css=(), min_roots=1, max_roots=1, active_css=None, task="default", url_pattern=None)` — правила структурного распознавания одного варианта шаблона.
+- `StructuredSourceSpec.json_ld_product(name="ld", *, sku_path="sku", price_path="offers.price", extra_fields=None, resolve_refs=True, task="default")` — спецификация структурированного источника (например, JSON-LD) с перекрёстной сверкой против DOM.
+- `TemplateVariant(name, schema_or_ir, match, *, contract=None, contract_version=1, adaptive_state=None)` / `derive_match_spec_from_ir(ir, *, task="default")`
+- `TemplateRouter(variants, *, structured_sources=(), contract=None, backend="lite", classify_pages=True, empty_ok_tasks=("search",), identity_fields=("sku",), reconcile_fields=None, coerce_scalars=True)` — `.probe(html, *, url="", task=None)`, `.route(...) -> RouteDecision`, `.route_items(...) -> CatalogRouteResult` и `TemplateRouteError` (`RouteDecision.as_tuple() -> (status, data)`).
+  При включённой классификации `route_items()` проверяет страницу до разбиения на карточки. Поле `page_status` указывает на форму входа, проверочную страницу, незагруженную оболочку или пустую выдачу. Для объектных схем маршрутизатор сверяет доступные локально поля со структурированными источниками до вызова `follow` или `paginate`. Поля, зависящие от ответа, проверяются после его получения. Для сравнения числовых строк с числами укажите числовой тип в контракте.
+- `SchemaRegistry(root, *, resolve_mode="legacy")` — `.register(..., match=None)`, `.get_active(domain, template)`, `.list_active(domain, *, task=None)`, `.rollback(...)`, `.resolve(..., mode=None, task=None)`, `.register_structured_source(...)`, `.route(...)`, `.route_items(...)`, `.onboard_variant(...) -> VariantOnboardingResult`.
+- `DriftDetector(*, max_coverage_drop=0.10, min_count_ratio=0.5, max_median_shift=0.5)` — `.observe(records)` / `.check(records, *, contract=None) -> DriftReport`
+- `mutate_html(html, mutation, **kwargs) -> str` — детерминированный мутатор DOM для тестов устойчивости (`rename_class`, `remove_class`, `change_id`, `add_wrapper`, `remove_wrapper`, `shuffle_children`, `insert_ad`, `add_struck_price`, `swap_tag`, `hash_classes`, `change_locale_price`, `mobile_layout`, `incomplete_shell`, `auth_wall`, `empty_results`).

@@ -873,4 +873,7 @@ impl Engine for Plan<Selector> {
     fn adaptive_store(&self) -> std::sync::Arc<dyn crate::adaptive::Store> {
         std::sync::Arc::clone(&self.store)
     }
+    fn sample_tracker(&self) -> Option<&crate::adaptive::SampleTracker> {
+        Some(&self.samples)
+    }
 }

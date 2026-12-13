@@ -8,7 +8,33 @@ pub use parser::{parse, XPathExpr};
 
 use crate::dom::Dom;
 use parser::{Axis, BinOp, Expr, Start, Step, Test};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
+
+const MAX_XPATH_OPS: usize = 10_000_000;
+
+struct EvalBudget<N> {
+    ops: usize,
+    root_cache: HashMap<usize, V<N>>,
+}
+
+impl<N> EvalBudget<N> {
+    fn new() -> Self {
+        Self {
+            ops: 0,
+            root_cache: HashMap::new(),
+        }
+    }
+
+    fn charge(&mut self, n: usize) -> Result<(), String> {
+        self.ops = self.ops.saturating_add(n);
+        if self.ops > MAX_XPATH_OPS {
+            Err(format!("xpath evaluation exceeded the {MAX_XPATH_OPS}-step safety budget"))
+        } else {
+            Ok(())
+        }
+    }
+}
 
 /// Result of evaluating an XPath expression.
 #[derive(Debug, Clone, PartialEq)]
@@ -27,8 +53,10 @@ pub fn evaluate<D: Dom>(dom: &D, ctx: &D::Node, xp: &XPathExpr) -> Result<XValue
         pos: 1,
         size: 1,
     };
-    Ok(match eval(dom, &xp.expr, &cx)? {
+    let mut budget = EvalBudget::new();
+    Ok(match eval(dom, &xp.expr, &cx, &mut budget)? {
         V::Items(items) => {
+            let items = Rc::unwrap_or_clone(items);
             if items.iter().any(|i| matches!(i, Item::Ns { .. } | Item::Attr { .. })) {
                 XValue::Strings(
                     items
@@ -52,7 +80,7 @@ pub fn evaluate<D: Dom>(dom: &D, ctx: &D::Node, xp: &XPathExpr) -> Result<XValue
                 )
             }
         }
-        V::Strings(s) => XValue::Strings(s),
+        V::Strings(s) => XValue::Strings(Rc::unwrap_or_clone(s)),
         V::Num(n) => XValue::Num(n),
         V::Str(s) => XValue::Str(s),
         V::Bool(b) => XValue::Bool(b),
@@ -81,11 +109,23 @@ enum ItemKey {
 }
 
 enum V<N> {
-    Items(Vec<Item<N>>),
-    Strings(Vec<String>),
+    Items(Rc<Vec<Item<N>>>),
+    Strings(Rc<Vec<String>>),
     Num(f64),
     Str(String),
     Bool(bool),
+}
+
+impl<N> Clone for V<N> {
+    fn clone(&self) -> Self {
+        match self {
+            V::Items(v) => V::Items(Rc::clone(v)),
+            V::Strings(v) => V::Strings(Rc::clone(v)),
+            V::Num(n) => V::Num(*n),
+            V::Str(s) => V::Str(s.clone()),
+            V::Bool(b) => V::Bool(*b),
+        }
+    }
 }
 
 struct Cx<N> {
@@ -351,6 +391,7 @@ fn eval_step<D: Dom>(
     dom: &D,
     input: &[Item<Nd<D>>],
     step: &Step,
+    budget: &mut EvalBudget<Nd<D>>,
 ) -> Result<Vec<Item<Nd<D>>>, String> {
     if step.preds.is_empty() && matches!(step.axis, Axis::Descendant | Axis::DescendantOrSelf) {
         let mut out: Vec<Item<Nd<D>>> = Vec::new();
@@ -360,6 +401,7 @@ fn eval_step<D: Dom>(
         let mut stack: Vec<Nd<D>> = Vec::new();
         let mut tmp: Vec<Nd<D>> = Vec::new();
         for it in input {
+            budget.charge(1)?;
             match it {
                 Item::Doc => {
                     if step.axis == Axis::DescendantOrSelf
@@ -399,6 +441,7 @@ fn eval_step<D: Dom>(
                 }
             }
             while let Some(x) = stack.pop() {
+                budget.charge(1)?;
                 let k = dom.node_key(&x);
                 let item = Item::El(x.clone());
                 if test_ok(dom, &item, &step.test, step.axis) && seen.insert(ItemKey::El(k)) {
@@ -418,9 +461,10 @@ fn eval_step<D: Dom>(
     for it in input {
         let mut cand: Vec<Item<Nd<D>>> = Vec::new();
         axis_items(dom, it, step.axis, &mut cand);
+        budget.charge(cand.len().max(1))?;
         cand.retain(|c| test_ok(dom, c, &step.test, step.axis));
         for pred in &step.preds {
-            cand = apply_pred(dom, cand, pred)?;
+            cand = apply_pred(dom, cand, pred, budget)?;
         }
         if step.axis == Axis::Preceding {
             cand.reverse();
@@ -438,6 +482,7 @@ fn apply_pred<D: Dom>(
     dom: &D,
     cand: Vec<Item<Nd<D>>>,
     pred: &Expr,
+    budget: &mut EvalBudget<Nd<D>>,
 ) -> Result<Vec<Item<Nd<D>>>, String> {
     let size = cand.len();
     let mut out = Vec::with_capacity(size);
@@ -447,7 +492,7 @@ fn apply_pred<D: Dom>(
             pos: i + 1,
             size,
         };
-        let v = eval(dom, pred, &cx)?;
+        let v = eval(dom, pred, &cx, budget)?;
         let keep = match &v {
             V::Num(n) => *n == (i + 1) as f64,
             other => to_bool(other),
@@ -553,15 +598,18 @@ fn eval_steps<D: Dom>(
     dom: &D,
     mut cur: Vec<Item<Nd<D>>>,
     steps: &[Step],
+    budget: &mut EvalBudget<Nd<D>>,
 ) -> Result<V<Nd<D>>, String> {
     let last = steps.len().saturating_sub(1);
     for (i, step) in steps.iter().enumerate() {
         if i == last && step.is_terminal() {
-            return Ok(V::Strings(terminal_values(dom, &cur, step)));
+            let vals = terminal_values(dom, &cur, step);
+            budget.charge(vals.len())?;
+            return Ok(V::Strings(Rc::new(vals)));
         }
-        cur = eval_step(dom, &cur, step)?;
+        cur = eval_step(dom, &cur, step, budget)?;
     }
-    Ok(V::Items(cur))
+    Ok(V::Items(Rc::new(cur)))
 }
 
 // ---- value conversions -----------------------------------------------------------------------
@@ -660,7 +708,7 @@ fn to_num<D: Dom>(dom: &D, v: &V<Nd<D>>) -> f64 {
 fn set_strings<D: Dom>(dom: &D, v: &V<Nd<D>>) -> Option<Vec<String>> {
     match v {
         V::Items(i) => Some(i.iter().map(|x| item_string(dom, x)).collect()),
-        V::Strings(s) => Some(s.clone()),
+        V::Strings(s) => Some(s.as_ref().clone()),
         _ => None,
     }
 }
@@ -723,52 +771,64 @@ fn cmp_scalar_rev<D: Dom>(dom: &D, op: BinOp, scalar: &V<Nd<D>>, item: &str) -> 
 
 // ---- expressions -----------------------------------------------------------------------------
 
-fn eval<D: Dom>(dom: &D, e: &Expr, cx: &Cx<Nd<D>>) -> Result<V<Nd<D>>, String> {
+fn eval<D: Dom>(
+    dom: &D,
+    e: &Expr,
+    cx: &Cx<Nd<D>>,
+    budget: &mut EvalBudget<Nd<D>>,
+) -> Result<V<Nd<D>>, String> {
+    budget.charge(1)?;
     match e {
         Expr::Literal(s) => Ok(V::Str(s.clone())),
         Expr::Number(n) => Ok(V::Num(*n)),
         Expr::Neg(inner) => {
-            let v = eval(dom, inner, cx)?;
+            let v = eval(dom, inner, cx, budget)?;
             Ok(V::Num(-to_num(dom, &v)))
         }
-        Expr::Path { start, steps } => {
-            let items: Vec<Item<Nd<D>>> = match start {
-                Start::Root => vec![Item::Doc],
-                Start::Context => vec![cx.item.clone()],
-                Start::Expr(base, preds) => {
-                    let mut items = match eval(dom, base, cx)? {
-                        V::Items(i) => i,
-                        _ => return Err("a path step can only be applied to a node-set".into()),
-                    };
-                    for p in preds {
-                        items = apply_pred(dom, items, p)?;
-                    }
-                    items
+        Expr::Path { start, steps } => match start {
+            Start::Root => {
+                // Root-anchored paths do not depend on the context node, so caching avoids O(n^2) re-walks in predicates.
+                let key = e as *const Expr as usize;
+                if let Some(cached) = budget.root_cache.get(&key) {
+                    return Ok(cached.clone());
                 }
-            };
-            eval_steps(dom, items, steps)
-        }
+                let res = eval_steps(dom, vec![Item::Doc], steps, budget)?;
+                budget.root_cache.insert(key, res.clone());
+                Ok(res)
+            }
+            Start::Context => eval_steps(dom, vec![cx.item.clone()], steps, budget),
+            Start::Expr(base, preds) => {
+                let mut items = match eval(dom, base, cx, budget)? {
+                    V::Items(i) => Rc::unwrap_or_clone(i),
+                    _ => return Err("a path step can only be applied to a node-set".into()),
+                };
+                for p in preds {
+                    items = apply_pred(dom, items, p, budget)?;
+                }
+                eval_steps(dom, items, steps, budget)
+            }
+        },
         Expr::Binary(op, a, b) => match op {
             BinOp::Or => {
-                let l = eval(dom, a, cx)?;
+                let l = eval(dom, a, cx, budget)?;
                 if to_bool(&l) {
                     return Ok(V::Bool(true));
                 }
-                Ok(V::Bool(to_bool(&eval(dom, b, cx)?)))
+                Ok(V::Bool(to_bool(&eval(dom, b, cx, budget)?)))
             }
             BinOp::And => {
-                let l = eval(dom, a, cx)?;
+                let l = eval(dom, a, cx, budget)?;
                 if !to_bool(&l) {
                     return Ok(V::Bool(false));
                 }
-                Ok(V::Bool(to_bool(&eval(dom, b, cx)?)))
+                Ok(V::Bool(to_bool(&eval(dom, b, cx, budget)?)))
             }
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                let (l, r) = (eval(dom, a, cx)?, eval(dom, b, cx)?);
+                let (l, r) = (eval(dom, a, cx, budget)?, eval(dom, b, cx, budget)?);
                 Ok(V::Bool(compare(dom, *op, &l, &r)))
             }
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
-                let (l, r) = (eval(dom, a, cx)?, eval(dom, b, cx)?);
+                let (l, r) = (eval(dom, a, cx, budget)?, eval(dom, b, cx, budget)?);
                 let (x, y) = (to_num(dom, &l), to_num(dom, &r));
                 Ok(V::Num(match op {
                     BinOp::Add => x + y,
@@ -779,9 +839,11 @@ fn eval<D: Dom>(dom: &D, e: &Expr, cx: &Cx<Nd<D>>) -> Result<V<Nd<D>>, String> {
                 }))
             }
             BinOp::Union => {
-                let (l, r) = (eval(dom, a, cx)?, eval(dom, b, cx)?);
+                let (l, r) = (eval(dom, a, cx, budget)?, eval(dom, b, cx, budget)?);
                 match (l, r) {
-                    (V::Items(mut x), V::Items(y)) => {
+                    (V::Items(x), V::Items(y)) => {
+                        let mut x = Rc::unwrap_or_clone(x);
+                        let y = Rc::unwrap_or_clone(y);
                         let mut seen: HashSet<ItemKey> =
                             x.iter().map(|i| key_of(dom, i)).collect();
                         for i in y {
@@ -789,17 +851,18 @@ fn eval<D: Dom>(dom: &D, e: &Expr, cx: &Cx<Nd<D>>) -> Result<V<Nd<D>>, String> {
                                 x.push(i);
                             }
                         }
-                        Ok(V::Items(x))
+                        Ok(V::Items(Rc::new(x)))
                     }
-                    (V::Strings(mut x), V::Strings(y)) => {
-                        x.extend(y);
-                        Ok(V::Strings(x))
+                    (V::Strings(x), V::Strings(y)) => {
+                        let mut x = Rc::unwrap_or_clone(x);
+                        x.extend(y.iter().cloned());
+                        Ok(V::Strings(Rc::new(x)))
                     }
                     _ => Err("`|` needs two node-sets (or two attribute/text sets)".into()),
                 }
             }
         },
-        Expr::Func(name, args) => call(dom, name, args, cx),
+        Expr::Func(name, args) => call(dom, name, args, cx, budget),
     }
 }
 
@@ -814,54 +877,78 @@ fn arg_or_ctx<D: Dom>(
     name: &str,
     args: &[Expr],
     cx: &Cx<Nd<D>>,
+    budget: &mut EvalBudget<Nd<D>>,
 ) -> Result<V<Nd<D>>, String> {
     let _ = name;
     match args.first() {
-        Some(a) => eval(dom, a, cx),
-        None => Ok(V::Items(vec![cx.item.clone()])),
+        Some(a) => eval(dom, a, cx, budget),
+        None => Ok(V::Items(Rc::new(vec![cx.item.clone()]))),
     }
 }
 
-fn call<D: Dom>(dom: &D, name: &str, args: &[Expr], cx: &Cx<Nd<D>>) -> Result<V<Nd<D>>, String> {
-    let s = |i: usize| -> Result<String, String> {
-        Ok(to_str(dom, &eval(dom, arg(name, args, i)?, cx)?))
-    };
+fn eval_str<D: Dom>(
+    dom: &D,
+    name: &str,
+    args: &[Expr],
+    i: usize,
+    cx: &Cx<Nd<D>>,
+    budget: &mut EvalBudget<Nd<D>>,
+) -> Result<String, String> {
+    Ok(to_str(dom, &eval(dom, arg(name, args, i)?, cx, budget)?))
+}
+
+fn call<D: Dom>(
+    dom: &D,
+    name: &str,
+    args: &[Expr],
+    cx: &Cx<Nd<D>>,
+    budget: &mut EvalBudget<Nd<D>>,
+) -> Result<V<Nd<D>>, String> {
     Ok(match name {
         "position" => V::Num(cx.pos as f64),
         "last" => V::Num(cx.size as f64),
         "true" => V::Bool(true),
         "false" => V::Bool(false),
-        "not" => V::Bool(!to_bool(&eval(dom, arg(name, args, 0)?, cx)?)),
-        "boolean" => V::Bool(to_bool(&eval(dom, arg(name, args, 0)?, cx)?)),
-        "count" => match eval(dom, arg(name, args, 0)?, cx)? {
+        "not" => V::Bool(!to_bool(&eval(dom, arg(name, args, 0)?, cx, budget)?)),
+        "boolean" => V::Bool(to_bool(&eval(dom, arg(name, args, 0)?, cx, budget)?)),
+        "count" => match eval(dom, arg(name, args, 0)?, cx, budget)? {
             V::Items(i) => V::Num(i.len() as f64),
             V::Strings(s) => V::Num(s.len() as f64),
             _ => return Err("count() needs a node-set".into()),
         },
-        "string" => V::Str(to_str(dom, &arg_or_ctx(dom, name, args, cx)?)),
-        "number" => V::Num(to_num(dom, &arg_or_ctx(dom, name, args, cx)?)),
+        "string" => V::Str(to_str(dom, &arg_or_ctx(dom, name, args, cx, budget)?)),
+        "number" => V::Num(to_num(dom, &arg_or_ctx(dom, name, args, cx, budget)?)),
         "string-length" => V::Num(
-            to_str(dom, &arg_or_ctx(dom, name, args, cx)?)
+            to_str(dom, &arg_or_ctx(dom, name, args, cx, budget)?)
                 .chars()
                 .count() as f64,
         ),
         "normalize-space" => {
-            let t = to_str(dom, &arg_or_ctx(dom, name, args, cx)?);
+            let t = to_str(dom, &arg_or_ctx(dom, name, args, cx, budget)?);
             V::Str(t.split_whitespace().collect::<Vec<_>>().join(" "))
         }
-        "lower-case" => V::Str(s(0)?.to_lowercase()),
-        "upper-case" => V::Str(s(0)?.to_uppercase()),
-        "contains" => V::Bool(s(0)?.contains(s(1)?.as_str())),
-        "starts-with" => V::Bool(s(0)?.starts_with(s(1)?.as_str())),
-        "ends-with" => V::Bool(s(0)?.ends_with(s(1)?.as_str())),
+        "lower-case" => V::Str(eval_str(dom, name, args, 0, cx, budget)?.to_lowercase()),
+        "upper-case" => V::Str(eval_str(dom, name, args, 0, cx, budget)?.to_uppercase()),
+        "contains" => {
+            let (a, b) = (eval_str(dom, name, args, 0, cx, budget)?, eval_str(dom, name, args, 1, cx, budget)?);
+            V::Bool(a.contains(b.as_str()))
+        }
+        "starts-with" => {
+            let (a, b) = (eval_str(dom, name, args, 0, cx, budget)?, eval_str(dom, name, args, 1, cx, budget)?);
+            V::Bool(a.starts_with(b.as_str()))
+        }
+        "ends-with" => {
+            let (a, b) = (eval_str(dom, name, args, 0, cx, budget)?, eval_str(dom, name, args, 1, cx, budget)?);
+            V::Bool(a.ends_with(b.as_str()))
+        }
         "substring" => {
             if args.len() > 3 {
                 return Err("substring() takes 2 or 3 arguments".into());
             }
-            let src = s(0)?;
-            let start = xpath_round(to_num(dom, &eval(dom, arg(name, args, 1)?, cx)?));
+            let src = eval_str(dom, name, args, 0, cx, budget)?;
+            let start = xpath_round(to_num(dom, &eval(dom, arg(name, args, 1)?, cx, budget)?));
             if let Some(len_arg) = args.get(2) {
-                let len = xpath_round(to_num(dom, &eval(dom, len_arg, cx)?));
+                let len = xpath_round(to_num(dom, &eval(dom, len_arg, cx, budget)?));
                 let end = start + len;
                 V::Str(
                     src.chars()
@@ -884,7 +971,7 @@ fn call<D: Dom>(dom: &D, name: &str, args: &[Expr], cx: &Cx<Nd<D>>) -> Result<V<
             }
         }
         "lang" => {
-            let want = s(0)?.to_ascii_lowercase();
+            let want = eval_str(dom, name, args, 0, cx, budget)?.to_ascii_lowercase();
             let mut found = None;
             let mut cur = match &cx.item {
                 Item::El(n) => Some(n.clone()),
@@ -909,9 +996,9 @@ fn call<D: Dom>(dom: &D, name: &str, args: &[Expr], cx: &Cx<Nd<D>>) -> Result<V<
             if args.len() != 1 {
                 return Err("id() takes 1 argument".into());
             }
-            let raw_strs: Vec<String> = match eval(dom, arg(name, args, 0)?, cx)? {
+            let raw_strs: Vec<String> = match eval(dom, arg(name, args, 0)?, cx, budget)? {
                 V::Items(items) => items.iter().map(|it| item_string(dom, it)).collect(),
-                V::Strings(strs) => strs,
+                V::Strings(strs) => strs.as_ref().clone(),
                 other => vec![to_str(dom, &other)],
             };
             let mut want_ids: Vec<String> = Vec::new();
@@ -924,22 +1011,24 @@ fn call<D: Dom>(dom: &D, name: &str, args: &[Expr], cx: &Cx<Nd<D>>) -> Result<V<
                 }
             }
             if want_set.is_empty() {
-                V::Items(Vec::new())
+                V::Items(Rc::new(Vec::new()))
             } else {
+                let all = all_doc_elements(dom);
+                budget.charge(all.len())?;
                 let mut claimed: HashSet<String> = HashSet::new();
                 let mut found: Vec<Item<Nd<D>>> = Vec::new();
-                for el in all_doc_elements(dom) {
+                for el in all {
                     if let Some(id_val) = dom.attr(&el, "id") {
                         if want_set.contains(&id_val) && claimed.insert(id_val) {
                             found.push(Item::El(el));
                         }
                     }
                 }
-                V::Items(found)
+                V::Items(Rc::new(found))
             }
         }
         "substring-before" => {
-            let (a, b) = (s(0)?, s(1)?);
+            let (a, b) = (eval_str(dom, name, args, 0, cx, budget)?, eval_str(dom, name, args, 1, cx, budget)?);
             V::Str(
                 a.find(b.as_str())
                     .map(|p| a[..p].to_string())
@@ -947,7 +1036,7 @@ fn call<D: Dom>(dom: &D, name: &str, args: &[Expr], cx: &Cx<Nd<D>>) -> Result<V<
             )
         }
         "substring-after" => {
-            let (a, b) = (s(0)?, s(1)?);
+            let (a, b) = (eval_str(dom, name, args, 0, cx, budget)?, eval_str(dom, name, args, 1, cx, budget)?);
             V::Str(
                 a.find(b.as_str())
                     .map(|p| a[p + b.len()..].to_string())
@@ -957,12 +1046,16 @@ fn call<D: Dom>(dom: &D, name: &str, args: &[Expr], cx: &Cx<Nd<D>>) -> Result<V<
         "concat" => {
             let mut out = String::new();
             for i in 0..args.len() {
-                out.push_str(&s(i)?);
+                out.push_str(&eval_str(dom, name, args, i, cx, budget)?);
             }
             V::Str(out)
         }
         "translate" => {
-            let (src, from, to) = (s(0)?, s(1)?, s(2)?);
+            let (src, from, to) = (
+                eval_str(dom, name, args, 0, cx, budget)?,
+                eval_str(dom, name, args, 1, cx, budget)?,
+                eval_str(dom, name, args, 2, cx, budget)?,
+            );
             let (from, to): (Vec<char>, Vec<char>) = (from.chars().collect(), to.chars().collect());
             V::Str(
                 src.chars()
@@ -974,23 +1067,23 @@ fn call<D: Dom>(dom: &D, name: &str, args: &[Expr], cx: &Cx<Nd<D>>) -> Result<V<
             )
         }
         "matches" => {
-            let (text, pat) = (s(0)?, s(1)?);
+            let (text, pat) = (eval_str(dom, name, args, 0, cx, budget)?, eval_str(dom, name, args, 1, cx, budget)?);
             let re = regex::Regex::new(&pat).map_err(|e| format!("matches(): bad regex: {e}"))?;
             V::Bool(re.is_match(&text))
         }
-        "sum" => match eval(dom, arg(name, args, 0)?, cx)? {
+        "sum" => match eval(dom, arg(name, args, 0)?, cx, budget)? {
             V::Items(i) => V::Num(i.iter().map(|x| str_to_num(&item_string(dom, x))).sum()),
             V::Strings(s) => V::Num(s.iter().map(|x| str_to_num(x)).sum()),
             _ => return Err("sum() needs a node-set".into()),
         },
-        "floor" => V::Num(to_num(dom, &eval(dom, arg(name, args, 0)?, cx)?).floor()),
-        "ceiling" => V::Num(to_num(dom, &eval(dom, arg(name, args, 0)?, cx)?).ceil()),
+        "floor" => V::Num(to_num(dom, &eval(dom, arg(name, args, 0)?, cx, budget)?).floor()),
+        "ceiling" => V::Num(to_num(dom, &eval(dom, arg(name, args, 0)?, cx, budget)?).ceil()),
         "round" => V::Num(xpath_round(to_num(
             dom,
-            &eval(dom, arg(name, args, 0)?, cx)?,
+            &eval(dom, arg(name, args, 0)?, cx, budget)?,
         ))),
         "name" => {
-            let v = arg_or_ctx(dom, name, args, cx)?;
+            let v = arg_or_ctx(dom, name, args, cx, budget)?;
             let first = match &v {
                 V::Items(i) => i.first().cloned(),
                 _ => None,
@@ -1008,7 +1101,7 @@ fn call<D: Dom>(dom: &D, name: &str, args: &[Expr], cx: &Cx<Nd<D>>) -> Result<V<
             }
         }
         "local-name" => {
-            let v = arg_or_ctx(dom, name, args, cx)?;
+            let v = arg_or_ctx(dom, name, args, cx, budget)?;
             let first = match &v {
                 V::Items(i) => i.first().cloned(),
                 _ => None,
@@ -1032,7 +1125,7 @@ fn call<D: Dom>(dom: &D, name: &str, args: &[Expr], cx: &Cx<Nd<D>>) -> Result<V<
             }
         }
         "namespace-uri" => {
-            let v = arg_or_ctx(dom, name, args, cx)?;
+            let v = arg_or_ctx(dom, name, args, cx, budget)?;
             let first = match &v {
                 V::Items(i) => i.first().cloned(),
                 _ => None,

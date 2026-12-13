@@ -381,6 +381,8 @@ def test_public_docstrings_have_examples_and_doctests_pass():
         "oxide_parse.crawl",
         "oxide_parse.decompile",
         "oxide_parse.migrate",
+        "oxide_parse.resilience",
+        "oxide_parse.routing",
         "oxide_parse.prompts",
         "oxide_parse.ir_spec",
         "oxide_parse.__main__",

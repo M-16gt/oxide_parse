@@ -934,6 +934,9 @@ impl Engine for Plan<Selector> {
     fn adaptive_store(&self) -> std::sync::Arc<dyn crate::adaptive::Store> {
         std::sync::Arc::clone(&self.store)
     }
+    fn sample_tracker(&self) -> Option<&crate::adaptive::SampleTracker> {
+        Some(&self.samples)
+    }
 }
 
 /// Compiled extraction plan that parses source text with the native zero-copy XML parser.
@@ -1014,5 +1017,8 @@ impl Engine for XmlPlan {
     }
     fn adaptive_store(&self) -> std::sync::Arc<dyn crate::adaptive::Store> {
         std::sync::Arc::clone(&self.0.store)
+    }
+    fn sample_tracker(&self) -> Option<&crate::adaptive::SampleTracker> {
+        Some(&self.0.samples)
     }
 }

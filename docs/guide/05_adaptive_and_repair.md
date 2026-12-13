@@ -130,3 +130,71 @@ misses: ['title', 'price']
 ```
 
 `plan.repair_request(broken_html)` builds a self-contained JSON payload with the schema, `misses`, and a distilled page skeleton (or `None` when nothing broke) ready to queue for offline repair. See [docs/ai/prompt_self_healing.md](../ai/prompt_self_healing.md) for a ready-to-use system prompt.
+
+## Adaptive v3 (`verify`, `sampled`, `strict`, `role`)
+
+By default, `T.css(..., adaptive="key")` keeps legacy `mode="missing"` behavior: relocation runs only when the primary selector returns zero nodes. When a redesign leaves the old class in place on a different semantic element (for example, `<del class="price">100</del><strong class="now">70</strong>`), opt into semantic verification:
+
+```python
+from oxide_parse import T, compile
+
+plan = compile(
+    {"price": T.css(".price", adaptive="price", mode="verify", role="price").text().price()},
+    backend="lite",
+)
+_ = plan.extract('<div><span class="price">$100</span></div>')
+out = plan.extract('<div><del class="price">$100</del><strong class="now">$70</strong></div>')
+assert out["price"]["amount"] == 70.0
+```
+
+- `mode="missing"` (default) — relocate only when primary selector yields 0 nodes.
+- `mode="verify"` — check the primary match against the learned fingerprint (ignoring struck `<del>`/`<s>`/`<strike>` elements and struck descendant prices inside price containers when `role` is price-like or the learned element was not struck) and relocate or narrow cleanly when the score drops below `threshold`.
+- `mode="sampled"` — run verification once every `N` calls (`sample_rate`, default `10`, e.g., `sample_rate=5` or `0.2`), rotating the starting card position across documents and temporarily escalating to full `verify` + re-checking earlier cards in the document upon degradation. Each adaptive key rotates independently. A child document fetched by `follow` or `paginate` advances the position only for keys it uses.
+- `mode="strict"` — verify primary matches against the fingerprint and apply ambiguity margin (`min_margin`) rejection: if two candidates or child price values tie too closely, relocation fails cleanly and emits an `AdaptiveMiss` instead of picking a random match.
+
+## Label and Repeated Discovery Selectors
+
+- `T.label(labels, *, relation="next", exact=True, exclude=None)` locates values by human-readable label synonyms (e.g., `["Price", "Cost"]`) using DOM structural relations (`"next"`, `"row"`, `"dd"`, `"for"`) while excluding struck elements and negative labels such as `Old price` or `Monthly`.
+- `T.repeated(*, min_items=2, similarity=0.6)` discovers the medoid repeating card group inside main content while skipping navigation, headers, footers, and isolated ad blocks.
+
+## Resilience Contracts, Holdout Repair, and Schema Registry
+
+Use `oxide_parse.resilience` to enforce consumer quality contracts and prevent bad repairs or error pages from corrupting stored schemas:
+
+- `DataContract` / `evaluate_contract()` validate per-field types, `required` / `required_if`, `min_coverage`, `min_complete_ratio`, `unique_key`, and safe AST cross-field constraints without `eval`/`exec`.
+- `plan.extract_or_repair(..., contract=..., validation_samples=[...], protect_fingerprints=True, on_reject="pre_repair"|"null"|"raise")` classifies pages first (`auth_wall`, `challenge_stub`, `incomplete_shell`, `empty_results`) and tests candidate repairs in an isolated in-memory `Plan` before modifying `self` or `adaptive_store` — never returning a rejected repair's bad data.
+- `SchemaRegistry` versions schemas + fingerprints per `(domain, template)` with contract verification from v1, atomic writes, and instant `rollback()`.
+- `SmartPlan` bundles a `Plan`, `DataContract`, classifier, and isolated repair loop, enforcing the contract on every extraction call (`on_violation="null"|"raise"|"keep"`, `ContractViolationError`).
+
+### Multi-Template Routing
+
+When one URL serves incompatible layouts (for example, card DOM, table DOM, or JSON-LD-only pages), separate structural template recognition from field extraction via `TemplateRouter` or `SchemaRegistry.route()` / `SchemaRegistry.resolve(..., mode="auto")`:
+
+```python
+from oxide_parse import (
+    T,
+    DataContract,
+    FieldSpec,
+    StructuredSourceSpec,
+    TemplateMatchSpec,
+    TemplateRouter,
+    TemplateVariant,
+)
+
+contract = DataContract(
+    kind="object",
+    fields={"sku": FieldSpec(type="string", required=True), "price": FieldSpec(type="int", required=True)},
+)
+router = TemplateRouter(
+    [
+        TemplateVariant("card", {"sku": T.css("main[data-sku]").attr("data-sku"), "price": T.css("main[data-sku] .price").map(T.text().strip())}, TemplateMatchSpec(root_css="main[data-sku]")),
+        TemplateVariant("table", {"sku": T.css("table[data-sku]").attr("data-sku"), "price": T.css("table[data-sku] td").map(T.text().strip())}, TemplateMatchSpec(root_css="table[data-sku]")),
+    ],
+    structured_sources=[StructuredSourceSpec.json_ld_product("ld")],
+    contract=contract,
+)
+assert router.route('<table data-sku="42"><tr><td>70</td></tr></table>', expected={"sku": "42"}).as_tuple() == (
+    "table",
+    {"sku": "42", "price": 70},
+)
+```
