@@ -1538,6 +1538,35 @@ class Expr:
             spec["include_unknown"] = True
         return self._then({"visible": spec})
 
+    def style(self, name: Optional[str] = None) -> "Expr":
+        """Read a resolved static CSS property (or `{prop: value}` map when `name=None`) from the first matched element.
+
+        Evaluates matching `<style>` rules in W3C specificity and document order, then overlays inline `style="..."`
+        declarations while honoring `!important` (DOM engines only).
+
+        Args:
+            name: Optional CSS property name (case-insensitive for standard properties; case-sensitive for `--*`
+                custom properties). When `None`, returns a dictionary of all static CSS declarations on the element.
+
+        Returns:
+            New `Expr` yielding the CSS property value string, `{prop: value}` dict, or `None` if absent.
+
+        Raises:
+            ValueError: If `name` is provided and empty/whitespace-only, or not a string.
+
+        Examples:
+            >>> from oxide_parse import T, compile
+            >>> html = '<style>.box { color: red; --tok: A1; }</style><div class="box" style="padding: 4px"></div>'
+            >>> compile(T.css(".box").style("color"), backend="lite").extract(html)
+            'red'
+            >>> compile(T.css(".box").style("--tok"), backend="lite").extract(html)
+            'A1'
+        """
+        if name is not None:
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("style(): name must be a non-empty CSS property name string or None")
+        return self._then({"style": {} if name is None else {"name": name}})
+
     def js_call(
         self,
         name: Optional[str] = None,

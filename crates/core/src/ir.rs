@@ -322,6 +322,11 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         include_unknown: Option<bool>,
     },
+    /// Resolve static CSS declarations (`<style>` cascade + inline `style="..."`) on the first matched element.
+    Style {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
     /// Parse a static JS call handler string (`openBook('BK-42')`) into `{name, args, static, dynamic_args, reason}` or `args[arg]`.
     JsCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]

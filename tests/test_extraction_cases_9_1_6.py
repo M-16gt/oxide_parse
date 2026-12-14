@@ -727,3 +727,92 @@ def test_script_js_call_whitespace_base64_one_and_lite_parse_html_inheritance():
     # Compact JWT segments must still reject ASCII whitespace
     with pytest.raises(OxideParseError):
         compile(T["t"].decode_jwt_unverified(), backend="json").extract({"t": "e3 0.eyJwYWdlIjoyfQ.c2ln"})
+
+
+def test_style_cascade_and_dataattr_honeypot_case():
+    from oxide_parse import decompile, to_ir
+
+    page = r"""<!DOCTYPE html>
+<html dir="auto">
+<head>
+  <meta charset="utf-8">
+  <style>
+    @media (prefers-reduced-motion: reduce) {
+      .testcode1 { transition: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="info" id="content">in script</div>
+<script>
+function dataattr() {
+
+document.getElementById("content").innerHTML = "<div class=\"testcode2\" style=\"border: 1px solid CanvasText; data-attr: testdata1;\" /></div><p>Test sample items</p><p><i class=\"testcode4 testcode2\" onclick=\"testcode3('post', data, 'testcode14')\"></i> <i class=\"testcode5 testcode2\" onclick=\"testcode3('post', data, 'testcode15')\"></i> <i class=\"testcode6 testcode2\" onclick=\"testcode3('post', data, 'testcode16')\"></i> <i class=\"testcode7 testcode2\" onclick=\"testcode3('post', data, 'testcode17')\"></i> <i class=\"testcode8 testcode2\" onclick=\"testcode3('post', data, 'testcode18')\"></i> <i class=\"testcode9 testcode2\" onclick=\"testcode3('post', data, 'testcode19')\"></i> <i class=\"testcode10 testcode2\" onclick=\"testcode3('post', data, 'testcode20')\"></i> <i class=\"testcode11 testcode2\" onclick=\"testcode3('post', data, 'testcode21')\"></i> <i class=\"testcode12 testcode2\" onclick=\"testcode3('post', data, 'testcode22')\"></i> <i class=\"testcode13 testcode2\" onclick=\"testcode3('post', data, 'testcode23')\"></i> </p><style>.testcode9 {border: 1px solid CanvasText; data-attr: testdata2;display:none;}.testcode4 {border: 1px solid CanvasText; data-attr: testdata3}.testcode10 {border: 1px solid CanvasText; data-attr: testdata4}.testcode12 {border: 1px solid CanvasText; data-attr: testdata5;display:none;}.testcode7 {border: 1px solid CanvasText; data-attr: testdata6}.testcode5 {border: 1px solid CanvasText; data-attr: testdata7;display:none;}.testcode13 {border: 1px solid CanvasText; data-attr: testdata8}.testcode11 {border: 1px solid CanvasText; data-attr: testdata9}.testcode6 {border: 1px solid CanvasText; data-attr: testdata10;display:none;}.testcode8 {border: 1px solid CanvasText; data-attr: testdata11;display:none;}</style>";
+}
+</script>
+</body>
+</html>"""
+
+    schema = (
+        T.css("script")
+        .text()
+        .js_string('document.getElementById("content").innerHTML')
+        .parse_html({
+            "target": T.css("div:not([onclick])").one().style("data-attr").required(),
+            "others": T.css("[onclick]").visible().map({
+                "data_attr": T.style("data-attr").required(),
+                "onclick": T.attr("onclick").js_call().arg(2).required(),
+            }),
+        })
+        .required()
+    )
+    expected = {
+        "target": "testdata1",
+        "others": [
+            {"data_attr": "testdata3", "onclick": "testcode14"},
+            {"data_attr": "testdata6", "onclick": "testcode17"},
+            {"data_attr": "testdata4", "onclick": "testcode20"},
+            {"data_attr": "testdata9", "onclick": "testcode21"},
+            {"data_attr": "testdata8", "onclick": "testcode23"},
+        ],
+    }
+    for eng in ("lite", "scraper"):
+        assert compile(schema, backend=eng).extract(page) == expected
+
+    # Resilience checks: class reordering, minified CSS, grouped/compound selectors,
+    # specificity + !important + inline override, custom property case sensitivity,
+    # quoted/paren semicolons, full dict mode, peephole select_first, auto fallback, decompile
+    resilience_html = """<style>
+      .testcode1{data-attr:wrong}.testcode10{data-attr:right}
+      .base { color: gray; data-attr: base-val; --Token: Lower; }
+      i.a, i.b { data-attr: grouped; }
+      #hero { color: blue !important; content: "a; display: none"; }
+      .pic { background-image: url("data:image/png;base64,iVBORw0KGgo="); }
+    </style>
+    <div class="testcode10 testcode2"></div>
+    <i class="testcode2 b"></i>
+    <p id="hero" class="base" style="color: red; --Token: Inline">Hi</p>
+    <span class="pic">Img</span>
+    <span class="empty"></span>"""
+
+    for eng in ("lite", "scraper", "auto"):
+        assert compile(T.css(".testcode10").style("data-attr"), backend=eng).extract(resilience_html) == "right"
+        assert compile(T.css("i.b").style("data-attr"), backend=eng).extract(resilience_html) == "grouped"
+        assert compile(T.css("#hero").style("color"), backend=eng).extract(resilience_html) == "blue"
+        assert compile(T.css("#hero").style("--Token"), backend=eng).extract(resilience_html) == "Inline"
+        assert compile(T.css("#hero").style("--token"), backend=eng).extract(resilience_html) is None
+        assert compile(T.css(".pic").style("background-image"), backend=eng).extract(resilience_html) == 'url("data:image/png;base64,iVBORw0KGgo=")'
+        assert compile(T.css("#hero").visible().one().style("content"), backend=eng).extract(resilience_html) == '"a; display: none"'
+        assert compile(T.css(".empty").style(), backend=eng).extract(resilience_html) == {}
+        assert compile(T.css(".missing").style(), backend=eng).extract(resilience_html) is None
+        full_map = compile(T.css("#hero").style(), backend=eng).extract(resilience_html)
+        assert full_map["color"] == "blue" and full_map["--Token"] == "Inline"
+
+    assert "select_first" in compile(T.css("#hero").style("color"), backend="lite").explain()
+    assert "T.css('#hero').style('color')" in decompile(to_ir(T.css("#hero").style("color")))
+    assert "T.css('#hero').style()" in decompile(to_ir(T.css("#hero").style()))
+
+    with pytest.raises(OxideParseError):
+        compile(T.css("div").style("color"), backend="stream")
+    with pytest.raises(ValueError):
+        T.css("div").style("   ")

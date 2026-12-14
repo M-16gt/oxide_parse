@@ -1,5 +1,10 @@
 # Changelog
 
+## 9.1.7.2
+
+- Read a static CSS property with T.style(name) or return a dictionary of declarations with T.style().
+- Resolve matching style blocks and inline declarations with specificity, source order and !important. Preserve case in custom property names and semicolons inside quoted values and URLs.
+
 ## 9.1.7.1
 
 - Find named JavaScript calls inside script bodies without executing JavaScript.

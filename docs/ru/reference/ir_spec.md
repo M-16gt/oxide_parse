@@ -81,6 +81,7 @@ IR — это промежуточное представление схемы �
 | `parse_html` | `<Expr>` или `schema*: Expr`, `fragment?: str \| null` |
 | `visibility` | `mode?: "static" \| "browser" \| null` |
 | `visible` | `mode?: "static" \| "browser" \| null`, `include_unknown?: bool \| null` |
+| `style` | `name?: str \| null` |
 | `js_call` | `name?: str \| null`, `arg?: uint \| null`, `strict?: bool \| null` |
 | `js_string` | `var?: str \| null`, `max_bytes?: posint \| null` |
 | `base64_decode` | `encoding?: str \| null`, `urlsafe?: bool \| null`, `padding?: "strict" \| "optional" \| null`, `max_bytes?: posint \| null`, `on_error?: "raise" \| "null" \| null` |

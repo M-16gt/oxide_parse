@@ -1389,6 +1389,7 @@ impl<S: Send + Sync> Plan<S> {
                 verified_keys: HashSet::new(),
                 reverify_needed: false,
                 style_ctx: None,
+                style_prop_ctx: None,
             };
             let start = Val::Node(dom.root());
             let v = match which {
@@ -1493,6 +1494,7 @@ impl<S: Send + Sync> Plan<S> {
             verified_keys: HashSet::new(),
             reverify_needed: false,
             style_ctx: None,
+            style_prop_ctx: None,
         };
         let ctx: Val<Nd<D>> = Val::V(Value::Null);
         let res = ev.run_ops(ops, Val::V(v), &ctx, idx);
@@ -1803,6 +1805,8 @@ struct Eval<'a, D: Dom> {
     reverify_needed: bool,
     /// Per-document static stylesheet/script signals built lazily on first `visibility`/`visible`.
     style_ctx: Option<crate::visibility::StaticStyleContext<D::Sel>>,
+    /// Per-document arbitrary static CSS property rules built lazily on first `style`.
+    style_prop_ctx: Option<crate::visibility::StylePropContext<D::Sel>>,
 }
 
 /// Results of the leading selectors of a record's fields, found by one `Dom::select_multi` walk.
@@ -3585,6 +3589,26 @@ impl<'a, D: Dom> Eval<'a, D> {
                     }
                 }
                 Val::Nodes(kept)
+            }
+            COp::Style { name, style_sel } => {
+                let Some(n) = self.first_node("style", &cur)? else {
+                    return Ok(null());
+                };
+                if self.style_prop_ctx.is_none() {
+                    self.style_prop_ctx = Some(crate::visibility::StylePropContext::build(
+                        self.dom,
+                        &self.plan.sels[*style_sel],
+                    ));
+                }
+                match self.style_prop_ctx.as_ref() {
+                    Some(ctx_ref) => Val::V(crate::visibility::eval_style(
+                        self.dom,
+                        &n,
+                        ctx_ref,
+                        name.as_deref(),
+                    )),
+                    None => null(),
+                }
             }
             COp::JsCall { name, arg, strict } => match self.to_str("js_call", &cur)? {
                 None => null(),

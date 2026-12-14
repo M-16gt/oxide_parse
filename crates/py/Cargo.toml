@@ -1,6 +1,6 @@
 [package]
 name = "oxide_parse-py"
-version = "9.1.7+1"
+version = "9.1.7+2"
 edition = "2021"
 
 [lib]

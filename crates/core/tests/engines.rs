@@ -829,5 +829,35 @@ fn transforms_and_visibility_across_engines() {
     assert_eq!(compile(&script_ir, "lite").unwrap().extract(script_doc, Value::Null).unwrap().to_json(), json!({"v": "Hello"}));
     assert_eq!(compile(&script_ir, "stream").unwrap().extract(script_doc, Value::Null).unwrap().to_json(), json!({"v": "Hello"}));
 
+    // 4. style(name) cascade, !important, custom property case, and quoted semicolons
+    let style_ir = Expr::from_json(
+        r##"{"object":{
+            "col":{"pipe":[{"css":"#hero"},{"style":{"name":"color"}}]},
+            "tok":{"pipe":[{"css":"#hero"},{"style":{"name":"--Tok"}}]},
+            "tok_low":{"pipe":[{"css":"#hero"},{"style":{"name":"--tok"}}]},
+            "bg":{"pipe":[{"css":".pic"},{"style":{"name":"background-image"}}]},
+            "vis":{"pipe":[{"css":"#hero"},{"visible":{}},"one",{"style":{"name":"content"}}]},
+            "all":{"pipe":[{"css":"#hero"},{"style":{}}]}
+        }}"##,
+    )
+    .unwrap();
+    let style_doc = concat!(
+        "<style>",
+        "#hero { color: blue !important; content: \"x; display: none\"; --Tok: A1; }",
+        ".pic { background-image: url(\"data:image/png;base64,AAA\"); }",
+        "</style>",
+        "<p id='hero' style='color: red'>Hi</p>",
+        "<span class='pic'>P</span>"
+    );
+    for engine in ["lite", "scraper"] {
+        let out = compile(&style_ir, engine).unwrap().extract(style_doc, Value::Null).unwrap().to_json();
+        assert_eq!(out["col"], json!("blue"), "{engine}");
+        assert_eq!(out["tok"], json!("A1"), "{engine}");
+        assert_eq!(out["tok_low"], json!(null), "{engine}");
+        assert_eq!(out["bg"], json!("url(\"data:image/png;base64,AAA\")"), "{engine}");
+        assert_eq!(out["vis"], json!("\"x; display: none\""), "{engine}");
+        assert_eq!(out["all"]["color"], json!("blue"), "{engine}");
+    }
+
     let _ = ops_ir;
 }

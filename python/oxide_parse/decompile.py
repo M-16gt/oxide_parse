@@ -191,6 +191,8 @@ def _op(o: Any, lvl: int, render: Callable[[dict, int], str]) -> str:
         return ".url(" + ", ".join(parts) + ")"
     if name == "js_json":
         return f".js_json({arg['var']!r})" if arg.get("var") is not None else ".js_json()"
+    if name == "style":
+        return f".style({arg['name']!r})" if arg.get("name") is not None else ".style()"
     if name in ("sections", "group_by"):
         extra = f", items={arg['items']!r}" if arg.get("items") is not None else ""
         return f".{name}({arg['header']!r}{extra})"

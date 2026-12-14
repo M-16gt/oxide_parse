@@ -274,22 +274,119 @@ fn compute_specificity(sel: &str) -> Specificity {
     spec
 }
 
-fn parse_decls(body: &str) -> StyleDecls {
-    let mut decls = StyleDecls::default();
-    for raw in body.split(';') {
-        let Some((k_raw, v_raw)) = raw.split_once(':') else {
-            continue;
-        };
-        let prop = k_raw.trim().to_ascii_lowercase();
-        let mut val_s = v_raw.trim();
-        let mut important = false;
-        if let Some(pos) = val_s.to_ascii_lowercase().rfind("!important") {
-            let after = val_s[pos + 10..].trim();
-            if after.is_empty() {
-                important = true;
-                val_s = val_s[..pos].trim();
+fn split_css_decls(body: &str) -> Vec<&str> {
+    let b = body.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut paren = 0i32;
+    let mut in_str: Option<u8> = None;
+    while i < b.len() {
+        let c = b[i];
+        if let Some(q) = in_str {
+            if c == b'\\' {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                in_str = None;
+            }
+        } else {
+            match c {
+                b'\'' | b'"' => in_str = Some(c),
+                b'(' => paren += 1,
+                b')' => paren = (paren - 1).max(0),
+                b';' if paren == 0 => {
+                    out.push(&body[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
             }
         }
+        i += 1;
+    }
+    if start < body.len() {
+        out.push(&body[start..]);
+    }
+    out
+}
+
+fn find_top_level_colon(decl: &str) -> Option<usize> {
+    let b = decl.as_bytes();
+    let mut i = 0usize;
+    let mut paren = 0i32;
+    let mut in_str: Option<u8> = None;
+    while i < b.len() {
+        let c = b[i];
+        if let Some(q) = in_str {
+            if c == b'\\' {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                in_str = None;
+            }
+        } else {
+            match c {
+                b'\'' | b'"' => in_str = Some(c),
+                b'(' => paren += 1,
+                b')' => paren = (paren - 1).max(0),
+                b':' if paren == 0 => return Some(i),
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_css_decl_entries(body: &str) -> Vec<(String, String, bool)> {
+    let stripped;
+    let effective = if body.contains("/*") {
+        stripped = strip_css_comments(body);
+        stripped.as_str()
+    } else {
+        body
+    };
+    let mut out = Vec::new();
+    for raw in split_css_decls(effective) {
+        let Some(colon) = find_top_level_colon(raw) else {
+            continue;
+        };
+        let k = raw[..colon].trim();
+        if k.is_empty() {
+            continue;
+        }
+        let mut val_s = raw[colon + 1..].trim();
+        let mut important = false;
+        if val_s.len() >= 10 && val_s[val_s.len() - 9..].eq_ignore_ascii_case("important") {
+            let before = val_s[..val_s.len() - 9].trim_end();
+            if let Some(stripped_bang) = before.strip_suffix('!') {
+                important = true;
+                val_s = stripped_bang.trim();
+            }
+        }
+        if val_s.is_empty() {
+            continue;
+        }
+        out.push((k.to_string(), val_s.to_string(), important));
+    }
+    out
+}
+
+pub(crate) fn normalize_css_prop_name(raw: &str) -> String {
+    let t = raw.trim();
+    if t.starts_with("--") {
+        t.to_string()
+    } else {
+        t.to_ascii_lowercase()
+    }
+}
+
+fn parse_decls(body: &str) -> StyleDecls {
+    let mut decls = StyleDecls::default();
+    for (k_raw, val_s, important) in parse_css_decl_entries(body) {
+        let prop = k_raw.to_ascii_lowercase();
         let vl = val_s.to_ascii_lowercase();
         match prop.as_str() {
             "display" => {
@@ -334,6 +431,145 @@ fn should_replace<T>(existing: Option<DeclVal<T>>, new_important: bool) -> bool 
         None => true,
         Some(DeclVal::Val(_, prev_imp)) => !prev_imp || new_important,
     }
+}
+
+fn should_replace_imp(prev_imp: Option<bool>, new_important: bool) -> bool {
+    match prev_imp {
+        None => true,
+        Some(p) => !p || new_important,
+    }
+}
+
+struct CssPropRule<S> {
+    sel: S,
+    spec: Specificity,
+    order: usize,
+    props: IndexMap<String, DeclVal<String>>,
+}
+
+/// Per-document compiled `<style>` declarations for `T.style()`, built lazily on first `style` call.
+pub(crate) struct StylePropContext<S> {
+    rules: Vec<CssPropRule<S>>,
+}
+
+fn parse_prop_map(body: &str) -> IndexMap<String, DeclVal<String>> {
+    let mut map: IndexMap<String, DeclVal<String>> = IndexMap::new();
+    for (k_raw, val_s, important) in parse_css_decl_entries(body) {
+        let key = normalize_css_prop_name(&k_raw);
+        let prev = map.get(&key).map(|DeclVal::Val(_, imp)| *imp);
+        if should_replace_imp(prev, important) {
+            map.insert(key, DeclVal::Val(val_s, important));
+        }
+    }
+    map
+}
+
+impl<S> StylePropContext<S> {
+    pub(crate) fn build<D: Dom<Sel = S>>(dom: &D, style_sel: &S) -> Self {
+        let root = dom.root();
+        let mut styles = Vec::new();
+        dom.select(&root, style_sel, false, &mut styles);
+        let mut rules = Vec::new();
+        let mut order = 0usize;
+        for st in &styles {
+            if let Some(media) = dom.attr(st, "media") {
+                let ml = media.trim().to_ascii_lowercase();
+                if !ml.is_empty() && ml != "all" {
+                    continue;
+                }
+            }
+            let css_text = dom.text(st);
+            let cleaned = strip_css_comments(&css_text);
+            let b = cleaned.as_bytes();
+            let mut i = 0usize;
+            while i < b.len() {
+                while i < b.len() && b[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i >= b.len() {
+                    break;
+                }
+                let header_start = i;
+                while i < b.len() && b[i] != b'{' && b[i] != b';' {
+                    i += 1;
+                }
+                if i >= b.len() {
+                    break;
+                }
+                if b[i] == b';' {
+                    i += 1;
+                    continue;
+                }
+                let header = cleaned[header_start..i].trim();
+                let Some(close) = find_matching_brace(b, i) else {
+                    break;
+                };
+                let body = &cleaned[i + 1..close];
+                i = close + 1;
+                if header.starts_with('@') {
+                    continue;
+                }
+                let props = parse_prop_map(body);
+                if props.is_empty() {
+                    continue;
+                }
+                for sel_str in split_selector_list(header) {
+                    if let Ok(sel) = D::compile_css(&sel_str) {
+                        let spec = compute_specificity(&sel_str);
+                        rules.push(CssPropRule {
+                            sel,
+                            spec,
+                            order,
+                            props: props.clone(),
+                        });
+                        order += 1;
+                    }
+                }
+            }
+        }
+        StylePropContext { rules }
+    }
+}
+
+pub(crate) fn eval_style<D: Dom>(
+    dom: &D,
+    node: &D::Node,
+    ctx: &StylePropContext<D::Sel>,
+    prop_name: Option<&str>,
+) -> Value {
+    let mut matched: Vec<&CssPropRule<D::Sel>> = ctx
+        .rules
+        .iter()
+        .filter(|r| dom.matches_sel(node, &r.sel))
+        .collect();
+    matched.sort_by_key(|r| (r.spec, r.order));
+    let inline = dom.attr(node, "style").map(|s| parse_prop_map(&s));
+
+    if let Some(want_raw) = prop_name {
+        let want = normalize_css_prop_name(want_raw);
+        let mut best: Option<(&str, bool)> = None;
+        for props in matched.iter().map(|r| &r.props).chain(inline.iter()) {
+            if let Some(DeclVal::Val(val, imp)) = props.get(&want) {
+                if should_replace_imp(best.map(|(_, p)| p), *imp) {
+                    best = Some((val.as_str(), *imp));
+                }
+            }
+        }
+        return best
+            .map(|(v, _)| Value::Str(v.to_string()))
+            .unwrap_or(Value::Null);
+    }
+
+    let mut out: IndexMap<String, (String, bool)> = IndexMap::new();
+    for props in matched.iter().map(|r| &r.props).chain(inline.iter()) {
+        for (k, DeclVal::Val(v, imp)) in props {
+            let prev = out.get(k).map(|(_, p)| *p);
+            if should_replace_imp(prev, *imp) {
+                out.insert(k.clone(), (v.clone(), *imp));
+            }
+        }
+    }
+    Value::Map(out.into_iter().map(|(k, (v, _))| (k, Value::Str(v))).collect())
 }
 
 fn find_matching_brace(b: &[u8], open_pos: usize) -> Option<usize> {

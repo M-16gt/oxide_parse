@@ -155,6 +155,11 @@ pub(crate) enum COp {
         link_sel: usize,
         script_sel: usize,
     },
+    /// Read resolved static CSS property `name` (or full `{prop: value}` map when `None`).
+    Style {
+        name: Option<String>,
+        style_sel: usize,
+    },
     /// Parse a static JS call handler string (`openBook('BK-42')`).
     JsCall {
         name: Option<String>,
@@ -431,6 +436,7 @@ impl<S> Plan<S> {
             COp::Visible { mode, include_unknown, .. } => {
                 format!("visible(mode={mode:?}, include_unknown={include_unknown})")
             }
+            COp::Style { name, .. } => format!("style(name={name:?})"),
             COp::JsCall { name, arg, strict } => {
                 format!("js_call(name={name:?}, arg={arg:?}, strict={strict})")
             }
@@ -879,6 +885,20 @@ impl<D: Dom> Compiler<D> {
                     script_sel: self.selector("script")?,
                 }
             }
+            Op::Style { name } => {
+                if !D::XPATH {
+                    return Err(self.err(format!("style requires a DOM engine, not `{}`", D::NAME)));
+                }
+                if let Some(n) = name {
+                    if n.trim().is_empty() {
+                        return Err(self.err("style: property name must not be empty"));
+                    }
+                }
+                COp::Style {
+                    name: name.clone(),
+                    style_sel: self.selector("style")?,
+                }
+            }
             Op::JsCall { name, arg, strict } => COp::JsCall {
                 name: name.clone(),
                 arg: *arg,
@@ -1303,7 +1323,8 @@ impl<D: Dom> Compiler<D> {
                     | COp::Attr(_)
                     | COp::HasAttr(_)
                     | COp::Html
-                    | COp::InnerHtml,
+                    | COp::InnerHtml
+                    | COp::Style { .. },
                 ) => Some((3u8, *i)),
                 _ => None,
             };

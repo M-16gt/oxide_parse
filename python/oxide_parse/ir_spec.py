@@ -61,6 +61,7 @@ STRUCT_OPS: Dict[str, Dict[str, Tuple[Any, bool]]] = {
     "link_header": {"rel": ("str?", False)},
     "visibility": {"mode": (("enum?", ("static", "browser")), False)},
     "visible": {"mode": (("enum?", ("static", "browser")), False), "include_unknown": ("bool?", False)},
+    "style": {"name": ("str?", False)},
     "js_call": {"name": ("str?", False), "arg": ("uint?", False), "strict": ("bool?", False)},
     "js_string": {"var": ("str?", False), "max_bytes": ("posint?", False)},
     "base64_decode": {"encoding": ("str?", False), "urlsafe": ("bool?", False), "padding": (("enum?", ("strict", "optional")), False), "max_bytes": ("posint?", False), "on_error": (("enum?", ("raise", "null")), False)},
