@@ -618,3 +618,112 @@ def test_inspection_preserves_error_paths(mode, expression, kind):
     assert report.decision == "error" and report.allow_training is False
     assert report.errors[0]["path"] == "$.details.text"
     assert report.errors[0]["kind"] == kind
+
+
+@pytest.mark.parametrize("backend", ["lite", "scraper"])
+def test_visibility_ignores_non_visibility_media_and_isolates_conditional_rules(backend):
+    # Benign @media in <head> (e.g. prefers-reduced-motion: transition: none) must not taint visibility
+    honeypot_html = """<head>
+  <style>
+    .testcode1 { display: block; transition: background-color 0.25s; }
+    @media (prefers-reduced-motion: reduce) {
+      .testcode1 { transition: none; }
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+  </style>
+</head>
+<body>
+  <div class="info" id="content">
+    <div class="testcode4 testcode1" onclick="testcode3('post', data, 'testcode10')">A</div>
+    <div class="testcode5 testcode1" onclick="testcode3('post', data, 'testcode11')">B</div>
+    <div class="testcode6 testcode1" onclick="testcode3('post', data, 'testcode12')">C</div>
+    <style>.testcode4 {display: none;} .testcode6 {display: none;} .testcode5 {}</style>
+  </div>
+</body>"""
+    schema = T.css("[onclick]").visible().one().attr("onclick").js_call().arg(2)
+    assert compile(schema, backend=backend).extract(honeypot_html) == "testcode11"
+
+    # Per-node @media isolation: .sidebar is unknown, #content button remains visible
+    scoped_media_html = """<style>
+      @media (max-width: 600px) { .sidebar { display: none; } }
+    </style>
+    <aside class="sidebar"><button onclick="go('side')">Side</button></aside>
+    <main id="content"><button onclick="go('main')">Main</button></main>"""
+    assert compile(T.css(".sidebar button").visibility(), backend=backend).extract(scoped_media_html)["state"] == "unknown"
+    assert "media_query_unresolved" in compile(T.css(".sidebar button").visibility(), backend=backend).extract(scoped_media_html)["reasons"]
+    assert compile(T.css("#content button").visibility(), backend=backend).extract(scoped_media_html)["state"] == "visible"
+    assert compile(T.css("button").visible().one().attr("onclick").js_call().arg(0), backend=backend).extract(scoped_media_html) == "main"
+
+    # @keyframes altering opacity/display remains conservative ("unresolved_css")
+    kf_html = "<style>@keyframes fade { to { opacity: 0; } }</style><button>B</button>"
+    kf_vis = compile(T.css("button").visibility(), backend=backend).extract(kf_html)
+    assert kf_vis["state"] == "unknown" and "unresolved_css" in kf_vis["reasons"]
+
+
+def test_script_js_call_whitespace_base64_one_and_lite_parse_html_inheritance():
+    from oxide_parse import decompile, to_ir
+
+    inner = (
+        '<p>Проверка тестового блока:</p>'
+        '<div style="cursor: pointer;" class="testcode4 testcode1" onclick="testcode3(\'post\', data, \'testcode10\')">Тест</div>'
+        '<div style="cursor: pointer;" class="testcode5 testcode1" onclick="testcode3(\'post\', data, \'testcode11\')">Тест</div>'
+        '<div style="cursor: pointer;" class="testcode6 testcode1" onclick="testcode3(\'post\', data, \'testcode12\')">Тест</div>'
+        '<style>.testcode4 {display: none;} .testcode6 {display: none;} .testcode5 {}</style>'
+    )
+    b64_raw = base64.b64encode(inner.encode("utf-8")).decode("ascii")
+    b64_spaced = b64_raw[:20] + " \\n\\t " + b64_raw[20:60] + "   " + b64_raw[60:]
+
+    page = f"""<head><script src="/app.js"></script></head>
+<body>
+  <div class="info" id="content"></div>
+  <script>
+    function b64_to_utf8(str) {{
+      str = str.replace(/\\s/g, '');
+      return decodeURIComponent(escape(window.atob(str)));
+    }}
+    document.getElementById("content").innerHTML = b64_to_utf8("{b64_spaced}");
+  </script>
+</body>"""
+
+    schema = (
+        T.xpath("//script[contains(., 'b64_to_utf8')]")
+        .text()
+        .js_call("b64_to_utf8")
+        .arg(0)
+        .base64_decode()
+        .parse_html(
+            T.css("[onclick]").visible().one().attr("onclick").js_call().arg(2)
+        )
+        .required()
+    )
+    for eng in ("lite", "scraper"):
+        plan = compile(schema, backend=eng)
+        assert plan.extract(page) == "testcode11"
+        if eng == "lite":
+            assert "parse_html(backend=lite" in plan.explain()
+
+        empty_payload = base64.b64encode(b"<p>No buttons</p>").decode("ascii")
+        with pytest.raises(OxideParseError):
+            plan.extract(f"<script>const html = b64_to_utf8('{empty_payload}');</script>")
+
+    # Fail-closed via .one().required() if multiple visible buttons appear
+    ambiguous_inner = '<div onclick="f(1, data, \'a\')">A</div><div onclick="f(1, data, \'b\')">B</div>'
+    ambiguous_b64 = base64.b64encode(ambiguous_inner.encode("utf-8")).decode("ascii")
+    ambiguous_page = f"<script>function b64_to_utf8(s){{return s;}} document.getElementById('content').innerHTML = b64_to_utf8('{ambiguous_b64}');</script>"
+    with pytest.raises(OxideParseError):
+        compile(schema, backend="lite").extract(ambiguous_page)
+
+    # .one() parity across DOM, stream, and json, plus decompile round-trip
+    for eng in ("lite", "scraper", "stream"):
+        one_schema = {"v": T.css("li").map(T.text()).one()}
+        assert compile(one_schema, backend=eng).extract("<ul><li>Only</li></ul>") == {"v": "Only"}
+        assert compile(one_schema, backend=eng).extract("<ul><li>A</li><li>B</li></ul>") == {"v": None}
+        assert compile(one_schema, backend=eng).extract("<ul></ul>") == {"v": None}
+    assert compile(T.one(), backend="json").extract([42]) == 42
+    assert compile(T.one(), backend="json").extract([]) is None
+    assert compile(T.one(), backend="json").extract([1, 2]) is None
+    assert "T.css('li').one().text()" in decompile(to_ir(T.css("li").one().text()))
+
+    # Compact JWT segments must still reject ASCII whitespace
+    with pytest.raises(OxideParseError):
+        compile(T["t"].decode_jwt_unverified(), backend="json").extract({"t": "e3 0.eyJwYWdlIjoyfQ.c2ln"})

@@ -19,7 +19,7 @@ _RENAME = {"if": "if_", "not": "not_", "and": "and_", "or": "or_", "starts_with"
 _STR_ARG = {"css", "xpath", "attr", "has_attr", "meta", "key", "at", "split", "join"}
 # Operations without arguments (whitelisted because output is executable Python source)
 _UNIT_OPS = {
-    "text", "own_texts", "doctype", "main_content", "html", "inner_html", "parent", "children", "root", "index", "first", "last", "count", "exists",
+    "text", "own_texts", "doctype", "main_content", "html", "inner_html", "parent", "children", "root", "index", "first", "last", "one", "count", "exists",
     "required", "non_empty", "strip", "lower", "upper", "int", "float", "bool", "parse_json", "not",
 }
 _EXPR_ARG = {"map", "flat_map", "filter", "default", "eq", "ne", "contains", "starts_with", "ends_with", "and", "or"}

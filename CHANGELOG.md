@@ -1,5 +1,11 @@
 # Changelog
 
+## 9.1.7.1
+
+- Find named JavaScript calls inside script bodies without executing JavaScript.
+- Decode Base64 with embedded ASCII whitespace while preserving strict JWT checks.
+- Use one() for exactly one result and refine static visibility checks for scoped CSS rules.
+
 ## 9.1.7
 
 - Extract structured values from HTML attributes with visibility filters, JavaScript call parsing and Base64 decoding.

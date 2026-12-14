@@ -256,6 +256,7 @@ fn is_value_op(op: &COp) -> bool {
         | COp::Count
         | COp::First
         | COp::Last
+        | COp::One
         | COp::At(_)
         | COp::Slice { .. }
         | COp::Key(_)
@@ -697,7 +698,7 @@ pub(crate) enum StreamOutcome {
 impl StreamPlan {
     /// Compile `ir`. Fails (with a reason) if the schema is not streamable.
     pub fn compile(ir: &Expr) -> Result<StreamPlan> {
-        let base = lite::compile(ir)?;
+        let base = lite::compile_for_stream(ir)?;
         let prog = analyze(&base)
             .map_err(|why| Error::Compile { path: "$".to_string(), msg: format!("schema cannot be streamed: {why}") })?;
         let mut tails = Plan::empty();

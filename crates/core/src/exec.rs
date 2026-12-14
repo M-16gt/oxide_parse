@@ -4179,6 +4179,32 @@ impl<'a, D: Dom> Eval<'a, D> {
                     }
                 }
             }
+            COp::One => match cur {
+                Val::Nodes(mut ns) => {
+                    if ns.len() == 1 {
+                        Val::Node(ns.swap_remove(0))
+                    } else {
+                        null()
+                    }
+                }
+                Val::Node(n) => {
+                    let mut ch = self.children_of(&n);
+                    if ch.len() == 1 {
+                        Val::Node(ch.swap_remove(0))
+                    } else {
+                        null()
+                    }
+                }
+                Val::V(Value::List(mut l)) => {
+                    if l.len() == 1 {
+                        Val::V(l.swap_remove(0))
+                    } else {
+                        null()
+                    }
+                }
+                Val::V(Value::Null) => null(),
+                other => return self.err("one", format!("expected a collection, got {}", kind(&other))),
+            },
             COp::Attr(_) | COp::Text => return self.read_scalar(op, &cur),
             COp::Html | COp::InnerHtml => {
                 let inner = matches!(op, COp::InnerHtml);

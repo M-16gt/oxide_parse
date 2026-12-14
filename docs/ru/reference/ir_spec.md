@@ -21,7 +21,7 @@ IR — это промежуточное представление схемы �
 
 Сериализуются внутри `"pipe"` как обычные строки:
 
-- Навигация: `"parent"`, `"children"`, `"root"`, `"first"`, `"last"`.
+- Навигация: `"parent"`, `"children"`, `"root"`, `"first"`, `"last"`, `"one"`.
 - Извлечение: `"text"`, `"html"`, `"inner_html"`, `"index"`.
 - Коллекции и null: `"count"`, `"exists"`, `"required"`, `"non_empty"`.
 - Строки: `"strip"`, `"lower"`, `"upper"`.

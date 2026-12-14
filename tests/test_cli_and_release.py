@@ -50,12 +50,13 @@ def tmp(name, text):
 def test_versions_are_in_sync_everywhere():
     py = re.search(r'^version = "([^"]+)"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"), re.M).group(1)
     assert oxide_parse.__version__ == py
+    cargo = py if py.count(".") != 3 else "+".join(py.rsplit(".", 1))
     for crate in ("core", "py"):
         text = (ROOT / "crates" / crate / "Cargo.toml").read_text(encoding="utf-8")
-        assert re.search(r'^version = "([^"]+)"', text, re.M).group(1) == py, crate
+        assert re.search(r'^version = "([^"]+)"', text, re.M).group(1) == cargo, crate
     lock = (ROOT / "Cargo.lock").read_text(encoding="utf-8")
     for name in ("oxide_parse-core", "oxide_parse-py"):
-        assert f'name = "{name}"\nversion = "{py}"' in lock, name
+        assert f'name = "{name}"\nversion = "{cargo}"' in lock, name
     uv_lock = (ROOT / "uv.lock").read_text(encoding="utf-8")
     assert f'name = "oxide-parse"\nversion = "{py}"' in uv_lock
     if shutil.which("uv"):

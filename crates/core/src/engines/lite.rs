@@ -859,7 +859,13 @@ pub fn compile(ir: &Expr) -> Result<Plan<Selector>> {
 
 /// Like [`compile`] with a custom fingerprint store for `adaptive` selectors.
 pub fn compile_with(ir: &Expr, store: Option<std::sync::Arc<dyn crate::adaptive::Store>>) -> Result<Plan<Selector>> {
-    Plan::compile_with::<LiteDom<'static, 'static>>(ir, store)
+    Plan::compile_with_opts::<LiteDom<'static, 'static>>(ir, store, "lite", Some("lite"))
+}
+
+/// Compile for `StreamPlan` analysis without pinning nested `parse_html` sub-plans to `lite`.
+#[cfg(feature = "engine-stream")]
+pub(crate) fn compile_for_stream(ir: &Expr) -> Result<Plan<Selector>> {
+    Plan::compile_with_opts::<LiteDom<'static, 'static>>(ir, None, "lite", None)
 }
 
 impl Engine for Plan<Selector> {

@@ -260,6 +260,21 @@ class Expr:
         """
         return self._then("last")
 
+    def one(self) -> "Expr":
+        """Select the unique node or item when the collection has length 1; return `None` when empty or ambiguous (`len != 1`).
+
+        Returns:
+            New `Expr` holding the sole element/item, or `None` if 0 or 2+ items are present.
+
+        Examples:
+            >>> from oxide_parse import T, compile
+            >>> compile(T.css("li").one().text()).extract("<ul><li>Only</li></ul>")
+            'Only'
+            >>> compile(T.css("li").one().text()).extract("<ul><li>A</li><li>B</li></ul>") is None
+            True
+        """
+        return self._then("one")
+
     def __getitem__(self, k: Any) -> "Expr":
         """Index a map by key, a sequence by position, or slice `[start:stop]`.
 
@@ -1530,13 +1545,17 @@ class Expr:
         arg: Optional[builtins.int] = None,
         strict: builtins.bool = False,
     ) -> "Expr":
-        r"""Parse a static JS function call attribute (e.g. `onclick="openBook('BK-42')"`) without running JS.
+        r"""Parse a static JS function call attribute or script call (e.g. `onclick="openBook('BK-42')"`) without running JS.
+
+        When `name` is supplied and the input is a `<script>` body (containing assignments, function definitions, or
+        other statements), scans for calls to `name(...)` while skipping `function` declarations, comments, strings,
+        and regexp literals.
 
         Without `arg` (or chained `.arg(i)`), returns `{name, args, static, dynamic_args, reason}`.
         With `arg` or `.arg(i)`, returns argument `i` directly (`None` when dynamic unless `strict=True`).
 
         Args:
-            name: Optional function name filter when multiple statements exist.
+            name: Function name filter (also enables scanning inside full `<script>` bodies).
             arg: Optional zero-based positional argument index to extract directly.
             strict: When `True`, fail with an execution error on dynamic or non-static expressions.
 
@@ -1619,6 +1638,8 @@ class Expr:
         on_error: Literal["raise", "null"] = "raise",
     ) -> "Expr":
         """Decode a Base64 or Base64URL string into text, ready to chain with `.parse_html()` or `.parse_json()`.
+
+        ASCII whitespace (` `, `\\t`, `\\n`, `\\r`, `\\f`) is ignored automatically (matching browser `atob()`).
 
         Args:
             encoding: Target text encoding (`"utf-8"`, `"ascii"`, `"latin-1"`).

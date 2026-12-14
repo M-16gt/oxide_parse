@@ -75,6 +75,7 @@ pub(crate) enum COp {
     Slice { start: Option<i64>, stop: Option<i64> },
     First,
     Last,
+    One,
     Attr(String),
     HasAttr(String),
     Text,
@@ -297,6 +298,15 @@ impl<S> Plan<S> {
         store: Option<Arc<dyn Store>>,
         backend_name: &'static str,
     ) -> Result<Self> {
+        Self::compile_with_opts::<D>(ir, store, backend_name, None)
+    }
+
+    pub(crate) fn compile_with_opts<D: Dom<Sel = S>>(
+        ir: &Expr,
+        store: Option<Arc<dyn Store>>,
+        backend_name: &'static str,
+        sub_html_backend: Option<&'static str>,
+    ) -> Result<Self> {
         let mut c = Compiler::<D> {
             sels: Vec::new(),
             sel_src: Vec::new(),
@@ -310,6 +320,7 @@ impl<S> Plan<S> {
             notes: Vec::new(),
             path: Vec::new(),
             backend_name,
+            sub_html_backend,
         };
         let root = c.expr(ir)?;
         Ok(Plan {
@@ -398,6 +409,7 @@ impl<S> Plan<S> {
             COp::Slice { start, stop } => format!("slice({start:?}, {stop:?})"),
             COp::First => "first".into(),
             COp::Last => "last".into(),
+            COp::One => "one".into(),
             COp::Attr(a) => format!("attr({a:?})"),
             COp::HasAttr(a) => format!("has_attr({a:?})"),
             COp::TextOpts { sep, strip, without, br, deep } => {
@@ -556,6 +568,7 @@ struct Compiler<D: Dom> {
     notes: Vec<String>,
     path: Vec<String>,
     backend_name: &'static str,
+    sub_html_backend: Option<&'static str>,
 }
 
 fn has_subqueries_or_adaptive(e: &Expr) -> bool {
@@ -711,7 +724,8 @@ impl<D: Dom> Compiler<D> {
                             | Op::Unique { .. }
                             | Op::Slice { .. }
                             | Op::Count
-                            | Op::Last => true,
+                            | Op::Last
+                            | Op::One => true,
                             Op::At(k) => *k > 0,
                             _ => false,
                         });
@@ -775,6 +789,7 @@ impl<D: Dom> Compiler<D> {
             Op::Slice { start, stop } => COp::Slice { start: *start, stop: *stop },
             Op::First => COp::First,
             Op::Last => COp::Last,
+            Op::One => COp::One,
             Op::Attr(a) => COp::Attr(a.clone()),
             Op::HasAttr(a) => COp::HasAttr(a.clone()),
             Op::TextOpts { sep, strip, without, br, deep } => {
@@ -819,7 +834,12 @@ impl<D: Dom> Compiler<D> {
                     return Err(self.err("parse_html: sub-schema cannot contain follow, paginate, or adaptive"));
                 }
                 let fragment = spec.fragment().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-                let eng = crate::engine::compile(sub, if fragment.is_some() { "html" } else { "auto" })
+                let target = match self.sub_html_backend {
+                    Some(b) => b,
+                    None if fragment.is_some() => "html",
+                    None => "auto",
+                };
+                let eng = crate::engine::compile(sub, target)
                     .map_err(|e| self.err(format!("parse_html: {e}")))?;
                 self.html_subs.push(Arc::from(eng));
                 COp::ParseHtml {

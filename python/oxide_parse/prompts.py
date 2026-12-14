@@ -38,7 +38,7 @@ the current node (the document at the top level, the record inside `.map(...)`).
 
 SELECT
   T.css("a.item")            all matches (CSS)         T.xpath("//h1")           XPath 1.0
-  .first()  .last()  [n]  [a:b]  .rest()               position / slice (rest = all but the first)
+  .first()  .last()  .one()  [n]  [a:b]  .rest()       position / slice (rest = all but the first)
   .parent()  .children()  .root()
   .css(...)  chained: searches below the current nodes; `:scope > li` is the current element itself
 EXTRACT
@@ -194,7 +194,7 @@ ROOT SHAPES
 SELECTOR AND EXTRACTION OPS
   {"css": ".card"}                              match elements via CSS (add "adaptive": {"css": "...", "key": "...", "threshold": 0.5} for fragile nodes)
   {"xpath": "//h1"}                             XPath 1.0 (use only when selector_kind="XPATH" or CSS cannot express it)
-  "first" | "last" | {"at": 0}                  pick one item
+  "first" | "last" | "one" | {"at": 0}          pick one item
   {"slice": {"start": 1, "stop": null}}         slice list or node set
   "text" | {"text_opts": {"sep": " ", "strip": true, "without": ".ad", "br": "\\n", "deep": true}}
   "own_texts" | {"table": {"mode": "records", "strip": true}} | {"attr": "href"} | {"has_attr": "disabled"}

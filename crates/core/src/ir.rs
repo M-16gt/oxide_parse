@@ -102,6 +102,8 @@ pub enum Op {
     },
     First,
     Last,
+    /// Single item of a node set, list, or single child of one node; yields null when empty or when 2+ items match.
+    One,
     // extraction
     Attr(String),
     /// `true` if the element has the attribute at all (also valueless ones: `<button disabled>`).

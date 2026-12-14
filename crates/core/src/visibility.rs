@@ -35,12 +35,20 @@ pub(crate) struct CssRule<S> {
     decls: StyleDecls,
 }
 
+fn has_visibility_decls(decls: &StyleDecls) -> bool {
+    decls.display_none.is_some()
+        || decls.vis_state.is_some()
+        || decls.opacity_zero.is_some()
+        || decls.pointer_none.is_some()
+}
+
 /// Per-document compiled `<style>`, `<link rel="stylesheet">`, and executable `<script>` signals.
 pub(crate) struct StaticStyleContext<S> {
     rules: Vec<CssRule<S>>,
+    conditional_rules: Vec<CssRule<S>>,
     pub has_external_css: bool,
     unresolved_css: bool,
-    pub has_media_rules: bool,
+    unresolved_media: bool,
     pub has_executable_js: bool,
 }
 
@@ -78,26 +86,33 @@ impl<S> StaticStyleContext<S> {
         let mut styles = Vec::new();
         dom.select(&root, style_sel, false, &mut styles);
         let mut rules = Vec::new();
-        let mut has_media_rules = false;
+        let mut conditional_rules = Vec::new();
+        let mut unresolved_media = false;
         let mut unresolved_css = false;
         let mut order = 0usize;
         for st in &styles {
-            if let Some(media) = dom.attr(st, "media") {
+            let in_conditional = dom.attr(st, "media").map_or(false, |media| {
                 let ml = media.trim().to_ascii_lowercase();
-                if !ml.is_empty() && ml != "all" {
-                    has_media_rules = true;
-                    continue;
-                }
-            }
+                !ml.is_empty() && ml != "all"
+            });
             let css_text = dom.text(st);
-            parse_stylesheet::<D>(&css_text, &mut rules, &mut has_media_rules, &mut unresolved_css, &mut order);
+            parse_stylesheet::<D>(
+                &css_text,
+                &mut rules,
+                &mut conditional_rules,
+                in_conditional,
+                &mut unresolved_media,
+                &mut unresolved_css,
+                &mut order,
+            );
         }
 
         StaticStyleContext {
             rules,
+            conditional_rules,
             has_external_css,
-            has_media_rules,
             unresolved_css,
+            unresolved_media,
             has_executable_js,
         }
     }
@@ -356,7 +371,9 @@ fn find_matching_brace(b: &[u8], open_pos: usize) -> Option<usize> {
 fn parse_stylesheet<D: Dom>(
     css: &str,
     rules: &mut Vec<CssRule<D::Sel>>,
-    has_media_rules: &mut bool,
+    conditional_rules: &mut Vec<CssRule<D::Sel>>,
+    in_conditional: bool,
+    unresolved_media: &mut bool,
     unresolved_css: &mut bool,
     order: &mut usize,
 ) {
@@ -394,26 +411,88 @@ fn parse_stylesheet<D: Dom>(
         if header.starts_with('@') {
             let name = header.split(|c: char| c.is_whitespace() || c == '(').next().unwrap_or_default();
             if name.eq_ignore_ascii_case("@media") {
-                *has_media_rules = true;
-            } else if !name.eq_ignore_ascii_case("@font-face") {
+                parse_stylesheet::<D>(
+                    body,
+                    rules,
+                    conditional_rules,
+                    true,
+                    unresolved_media,
+                    unresolved_css,
+                    order,
+                );
+            } else if name.eq_ignore_ascii_case("@font-face")
+                || name.eq_ignore_ascii_case("@page")
+                || name.eq_ignore_ascii_case("@counter-style")
+                || name.eq_ignore_ascii_case("@property")
+                || name.eq_ignore_ascii_case("@view-transition")
+            {
+                continue;
+            } else if name.eq_ignore_ascii_case("@keyframes")
+                || name.eq_ignore_ascii_case("@-webkit-keyframes")
+                || name.eq_ignore_ascii_case("@-moz-keyframes")
+            {
+                let kb = body.as_bytes();
+                let mut ki = 0usize;
+                while ki < kb.len() {
+                    while ki < kb.len() && kb[ki] != b'{' {
+                        ki += 1;
+                    }
+                    if ki >= kb.len() {
+                        break;
+                    }
+                    let Some(kclose) = find_matching_brace(kb, ki) else {
+                        *unresolved_css = true;
+                        break;
+                    };
+                    let decls = parse_decls(&body[ki + 1..kclose]);
+                    if has_visibility_decls(&decls) {
+                        *unresolved_css = true;
+                        break;
+                    }
+                    ki = kclose + 1;
+                }
+            } else if name.eq_ignore_ascii_case("@layer")
+                || name.eq_ignore_ascii_case("@supports")
+                || name.eq_ignore_ascii_case("@container")
+            {
+                let mut nested_rules = Vec::new();
+                let mut nested_cond = Vec::new();
+                let mut nested_media = false;
+                let mut nested_unres = false;
+                parse_stylesheet::<D>(
+                    body,
+                    &mut nested_rules,
+                    &mut nested_cond,
+                    in_conditional,
+                    &mut nested_media,
+                    &mut nested_unres,
+                    order,
+                );
+                if !nested_rules.is_empty() || !nested_cond.is_empty() || nested_media || nested_unres {
+                    *unresolved_css = true;
+                }
+            } else {
                 *unresolved_css = true;
             }
             continue;
         }
         let decls = parse_decls(body);
-        if decls.display_none.is_none() && decls.vis_state.is_none() && decls.opacity_zero.is_none() && decls.pointer_none.is_none() {
+        if !has_visibility_decls(&decls) {
             continue;
         }
         for sel_str in split_selector_list(header) {
             if let Ok(sel) = D::compile_css(&sel_str) {
                 let spec = compute_specificity(&sel_str);
-                rules.push(CssRule {
+                let target = if in_conditional { &mut *conditional_rules } else { &mut *rules };
+                target.push(CssRule {
                     sel,
                     spec,
                     order: *order,
                     decls: decls.clone(),
                 });
                 *order += 1;
+            } else if in_conditional {
+                *unresolved_media = true;
             } else {
                 *unresolved_css = true;
             }
@@ -576,6 +655,20 @@ pub(crate) fn eval_visibility<D: Dom>(
     }
 
     // mode == "static"
+    let mut ancestors: Vec<D::Node> = Vec::new();
+    let mut cur = Some(node.clone());
+    while let Some(n) = cur {
+        ancestors.push(n.clone());
+        cur = dom.parent(&n);
+    }
+    ancestors.reverse();
+
+    let media_uncertain = ctx.unresolved_media
+        || (!ctx.conditional_rules.is_empty()
+            && ancestors.iter().any(|anc| {
+                ctx.conditional_rules.iter().any(|r| dom.matches_sel(anc, &r.sel))
+            }));
+
     let mut uncertain: Vec<Value> = Vec::new();
     if ctx.unresolved_css {
         uncertain.push(Value::Str("unresolved_css".into()));
@@ -583,7 +676,7 @@ pub(crate) fn eval_visibility<D: Dom>(
     if ctx.has_external_css {
         uncertain.push(Value::Str("external_stylesheet".to_string()));
     }
-    if ctx.has_media_rules {
+    if media_uncertain {
         uncertain.push(Value::Str("media_query_unresolved".to_string()));
     }
     if ctx.has_executable_js {
@@ -598,14 +691,6 @@ pub(crate) fn eval_visibility<D: Dom>(
         map.insert("reasons".to_string(), Value::List(uncertain));
         return Value::Map(map);
     }
-
-    let mut ancestors: Vec<D::Node> = Vec::new();
-    let mut cur = Some(node.clone());
-    while let Some(n) = cur {
-        ancestors.push(n.clone());
-        cur = dom.parent(&n);
-    }
-    ancestors.reverse();
 
     let mut display_hidden = false;
     let mut vis_code = 0u8; // 0 visible, 1 hidden, 2 collapse

@@ -21,7 +21,7 @@ Every `Expr` node is a JSON object with exactly one of these four keys:
 
 Serialized inside `"pipe"` as plain strings:
 
-- Navigation: `"parent"`, `"children"`, `"root"`, `"first"`, `"last"`.
+- Navigation: `"parent"`, `"children"`, `"root"`, `"first"`, `"last"`, `"one"`.
 - Extraction: `"text"`, `"html"`, `"inner_html"`, `"index"`.
 - Collections & nulls: `"count"`, `"exists"`, `"required"`, `"non_empty"`.
 - Strings: `"strip"`, `"lower"`, `"upper"`.

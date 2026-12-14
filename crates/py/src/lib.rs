@@ -464,7 +464,8 @@ fn distill(py: Python<'_>, html: &Bound<'_, PyAny>, keep: usize, max_text: usize
 
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    // Numeric Cargo build metadata carries the fourth Python release component.
+    m.add("__version__", env!("CARGO_PKG_VERSION").replace('+', "."))?;
     #[cfg(feature = "lite")]
     m.add_function(wrap_pyfunction!(distill, m)?)?;
     m.add_function(wrap_pyfunction!(engines, m)?)?;

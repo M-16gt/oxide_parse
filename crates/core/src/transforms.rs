@@ -58,6 +58,7 @@ pub(crate) fn decode_base64_bytes(
     input: &str,
     urlsafe: bool,
     strict_padding: bool,
+    ignore_whitespace: bool,
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
     if input.is_empty() {
@@ -66,7 +67,16 @@ pub(crate) fn decode_base64_bytes(
     if !input.is_ascii() {
         return Err("base64: non-ASCII character in input".to_string());
     }
-    let raw = input.as_bytes();
+    let raw_bytes = input.as_bytes();
+    let cleaned: std::borrow::Cow<'_, [u8]> = if ignore_whitespace && raw_bytes.iter().any(u8::is_ascii_whitespace) {
+        std::borrow::Cow::Owned(raw_bytes.iter().copied().filter(|b| !b.is_ascii_whitespace()).collect())
+    } else {
+        std::borrow::Cow::Borrowed(raw_bytes)
+    };
+    let raw: &[u8] = &cleaned;
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
     let pad = raw.iter().rev().take_while(|&&c| c == b'=').count();
     if pad > 2 {
         return Err("base64: excessive padding".to_string());
@@ -141,7 +151,7 @@ pub(crate) fn base64_decode_str(
     encoding: &str,
     max_bytes: usize,
 ) -> Result<String, String> {
-    let bytes = decode_base64_bytes(input, urlsafe, strict_padding, max_bytes)?;
+    let bytes = decode_base64_bytes(input, urlsafe, strict_padding, true, max_bytes)?;
     decode_bytes_to_string(&bytes, encoding)
 }
 
@@ -218,12 +228,16 @@ pub(crate) fn decode_jwt_unverified(input: &str, max_bytes: usize) -> Result<Val
     let h = parts.next().ok_or_else(|| "decode_jwt_unverified: invalid token segments".to_string())?;
     let p = parts.next().ok_or_else(|| "decode_jwt_unverified: invalid token segments".to_string())?;
     let sig = parts.next().ok_or_else(|| "decode_jwt_unverified: invalid token segments".to_string())?;
-    if parts.next().is_some() || h.is_empty() || p.is_empty() {
+    if parts.next().is_some() || h.is_empty() || p.is_empty() || sig.bytes().any(|b| b.is_ascii_whitespace()) {
         return Err("decode_jwt_unverified: expected 3 dot-separated JWS segments".to_string());
     }
-    let h_str = base64_decode_str(h, true, false, "utf-8", max_bytes)
+    let h_bytes = decode_base64_bytes(h, true, false, false, max_bytes)
         .map_err(|_| "decode_jwt_unverified: invalid header encoding".to_string())?;
-    let p_str = base64_decode_str(p, true, false, "utf-8", max_bytes)
+    let h_str = decode_bytes_to_string(&h_bytes, "utf-8")
+        .map_err(|_| "decode_jwt_unverified: invalid header encoding".to_string())?;
+    let p_bytes = decode_base64_bytes(p, true, false, false, max_bytes)
+        .map_err(|_| "decode_jwt_unverified: invalid payload encoding".to_string())?;
+    let p_str = decode_bytes_to_string(&p_bytes, "utf-8")
         .map_err(|_| "decode_jwt_unverified: invalid payload encoding".to_string())?;
     let h_json: serde_json::Value = serde_json::from_str(&h_str)
         .map_err(|_| "decode_jwt_unverified: header is not a valid JSON object".to_string())?;
@@ -372,8 +386,7 @@ pub(crate) fn parse_data_uri(
     }
 
     let bytes = if is_base64 {
-        let compact: String = payload_raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-        decode_base64_bytes(&compact, false, false, max_bytes)?
+        decode_base64_bytes(payload_raw, false, false, true, max_bytes)?
     } else {
         // Non-base64 data URIs use percent-encoding cleanly into raw bytes
         let b = payload_raw.as_bytes();
@@ -862,6 +875,409 @@ pub(crate) struct ParsedJsCall {
     pub reason: Option<String>,
 }
 
+fn is_valid_call_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.split('.').all(|seg| {
+            !seg.is_empty()
+                && seg.chars().all(ident_char)
+                && !seg.chars().next().map_or(false, |c| c.is_ascii_digit())
+        })
+}
+
+fn parse_call_arg_list(inner: &str) -> Result<(Vec<Value>, Vec<usize>, Vec<String>), String> {
+    let mut args = Vec::new();
+    let mut dyn_args = Vec::new();
+    let mut reasons = Vec::new();
+    if !inner.is_empty() {
+        let raw_args = split_top_level(inner, b',')?;
+        for (idx, ra) in raw_args.into_iter().enumerate() {
+            match parse_static_js_arg(&ra) {
+                Ok(val) => args.push(val),
+                Err(why) => {
+                    args.push(Value::Null);
+                    dyn_args.push(idx);
+                    reasons.push(why);
+                }
+            }
+        }
+    }
+    Ok((args, dyn_args, reasons))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JsTokKind {
+    Start,
+    Ident,
+    FunctionKw,
+    PrefixKw,
+    MethodPrefix,
+    Literal,
+    Dot,
+    CloseParenOrBracket,
+    OtherPunct,
+}
+
+fn skip_quoted_lit(s: &str, quote: char) -> Result<&str, String> {
+    let mut chars = s[quote.len_utf8()..].chars();
+    while let Some(ch) = chars.next() {
+        if ch == quote {
+            return Ok(chars.as_str());
+        }
+        if ch == '\\' {
+            if chars.next().is_none() {
+                return Err("unterminated escape in JS string".to_string());
+            }
+        }
+    }
+    Err("unterminated JS string literal".to_string())
+}
+
+fn skip_template_chunk(s: &str) -> Result<(&str, bool), String> {
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '`' {
+            return Ok((chars.as_str(), false));
+        }
+        if ch == '\\' {
+            if chars.next().is_none() {
+                return Err("unterminated escape in JS template".to_string());
+            }
+            continue;
+        }
+        if ch == '$' && chars.as_str().starts_with('{') {
+            return Ok((&chars.as_str()[1..], true));
+        }
+    }
+    Err("unterminated JS template literal".to_string())
+}
+
+fn skip_regex_lit(s: &str) -> Result<&str, String> {
+    let mut chars = s[1..].chars();
+    let mut in_class = false;
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if chars.next().is_none() {
+                return Err("unterminated escape in JS regexp".to_string());
+            }
+            continue;
+        }
+        if ch == '[' && !in_class {
+            in_class = true;
+        } else if ch == ']' && in_class {
+            in_class = false;
+        } else if ch == '/' && !in_class {
+            let rest = chars.as_str();
+            let flag_end = rest.find(|c: char| !ident_char(c)).unwrap_or(rest.len());
+            return Ok(&rest[flag_end..]);
+        } else if js_line_end(ch) {
+            return Err("unterminated JS regexp literal".to_string());
+        }
+    }
+    Err("unterminated JS regexp literal".to_string())
+}
+
+fn find_js_call_close_paren(s: &str) -> Result<usize, String> {
+    let base = s.as_ptr() as usize;
+    let mut cur = &s[1..];
+    let mut depth = 1i32;
+    let mut brace_depth = 0i32;
+    let mut tpl_braces: Vec<i32> = Vec::new();
+    let mut prev_kind = JsTokKind::OtherPunct;
+
+    loop {
+        let (rest, _) = skip_js_trivia(cur)?;
+        let Some(c) = rest.chars().next() else {
+            return Err("unclosed argument list".to_string());
+        };
+        if matches!(c, '\'' | '"') {
+            cur = skip_quoted_lit(rest, c)?;
+            prev_kind = JsTokKind::Literal;
+            continue;
+        }
+        if c == '`' {
+            let (after, is_interp) = skip_template_chunk(&rest[1..])?;
+            if is_interp {
+                tpl_braces.push(brace_depth);
+                brace_depth += 1;
+                prev_kind = JsTokKind::OtherPunct;
+            } else {
+                prev_kind = JsTokKind::Literal;
+            }
+            cur = after;
+            continue;
+        }
+        if c == '/'
+            && matches!(
+                prev_kind,
+                JsTokKind::Start | JsTokKind::PrefixKw | JsTokKind::MethodPrefix | JsTokKind::OtherPunct
+            )
+        {
+            cur = skip_regex_lit(rest)?;
+            prev_kind = JsTokKind::Literal;
+            continue;
+        }
+        if ident_char(c) {
+            let end = rest.find(|ch| !ident_char(ch)).unwrap_or(rest.len());
+            let word = &rest[..end];
+            prev_kind = if c.is_ascii_digit() {
+                JsTokKind::Literal
+            } else if word == "function" {
+                JsTokKind::FunctionKw
+            } else if matches!(
+                word,
+                "return"
+                    | "typeof"
+                    | "void"
+                    | "delete"
+                    | "throw"
+                    | "case"
+                    | "in"
+                    | "instanceof"
+                    | "new"
+                    | "yield"
+                    | "await"
+                    | "of"
+                    | "else"
+                    | "do"
+            ) {
+                JsTokKind::PrefixKw
+            } else {
+                JsTokKind::Ident
+            };
+            cur = &rest[end..];
+            continue;
+        }
+        match c {
+            '(' => {
+                depth += 1;
+                prev_kind = JsTokKind::OtherPunct;
+                cur = &rest[1..];
+            }
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok((rest.as_ptr() as usize) - base);
+                }
+                prev_kind = JsTokKind::CloseParenOrBracket;
+                cur = &rest[1..];
+            }
+            '{' => {
+                brace_depth += 1;
+                prev_kind = JsTokKind::MethodPrefix;
+                cur = &rest[1..];
+            }
+            '}' => {
+                brace_depth -= 1;
+                if tpl_braces.last().copied() == Some(brace_depth) {
+                    tpl_braces.pop();
+                    let (after, is_interp) = skip_template_chunk(&rest[1..])?;
+                    if is_interp {
+                        tpl_braces.push(brace_depth);
+                        brace_depth += 1;
+                        prev_kind = JsTokKind::OtherPunct;
+                    } else {
+                        prev_kind = JsTokKind::Literal;
+                    }
+                    cur = after;
+                } else {
+                    prev_kind = JsTokKind::MethodPrefix;
+                    cur = &rest[1..];
+                }
+            }
+            ']' => {
+                prev_kind = JsTokKind::CloseParenOrBracket;
+                cur = &rest[1..];
+            }
+            '.' => {
+                prev_kind = JsTokKind::Dot;
+                cur = &rest[1..];
+            }
+            _ => {
+                prev_kind = JsTokKind::OtherPunct;
+                cur = &rest[c.len_utf8()..];
+            }
+        }
+    }
+}
+
+fn scan_js_named_calls(input: &str, want: &str) -> Result<Vec<ParsedJsCall>, String> {
+    let mut cur = input;
+    let mut brace_depth = 0i32;
+    let mut tpl_braces: Vec<i32> = Vec::new();
+    let mut prev_kind = JsTokKind::Start;
+    let mut calls = Vec::new();
+
+    loop {
+        let (rest, _) = skip_js_trivia(cur)?;
+        let Some(c) = rest.chars().next() else {
+            break;
+        };
+        if matches!(c, '\'' | '"') {
+            cur = skip_quoted_lit(rest, c)?;
+            prev_kind = JsTokKind::Literal;
+            continue;
+        }
+        if c == '`' {
+            let (after, is_interp) = skip_template_chunk(&rest[1..])?;
+            if is_interp {
+                tpl_braces.push(brace_depth);
+                brace_depth += 1;
+                prev_kind = JsTokKind::OtherPunct;
+            } else {
+                prev_kind = JsTokKind::Literal;
+            }
+            cur = after;
+            continue;
+        }
+        if c == '/'
+            && matches!(
+                prev_kind,
+                JsTokKind::Start | JsTokKind::PrefixKw | JsTokKind::MethodPrefix | JsTokKind::OtherPunct
+            )
+        {
+            cur = skip_regex_lit(rest)?;
+            prev_kind = JsTokKind::Literal;
+            continue;
+        }
+        if ident_char(c) {
+            if c.is_ascii_digit() {
+                let end = rest.find(|ch| !ident_char(ch)).unwrap_or(rest.len());
+                prev_kind = JsTokKind::Literal;
+                cur = &rest[end..];
+                continue;
+            }
+            let first_end = rest.find(|ch| !ident_char(ch)).unwrap_or(rest.len());
+            let first_word = &rest[..first_end];
+            let mut chain = first_word.to_string();
+            let mut after_chain = &rest[first_end..];
+            let mut segs = 1usize;
+            while let Ok((after_ws, _)) = skip_js_trivia(after_chain) {
+                let Some(dot_rest) = after_ws.strip_prefix('.') else {
+                    break;
+                };
+                let Ok((seg_start, _)) = skip_js_trivia(dot_rest) else {
+                    break;
+                };
+                let Some(sc) = seg_start.chars().next() else {
+                    break;
+                };
+                if !ident_char(sc) || sc.is_ascii_digit() {
+                    break;
+                }
+                let seg_end = seg_start.find(|ch| !ident_char(ch)).unwrap_or(seg_start.len());
+                chain.push('.');
+                chain.push_str(&seg_start[..seg_end]);
+                after_chain = &seg_start[seg_end..];
+                segs += 1;
+            }
+
+            if prev_kind != JsTokKind::Dot && prev_kind != JsTokKind::FunctionKw && chain == want {
+                if let Ok((after_call_ws, _)) = skip_js_trivia(after_chain) {
+                    if after_call_ws.starts_with('(') {
+                        let close = find_js_call_close_paren(after_call_ws)?;
+                        let (after_close, _) = skip_js_trivia(&after_call_ws[close + 1..])?;
+                        let is_method_def =
+                            prev_kind == JsTokKind::MethodPrefix && after_close.starts_with('{');
+                        if !is_method_def {
+                            let inner = after_call_ws[1..close].trim();
+                            let (args, dyn_args, reasons) = parse_call_arg_list(inner)?;
+                            calls.push(ParsedJsCall {
+                                name: want.to_string(),
+                                args,
+                                is_static: dyn_args.is_empty(),
+                                dynamic_args: dyn_args,
+                                reason: if reasons.is_empty() {
+                                    None
+                                } else {
+                                    Some(reasons.join("; "))
+                                },
+                            });
+                            prev_kind = JsTokKind::OtherPunct;
+                            cur = &after_call_ws[1..];
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            prev_kind = if segs == 1 && first_word == "function" {
+                JsTokKind::FunctionKw
+            } else if segs == 1
+                && matches!(
+                    first_word,
+                    "return"
+                        | "typeof"
+                        | "void"
+                        | "delete"
+                        | "throw"
+                        | "case"
+                        | "in"
+                        | "instanceof"
+                        | "new"
+                        | "yield"
+                        | "await"
+                        | "of"
+                        | "else"
+                        | "do"
+                )
+            {
+                JsTokKind::PrefixKw
+            } else if segs == 1 && matches!(first_word, "static" | "async" | "get" | "set") {
+                JsTokKind::MethodPrefix
+            } else {
+                JsTokKind::Ident
+            };
+            cur = after_chain;
+            continue;
+        }
+        match c {
+            '*' if prev_kind == JsTokKind::FunctionKw => {
+                cur = &rest[1..];
+            }
+            '{' => {
+                brace_depth += 1;
+                prev_kind = JsTokKind::MethodPrefix;
+                cur = &rest[1..];
+            }
+            '}' => {
+                brace_depth -= 1;
+                if tpl_braces.last().copied() == Some(brace_depth) {
+                    tpl_braces.pop();
+                    let (after, is_interp) = skip_template_chunk(&rest[1..])?;
+                    if is_interp {
+                        tpl_braces.push(brace_depth);
+                        brace_depth += 1;
+                        prev_kind = JsTokKind::OtherPunct;
+                    } else {
+                        prev_kind = JsTokKind::Literal;
+                    }
+                    cur = after;
+                } else {
+                    prev_kind = JsTokKind::MethodPrefix;
+                    cur = &rest[1..];
+                }
+            }
+            ',' | ';' => {
+                prev_kind = JsTokKind::MethodPrefix;
+                cur = &rest[1..];
+            }
+            ')' | ']' => {
+                prev_kind = JsTokKind::CloseParenOrBracket;
+                cur = &rest[1..];
+            }
+            '.' => {
+                prev_kind = JsTokKind::Dot;
+                cur = &rest[1..];
+            }
+            _ => {
+                prev_kind = JsTokKind::OtherPunct;
+                cur = &rest[c.len_utf8()..];
+            }
+        }
+    }
+    Ok(calls)
+}
+
 pub(crate) fn parse_js_calls(input: &str) -> Result<Vec<ParsedJsCall>, String> {
     let mut s = input.trim();
     if s.len() >= 11 && s[..11].eq_ignore_ascii_case("javascript:") {
@@ -881,11 +1297,7 @@ pub(crate) fn parse_js_calls(input: &str) -> Result<Vec<ParsedJsCall>, String> {
         }
         if let Some(open) = st.find('(') {
             let fn_name = st[..open].trim();
-            if fn_name.is_empty()
-                || !fn_name
-                    .split('.')
-                    .all(|seg| !seg.is_empty() && seg.chars().all(ident_char) && !seg.chars().next().map_or(false, |c| c.is_ascii_digit()))
-            {
+            if !is_valid_call_name(fn_name) {
                 return Err("not a static function call".to_string());
             }
             let close = find_matching_paren(st.as_bytes(), open)
@@ -894,22 +1306,7 @@ pub(crate) fn parse_js_calls(input: &str) -> Result<Vec<ParsedJsCall>, String> {
                 return Err("chained or trailing expression after call".to_string());
             }
             let inner = st[open + 1..close].trim();
-            let mut args = Vec::new();
-            let mut dyn_args = Vec::new();
-            let mut reasons = Vec::new();
-            if !inner.is_empty() {
-                let raw_args = split_top_level(inner, b',')?;
-                for (idx, ra) in raw_args.into_iter().enumerate() {
-                    match parse_static_js_arg(&ra) {
-                        Ok(val) => args.push(val),
-                        Err(why) => {
-                            args.push(Value::Null);
-                            dyn_args.push(idx);
-                            reasons.push(why);
-                        }
-                    }
-                }
-            }
+            let (args, dyn_args, reasons) = parse_call_arg_list(inner)?;
             calls.push(ParsedJsCall {
                 name: fn_name.to_string(),
                 args,
@@ -925,11 +1322,15 @@ pub(crate) fn parse_js_calls(input: &str) -> Result<Vec<ParsedJsCall>, String> {
 }
 
 pub(crate) fn js_call_value(input: &str, name_filter: Option<&str>) -> Value {
-    match parse_js_calls(input) {
+    let parsed = match parse_js_calls(input) {
+        Ok(calls) => Ok(calls),
+        Err(why) => match name_filter {
+            Some(want) if is_valid_call_name(want) => scan_js_named_calls(input, want),
+            _ => Err(why),
+        },
+    };
+    match parsed {
         Err(why) => make_js_call_map(None, Vec::new(), false, Vec::new(), Some(why)),
-        Ok(calls) if calls.is_empty() => {
-            make_js_call_map(None, Vec::new(), false, Vec::new(), Some("no call found".to_string()))
-        }
         Ok(mut calls) => {
             if let Some(want) = name_filter {
                 calls.retain(|c| c.name == want);
@@ -945,6 +1346,8 @@ pub(crate) fn js_call_value(input: &str, name_filter: Option<&str>) -> Value {
                         Some("multiple matching calls".to_string()),
                     );
                 }
+            } else if calls.is_empty() {
+                return make_js_call_map(None, Vec::new(), false, Vec::new(), Some("no call found".to_string()));
             } else if calls.len() > 1 {
                 return make_js_call_map(
                     None,

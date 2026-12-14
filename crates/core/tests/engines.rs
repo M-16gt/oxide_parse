@@ -814,5 +814,20 @@ fn transforms_and_visibility_across_engines() {
     assert_eq!(j_out["jwt"]["payload"]["page"], json!(2));
     assert_eq!(j_out["jwt"]["verified"], json!(false));
     assert_eq!(j_out["js"], json!("Book"));
+
+    // 3. .one() and script-level js_call(name) + whitespace-tolerant base64_decode
+    let one_ir = Expr::from_json(r#"{"pipe":[{"css":"li"},"one","text"]}"#).unwrap();
+    for engine in ["lite", "scraper"] {
+        assert_eq!(compile(&one_ir, engine).unwrap().extract("<ul><li>Only</li></ul>", Value::Null).unwrap().to_json(), json!("Only"));
+        assert_eq!(compile(&one_ir, engine).unwrap().extract("<ul><li>A</li><li>B</li></ul>", Value::Null).unwrap().to_json(), json!(null));
+    }
+    let script_ir = Expr::from_json(
+        r#"{"object":{"v":{"pipe":[{"css":"script"},"text",{"js_call":{"name":"b64_to_utf8","arg":0}},{"base64_decode":{}}]}}}"#,
+    )
+    .unwrap();
+    let script_doc = "<script>function b64_to_utf8(s){ s = s.replace(/\\s/g, ''); return s; } el.innerHTML = b64_to_utf8('SGVs\\n bG8=');</script>";
+    assert_eq!(compile(&script_ir, "lite").unwrap().extract(script_doc, Value::Null).unwrap().to_json(), json!({"v": "Hello"}));
+    assert_eq!(compile(&script_ir, "stream").unwrap().extract(script_doc, Value::Null).unwrap().to_json(), json!({"v": "Hello"}));
+
     let _ = ops_ir;
 }

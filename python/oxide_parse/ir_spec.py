@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Tuple
 # Field types: "str", "bool", "int", "uint", "posint", "float", "expr", "strlist", ("enum", (...)); trailing "?" allows null.
 # Unit operations are encoded as plain strings in "pipe": "text", "first", ...
 UNIT_OPS: Tuple[str, ...] = (
-    "parent", "children", "root", "first", "last", "text", "own_texts", "doctype", "main_content", "html", "inner_html", "index", "count", "exists",
+    "parent", "children", "root", "first", "last", "one", "text", "own_texts", "doctype", "main_content", "html", "inner_html", "index", "count", "exists",
     "required", "non_empty", "strip", "lower", "upper", "int", "float", "bool", "parse_json", "not",
 )  # fmt: skip
 # `{"name": <value>}` operations with a single scalar argument
