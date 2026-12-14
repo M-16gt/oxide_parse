@@ -165,6 +165,7 @@ Use `oxide_parse.resilience` to enforce consumer quality contracts and prevent b
 - `plan.extract_or_repair(..., contract=..., validation_samples=[...], protect_fingerprints=True, on_reject="pre_repair"|"null"|"raise")` classifies pages first (`auth_wall`, `challenge_stub`, `incomplete_shell`, `empty_results`) and tests candidate repairs in an isolated in-memory `Plan` before modifying `self` or `adaptive_store` — never returning a rejected repair's bad data.
 - `SchemaRegistry` versions schemas + fingerprints per `(domain, template)` with contract verification from v1, atomic writes, and instant `rollback()`.
 - `SmartPlan` bundles a `Plan`, `DataContract`, classifier, and isolated repair loop, enforcing the contract on every extraction call (`on_violation="null"|"raise"|"keep"`, `ContractViolationError`).
+- `SmartPlan.diagnose(html, *, schema=None, meta=None) -> DiagnosticReport` and `SmartPlan.inspect(html, *, mode="normal"|"diagnose", ...)` perform isolated diagnostic reads on blocked or incomplete pages without mutating memory/disk fingerprints, `sample_state`, or calling `fetch`/`repair`/`follow`/`paginate`.
 
 ### Multi-Template Routing
 

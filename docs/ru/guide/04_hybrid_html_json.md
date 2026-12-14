@@ -142,3 +142,31 @@ engine: stream
 - `"list"`: всегда `list`.
 
 `T.meta_tags()` работает в `stream` и прекращает разбор, как только открывается `<body>`. Если сайт помещает теги `<meta>` внутрь `<body>`, компилируйте схему с `backend="html"`.
+
+## Статические преобразования и видимость элементов
+
+Когда данные спрятаны в атрибутах или строковых литералах JS вместо обычного текста DOM, используйте чистые статические преобразования (без `eval` и сети) вместе с `.visibility()` / `.visible()`:
+
+```python
+import base64
+
+b64 = base64.b64encode(b"<h2>Book</h2>").decode("ascii")
+doc = (
+    f'<button onclick="openBook(\'BK-42\')">Open</button>'
+    f'<button style="display:none" onclick="openBook(\'BK-43\')">Hidden</button>'
+    f'<div data-html="{b64}"></div>'
+    f'<img src="data:text/plain;base64,SGVsbG8=">'
+)
+vis_schema = {
+    "shown": T.css("button").visible("static").map(T.attr("onclick").js_call().arg(0)),
+    "title": T.css("[data-html]").attr("data-html").base64_decode().parse_html(T.css("h2").text()),
+    "uri_text": T.css("img").attr("src").parse_data_uri(encoding="utf-8")["text"],
+}
+print(compile(vis_schema, backend="lite").extract(doc))
+```
+
+```text
+{'shown': ['BK-42'], 'title': 'Book', 'uri_text': 'Hello'}
+```
+
+Режим `.visibility("static")` учитывает только самодостаточные правила: `style="..."`, атрибут `hidden` и внутренние теги `<style>` (`display`, `visibility`, `opacity`). При наличии внешних стилей `<link rel="stylesheet">`, правил `@media` или исполняемых `<script>` возвращается `state="unknown"` без ложной уверенности. Для проверки реальных вычисленных стилей передайте результат `browser_visibility_script()` в `meta={"visibility": snapshot}` при `mode="browser"`. Аналогично `.decode_jwt_unverified()` всегда выставляет `"verified": False` и предназначен только для диагностики.

@@ -7,7 +7,8 @@ Public classes, functions, and methods of `oxide_parse` (`v0.9.0`). Usage exampl
 - `compile(schema, backend="html", *, adaptive_store=None, adaptive_state=None) -> Plan` — compile a schema (`dict`, `list`, `Expr`, or literal) into a reusable `Plan`. `backend`: `"html"`, `"auto"`, `"stream"`, `"lite"`, `"scraper"`, `"json"`.
 - `extract(source, schema, backend="html", *, meta=None, fetch=None, repair=None, repair_batch=None) -> Any` — one-shot extraction (compiles every call; prefer `compile` for repeated use).
 - `to_ir(schema) -> dict` — convert a schema into JSON-compatible IR.
-- `decompile(ir: dict, name: str = "schema") -> str` — turn IR back into Python DSL source code.
+- `decompile(ir: dict, name: str = "schema") -> str` — turn IR back into Python DSL source code. Repeated long expressions can become named variables. These names do not change IR. Within a document, DOM plans reuse the last joined text for the same node, CSS selector and separator in `T.css(...).map(T.text()).join(...)`. The remaining operations still run separately.
+- DOM plans can also share a first CSS match and identical scalar prefixes (text or attribute, strip, case conversion, replace, regex) across sibling fields, list entries and coalesce branches. This cache is local to one document and keyed by source node. Skipped branches and independent requests keep their usual semantics.
 - `if_(cond, then, otherwise=None) -> Expr` — conditional branch evaluated against the current context.
 - `coalesce(*alternatives) -> Expr` — first non-`None` expression from the arguments.
 - `follow(request, schema, meta=None, *, format=None, on_error="raise") -> Expr` — sub-query on a linked document (see Sub-queries below).
@@ -75,6 +76,11 @@ All operations propagate `None` safely without raising.
 - `T.parse_json()` — parse a JSON string; errors fail with field path.
 - `T.parse_html(schema, *, fragment=None)` — parse an HTML fragment string (`iframe[srcdoc]`, JSON HTML payload) with an optional HTML5 fragment context (`"tr"`, `"select"`, `"svg"`, ...).
 - `T.js_json(var: str | None = None)` — extract JSON object/array from JS assignments or `JSON.parse("...")` strings.
+- `T.js_call(name: str | None = None, *, arg: int | None = None, strict: bool = False)` / `.arg(index: int, *, strict: bool | None = None)` — statically parse literal arguments from an inline JS handler call without `eval` or a browser.
+- `T.js_string(var: str | None = None, *, max_bytes: int | None = None)` — extract static JS string literals (rejects `${...}` template interpolation). Comments and quoted text are skipped when looking for an assignment. A line break before an operator still continues the expression. Ambiguous division or regex syntax before the assignment is rejected.
+- `T.base64_decode(*, encoding: str = "utf-8", urlsafe: bool = False, padding: bool | None = None, max_bytes: int | None = None, on_error: str = "raise")` — decode Base64 / Base64URL payloads into text (chains with `.parse_html()` / `.parse_json()`).
+- `T.parse_data_uri(*, encoding: str | None = None, verify_format: bool = False, max_bytes: int | None = None)` — parse RFC 2397 `data:` URI metadata and binary PNG/GIF/JPEG/WebP dimensions.
+- `T.url_decode(mode: str = "url", *, encoding: str = "utf-8", max_bytes: int | None = None)`, `T.hex_decode(*, encoding: str = "utf-8", max_bytes: int | None = None)`, `T.decode_jwt_unverified(*, max_bytes: int | None = None)` (`verified: False`, no cryptographic signature check).
 
 ### Hybrid HTML & Flat Markup Primitives
 
@@ -89,6 +95,8 @@ All operations propagate `None` safely without raising.
 - `T.kv(label: str, *, exact: bool = True)` — sibling element (`following-sibling::*[1]`) next to a label in `th`/`dt`/`td`/`label`/`strong`/`b`/`span`/`div` (backed by XPath).
 - `T.label(labels: str | Sequence[str], *, relation: str = "next", exact: bool = True, exclude: Sequence[str] | None = None)` — locate value element by label synonyms and structural DOM relation (`"next"`, `"row"`, `"dd"`, `"for"`), excluding struck elements and negative labels (DOM engines).
 - `T.repeated(*, min_items: int = 2, similarity: float = 0.6)` — reference-free medoid discovery of the main repeating card container group (skipping header/nav/footer/ads).
+  > **Engines:** `lite` · `scraper` | **Fallback on `auto`:** switches to DOM
+- `T.visibility(mode: str = "static")` / `T.visible(mode: str = "static", *, include_unknown: bool = False)` — separate DOM presence from element visibility (`"static"` returns `"visible"`/`"hidden"`/`"unknown"` + `reason`; `"browser"` consumes `meta["visibility"]` from `browser_visibility_script()`). Static mode reports unknown for unresolved conditional CSS. The interactive flag estimates pointer interaction, including inherited pointer-events and local overrides. It does not test keyboard focus or occlusion.
   > **Engines:** `lite` · `scraper` | **Fallback on `auto`:** switches to DOM
 
 ### Collections, Null Handling, and Logic
@@ -193,7 +201,9 @@ Zero-IO contract validation, page classification, multi-template routing, versio
 - `template_fingerprint(html, *, url=None) -> dict` — structural DOM template signature and layout kind (`"desktop"` / `"mobile"`).
 - `compare_schemas(current_ir, candidate_ir, corpus, *, contract=None, backend="lite") -> dict` — compares regression across a corpus.
 - `generate_schema(samples, *, generate_fn, validation_samples=(), query=None, contract=None, expected_fields=None, output="ir", max_attempts=3, candidates=1, backend="lite", min_field_coverage=0.95, min_complete_ratio=0.95) -> GenerationResult`
-- `SmartPlan(schema, *, backend="lite", contract=None, repair=None, repair_batch=None, validation_samples=(), protect_fingerprints=True, on_violation="null", dedup_fetch=False, adaptive_store=None)`
+- `SmartPlan(schema, *, backend="lite", contract=None, repair=None, repair_batch=None, validation_samples=(), protect_fingerprints=True, on_violation="null", dedup_fetch=False, adaptive_store=None, diagnostic_schema=None)` — `.diagnose(html, *, schema=None, meta=None) -> DiagnosticReport` and `.inspect(html, *, mode="normal"|"diagnose", ...) -> DiagnosticReport`.
+- `DiagnosticReport` — frozen diagnostic inspection result (`classification`, `decision`, `data`, `diagnostic_data`, `contract_report`, `allow_training`, `errors`, `misses`).
+- `browser_visibility_script() -> str` — compact JS snippet returning live `getComputedStyle` visibility snapshots for `T.visibility("browser")` / `T.visible("browser")`.
 - `TemplateMatchSpec(root_css=None, required_css=(), forbidden_css=(), min_roots=1, max_roots=1, active_css=None, task="default", url_pattern=None)` — structural match rules for one template variant.
 - `StructuredSourceSpec.json_ld_product(name="ld", *, sku_path="sku", price_path="offers.price", extra_fields=None, resolve_refs=True, task="default")` — structured probe specification reconciled with DOM.
 - `TemplateVariant(name, schema_or_ir, match, *, contract=None, contract_version=1, adaptive_state=None)` / `derive_match_spec_from_ir(ir, *, task="default")`

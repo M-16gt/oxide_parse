@@ -165,6 +165,7 @@ assert out["price"]["amount"] == 70.0
 - `plan.extract_or_repair(..., contract=..., validation_samples=[...], protect_fingerprints=True, on_reject="pre_repair"|"null"|"raise")` сначала классифицирует страницу (`auth_wall`, `challenge_stub`, `incomplete_shell`, `empty_results`) и проверяет кандидата ремонта на изолированной копии `Plan` в памяти до изменения `self` или `adaptive_store`, не возвращая ошибочные данные отклонённого ремонта.
 - `SchemaRegistry` хранит версии схем и отпечатков по ключу `(domain, template)` с проверкой контракта начиная с v1, атомарной записью и мгновенным откатом `rollback()`.
 - `SmartPlan` объединяет `Plan`, `DataContract`, классификатор страниц и изолированный ремонт в один высокоуровневый интерфейс, проверяя контракт при каждом вызове (`on_violation="null"|"raise"|"keep"`, `ContractViolationError`).
+- `SmartPlan.diagnose(html, *, schema=None, meta=None) -> DiagnosticReport` и `SmartPlan.inspect(html, *, mode="normal"|"diagnose", ...)` выполняют изолированное диагностическое чтение на заблокированных страницах и заглушках без изменения отпечатков в памяти/на диске, `sample_state` и без вызова `fetch`/`repair`/`follow`/`paginate`.
 
 ### Маршрутизация нескольких шаблонов
 

@@ -48,7 +48,8 @@ impl FetchOnError {
 pub(crate) enum COp {
     Select(usize),
     XPath(usize),
-    SelectFirst(usize),
+    // Optional (slot, prefix length) for lazy reuse between sibling expressions.
+    SelectFirst(usize, Option<(usize, usize)>),
     SelectExists(usize),
     /// `multi`: a `map` follows, so a relocation after a redesign must find the whole list of records
     Adaptive {
@@ -138,6 +139,61 @@ pub(crate) enum COp {
     },
     /// Parse an HTTP `Link` header string (RFC 8288).
     LinkHeader(Option<String>),
+    /// Inspect element visibility (`static` CSS/HTML rules or precomputed `meta["visibility"]`).
+    Visibility {
+        mode: String,
+        style_sel: usize,
+        link_sel: usize,
+        script_sel: usize,
+    },
+    /// Keep only visible nodes under `mode` (`"static"` or `"browser"`).
+    Visible {
+        mode: String,
+        include_unknown: bool,
+        style_sel: usize,
+        link_sel: usize,
+        script_sel: usize,
+    },
+    /// Parse a static JS call handler string (`openBook('BK-42')`).
+    JsCall {
+        name: Option<String>,
+        arg: Option<usize>,
+        strict: bool,
+    },
+    /// Extract a static JS string literal (`var = '...'` or bare `'...'`).
+    JsString {
+        var: Option<String>,
+        max_bytes: usize,
+    },
+    /// Decode Base64 / Base64URL text.
+    Base64Decode {
+        encoding: String,
+        urlsafe: bool,
+        strict_padding: bool,
+        max_bytes: usize,
+        null_on_error: bool,
+    },
+    /// Decompose a `data:` URI into MIME/size/text/image metadata.
+    ParseDataUri {
+        encoding: Option<String>,
+        verify_format: bool,
+        max_bytes: usize,
+    },
+    /// Percent-decode `"url"` or `"form"` query text.
+    UrlDecode {
+        form_mode: bool,
+        encoding: String,
+        max_bytes: usize,
+    },
+    /// Decode even-length hex string.
+    HexDecode {
+        encoding: String,
+        max_bytes: usize,
+    },
+    /// Decode unverified JWS/JWT header & payload.
+    DecodeJwtUnverified {
+        max_bytes: usize,
+    },
     Eq(CExpr),
     Ne(CExpr),
     Contains(CExpr),
@@ -246,6 +302,7 @@ impl<S> Plan<S> {
             sel_src: Vec::new(),
             xpaths: Vec::new(),
             seen: HashMap::new(),
+            shared_slots: 0,
             subs: Vec::new(),
             html_subs: Vec::new(),
             foreign_specs: Vec::new(),
@@ -331,7 +388,7 @@ impl<S> Plan<S> {
             COp::Adaptive { sel, key, mode, .. } => format!("adaptive[css {:?} key={key:?} mode={mode:?}]", self.sel_src[*sel]),
             COp::Repeated { min_items, similarity, .. } => format!("repeated(min_items={min_items}, similarity={similarity})"),
             COp::XPath(i) => format!("xpath[{:?}]", self.xpaths[*i].source()),
-            COp::SelectFirst(i) => self.sel_label("select_first", *i),
+            COp::SelectFirst(i, _) => self.sel_label("select_first", *i),
             COp::SelectExists(i) => self.sel_label("select_exists", *i),
             COp::Parent => "parent".into(),
             COp::Children => "children".into(),
@@ -358,6 +415,25 @@ impl<S> Plan<S> {
                 format!("parse_html(backend={}, fragment={fragment:?})", self.html_subs[*eng].backend())
             }
             COp::LinkHeader(rel) => format!("link_header({rel:?})"),
+            COp::Visibility { mode, .. } => format!("visibility(mode={mode:?})"),
+            COp::Visible { mode, include_unknown, .. } => {
+                format!("visible(mode={mode:?}, include_unknown={include_unknown})")
+            }
+            COp::JsCall { name, arg, strict } => {
+                format!("js_call(name={name:?}, arg={arg:?}, strict={strict})")
+            }
+            COp::JsString { var, .. } => format!("js_string(var={var:?})"),
+            COp::Base64Decode { encoding, urlsafe, null_on_error, .. } => {
+                format!("base64_decode(encoding={encoding:?}, urlsafe={urlsafe}, null_on_error={null_on_error})")
+            }
+            COp::ParseDataUri { encoding, verify_format, .. } => {
+                format!("parse_data_uri(encoding={encoding:?}, verify_format={verify_format})")
+            }
+            COp::UrlDecode { form_mode, encoding, .. } => {
+                format!("url_decode(form={form_mode}, encoding={encoding:?})")
+            }
+            COp::HexDecode { encoding, .. } => format!("hex_decode(encoding={encoding:?})"),
+            COp::DecodeJwtUnverified { max_bytes } => format!("decode_jwt_unverified(max_bytes={max_bytes})"),
             COp::Text => "text".into(),
             COp::Markdown { without } => format!("markdown(without={without:?})"),
             COp::Distill { keep, max_text, max_chars } => format!("distill({keep}, {max_text}, {max_chars})"),
@@ -472,6 +548,7 @@ struct Compiler<D: Dom> {
     sel_src: Vec<String>,
     xpaths: Vec<XPathExpr>,
     seen: HashMap<String, usize>,
+    shared_slots: usize,
     subs: Vec<CExpr>,
     html_subs: Vec<Arc<dyn crate::engine::Engine>>,
     foreign_specs: Vec<ForeignSpec>,
@@ -557,6 +634,47 @@ impl<D: Dom> Compiler<D> {
         r
     }
 
+    /// Mark only identical, pure prefixes. Tails (including errors and IO) stay lazy.
+    fn share_reads<'a>(&mut self, fields: impl ExactSizeIterator<Item = &'a mut CExpr>) {
+        if fields.len() < 2 {
+            return;
+        }
+        let mut groups = indexmap::IndexMap::<usize, Vec<&mut [COp]>>::new();
+        for field in fields {
+            if let CExpr::Pipe(ops) = field {
+                if let Some(COp::SelectFirst(sel, _)) = ops.first() {
+                    groups.entry(*sel).or_default().push(ops);
+                }
+            }
+        }
+        for group in groups.values_mut().filter(|g| g.len() > 1) {
+            let mut len = 1;
+            // Text and attributes are independent of the field path. Only
+            // continue through scalar transforms with identical arguments.
+            while let Some(op) = group[0].get(len) {
+                if !group[1..].iter().all(|ops| match (op, ops.get(len)) {
+                    (COp::Text, Some(COp::Text)) => len == 1,
+                    (COp::Attr(a), Some(COp::Attr(b))) => len == 1 && a == b,
+                    (COp::Strip, Some(COp::Strip))
+                    | (COp::Lower, Some(COp::Lower))
+                    | (COp::Upper, Some(COp::Upper)) => len > 1,
+                    (COp::Replace(a, b), Some(COp::Replace(x, y))) => len > 1 && a == x && b == y,
+                    (COp::Regex(a, g), Some(COp::Regex(b, h))) => len > 1 && g == h && a.as_str() == b.as_str(),
+                    _ => false,
+                }) {
+                    break;
+                }
+                len += 1;
+            }
+            for ops in group {
+                if let COp::SelectFirst(_, slot) = &mut ops[0] {
+                    *slot = Some((self.shared_slots, len));
+                }
+            }
+            self.shared_slots += 1;
+        }
+    }
+
     fn expr(&mut self, e: &Expr) -> Result<CExpr> {
         Ok(match e {
             Expr::Lit(j) => CExpr::Lit(Value::from_json(j.clone())),
@@ -567,6 +685,7 @@ impl<D: Dom> Compiler<D> {
                     out.push(self.expr(x)?);
                     self.path.pop();
                 }
+                self.share_reads(out.iter_mut());
                 CExpr::List(out)
             }
             Expr::Object(m) => {
@@ -576,6 +695,7 @@ impl<D: Dom> Compiler<D> {
                     out.push((k.clone(), self.expr(x)?));
                     self.path.pop();
                 }
+                self.share_reads(out.iter_mut().map(|(_, e)| e));
                 CExpr::Object(out)
             }
             Expr::Pipe(ops) => {
@@ -708,6 +828,91 @@ impl<D: Dom> Compiler<D> {
                 }
             }
             Op::LinkHeader { rel } => COp::LinkHeader(rel.clone()),
+            Op::Visibility { mode } => {
+                if !D::XPATH {
+                    return Err(self.err(format!("visibility requires a DOM engine, not `{}`", D::NAME)));
+                }
+                let m = mode.as_deref().unwrap_or("static").to_ascii_lowercase();
+                if m != "static" && m != "browser" {
+                    return Err(self.err(format!("visibility: unknown mode {m:?} (use 'static' or 'browser')")));
+                }
+                COp::Visibility {
+                    mode: m,
+                    style_sel: self.selector("style")?,
+                    link_sel: self.selector("link")?,
+                    script_sel: self.selector("script")?,
+                }
+            }
+            Op::Visible { mode, include_unknown } => {
+                if !D::XPATH {
+                    return Err(self.err(format!("visible requires a DOM engine, not `{}`", D::NAME)));
+                }
+                let m = mode.as_deref().unwrap_or("static").to_ascii_lowercase();
+                if m != "static" && m != "browser" {
+                    return Err(self.err(format!("visible: unknown mode {m:?} (use 'static' or 'browser')")));
+                }
+                COp::Visible {
+                    mode: m,
+                    include_unknown: include_unknown.unwrap_or(false),
+                    style_sel: self.selector("style")?,
+                    link_sel: self.selector("link")?,
+                    script_sel: self.selector("script")?,
+                }
+            }
+            Op::JsCall { name, arg, strict } => COp::JsCall {
+                name: name.clone(),
+                arg: *arg,
+                strict: strict.unwrap_or(false),
+            },
+            Op::JsString { var, max_bytes } => COp::JsString {
+                var: var.clone(),
+                max_bytes: crate::transforms::clamp_max_bytes(*max_bytes).map_err(|m| self.err(m))?,
+            },
+            Op::Base64Decode { encoding, urlsafe, padding, max_bytes, on_error } => {
+                let u = urlsafe.unwrap_or(false);
+                let strict_padding = match padding.as_deref() {
+                    None => !u,
+                    Some("strict") => true,
+                    Some("optional") => false,
+                    Some(other) => return Err(self.err(format!("base64_decode: invalid padding {other:?}"))),
+                };
+                let null_on_error = match on_error.as_deref() {
+                    None | Some("raise") => false,
+                    Some("null") => true,
+                    Some(other) => return Err(self.err(format!("base64_decode: invalid on_error {other:?}"))),
+                };
+                COp::Base64Decode {
+                    encoding: encoding.clone().unwrap_or_else(|| "utf-8".to_string()),
+                    urlsafe: u,
+                    strict_padding,
+                    max_bytes: crate::transforms::clamp_max_bytes(*max_bytes).map_err(|m| self.err(m))?,
+                    null_on_error,
+                }
+            }
+            Op::ParseDataUri { encoding, verify_format, max_bytes } => COp::ParseDataUri {
+                encoding: encoding.clone(),
+                verify_format: verify_format.unwrap_or(false),
+                max_bytes: crate::transforms::clamp_max_bytes(*max_bytes).map_err(|m| self.err(m))?,
+            },
+            Op::UrlDecode { mode, encoding, max_bytes } => {
+                let form_mode = match mode.as_deref().unwrap_or("url") {
+                    "url" => false,
+                    "form" => true,
+                    other => return Err(self.err(format!("url_decode: unknown mode {other:?} (use 'url' or 'form')"))),
+                };
+                COp::UrlDecode {
+                    form_mode,
+                    encoding: encoding.clone().unwrap_or_else(|| "utf-8".to_string()),
+                    max_bytes: crate::transforms::clamp_max_bytes(*max_bytes).map_err(|m| self.err(m))?,
+                }
+            }
+            Op::HexDecode { encoding, max_bytes } => COp::HexDecode {
+                encoding: encoding.clone().unwrap_or_else(|| "utf-8".to_string()),
+                max_bytes: crate::transforms::clamp_max_bytes(*max_bytes).map_err(|m| self.err(m))?,
+            },
+            Op::DecodeJwtUnverified { max_bytes } => COp::DecodeJwtUnverified {
+                max_bytes: crate::transforms::clamp_max_bytes(*max_bytes).map_err(|m| self.err(m))?,
+            },
             Op::Text => COp::Text,
             Op::Html => COp::Html,
             Op::InnerHtml => COp::InnerHtml,
@@ -793,6 +998,7 @@ impl<D: Dom> Compiler<D> {
                 for (i, e) in es.iter().enumerate() {
                     v.push(self.nested(&format!("coalesce[{i}]"), e)?);
                 }
+                self.share_reads(v.iter_mut());
                 COp::Coalesce(v)
             }
             Op::Strip => COp::Strip,
@@ -1009,18 +1215,19 @@ impl<D: Dom> Compiler<D> {
         let mut out: Vec<COp> = Vec::with_capacity(ops.len());
         for op in ops {
             // `group_by(...) | map(body)` is one operation
-            if let (Some((body, mode)), true) = (
-                match &op {
-                    COp::Map(b) => Some((b.clone(), crate::ir::OnError::Raise)),
-                    COp::MapSafe(b, m) => Some((b.clone(), *m)),
-                    _ => None,
-                },
-                matches!(out.last(), Some(COp::GroupBy { .. })),
-            ) {
-                if let Some(COp::GroupBy { header, items }) = out.pop() {
-                    out.push(COp::GroupMap { header, items, body, mode });
+            if let Some(last) = out.last_mut() {
+                if let COp::GroupBy { header, items } = *last {
+                    let (body, mode) = match op {
+                        COp::Map(body) => (body, OnError::Raise),
+                        COp::MapSafe(body, mode) => (body, mode),
+                        other => {
+                            out.push(other);
+                            continue;
+                        }
+                    };
+                    *last = COp::GroupMap { header, items, body, mode };
+                    continue;
                 }
-                continue;
             }
             // `adaptive | map`: a relocation has to bring back the whole list of records, not a single element
             if matches!(op, COp::Map(_) | COp::MapSafe(..)) {
@@ -1033,7 +1240,7 @@ impl<D: Dom> Compiler<D> {
             if matches!(op, COp::ParseJson | COp::JsJson(_))
                 && out.len() >= 2
                 && matches!(out[out.len() - 1], COp::Text)
-                && matches!(out[out.len() - 2], COp::SelectFirst(_))
+                && matches!(out[out.len() - 2], COp::SelectFirst(..))
             {
                 out.pop();
                 self.notes.push("select_first|text|parse_json -> select_first|parse_json (the node is parsed directly)".into());
@@ -1061,7 +1268,7 @@ impl<D: Dom> Compiler<D> {
             // NOTE: `SelectFirst | First` is NOT redundant: `first` on a node means "first child".
             let action = match (out.last(), &op) {
                 (Some(COp::Select(i)), COp::First | COp::At(0)) => Some((0u8, *i)),
-                (Some(COp::Select(i) | COp::SelectFirst(i)), COp::Exists) => Some((1u8, *i)),
+                (Some(COp::Select(i) | COp::SelectFirst(i, _)), COp::Exists) => Some((1u8, *i)),
                 (Some(COp::Strip), COp::Strip) => Some((2u8, 0)),
                 (
                     Some(COp::Select(i)),
@@ -1083,7 +1290,7 @@ impl<D: Dom> Compiler<D> {
             match action {
                 Some((0, i)) => {
                     out.pop();
-                    out.push(COp::SelectFirst(i));
+                    out.push(COp::SelectFirst(i, None));
                     self.notes.push("select|first -> select_first (early exit)".into());
                 }
                 Some((1, i)) => {
@@ -1094,7 +1301,7 @@ impl<D: Dom> Compiler<D> {
                 Some((2, _)) => self.notes.push("strip|strip -> strip".into()),
                 Some((_, i)) => {
                     out.pop();
-                    out.push(COp::SelectFirst(i));
+                    out.push(COp::SelectFirst(i, None));
                     out.push(op);
                     self.notes.push("select|text/attr/html -> select_first|... (early exit)".into());
                 }

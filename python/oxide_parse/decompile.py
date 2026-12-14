@@ -11,7 +11,8 @@ Examples:
 """
 from __future__ import annotations
 
-from typing import Any
+import keyword
+from typing import Any, Callable
 
 IND = 4
 _RENAME = {"if": "if_", "not": "not_", "and": "and_", "or": "or_", "starts_with": "startswith", "ends_with": "endswith"}
@@ -42,6 +43,72 @@ def expr_to_code(e: dict, lvl: int = 0) -> str:
         >>> expr_to_code({"pipe": [{"css": "h1"}, "text", "strip"]})
         "T.css('h1').text().strip()"
     """
+    return _render(e, lvl, None)
+
+
+class _Prefixes:
+    """Intern steps by parent, counting each chain once per occurrence."""
+
+    def __init__(self, target: str) -> None:
+        self.edges: dict[tuple[int, str], int] = {}
+        self.counts = [0]
+        self.shared: set[int] = set()
+        self.names: dict[int, str] = {}
+        self.used = {target, "T"}
+        self.serial: dict[str, int] = {}
+        self.bindings: list[str] = []
+        self.collect = True
+
+    def finish(self) -> None:
+        self.collect = False
+        self.shared = {i for i, count in enumerate(self.counts) if count > 1}
+        # Skip shorter names if every use continues through the same step.
+        for (parent, _), child in self.edges.items():
+            if self.counts[parent] == self.counts[child]:
+                self.shared.discard(parent)
+
+    def pipe(self, steps: list[str], lvl: int) -> str:
+        node = 0
+        base = "T"
+        start = 0
+        for i, step in enumerate(steps, 1):
+            if "\n" in step:
+                break
+            if self.collect:
+                node = self.edges.setdefault((node, step), len(self.counts))
+                if node == len(self.counts):
+                    self.counts.append(0)
+                self.counts[node] += 1
+                continue
+            node = self.edges.get((node, step), 0)
+            if not node:
+                break
+            if node not in self.shared or (i < 3 and sum(map(len, steps[:i])) < 36):
+                continue
+            if node not in self.names:
+                stem = "scripts" if steps[0] == ".css('script')" else "expr"
+                label = stem
+                while label in self.used:
+                    self.serial[stem] = self.serial.get(stem, 1) + 1
+                    label = f"{stem}_{self.serial[stem]}"
+                self.used.add(label)
+                self.names[node] = label
+                self.bindings.append(f"{label} = {base}" + "".join(steps[start:i]))
+            base, start = self.names[node], i
+
+        rest = steps[start:]
+        code = base + "".join(rest)
+        if not self.collect and len(code) + IND * lvl > 88 and len(rest) > 1 and "\n" not in code:
+            pad = " " * IND * lvl
+            sep = "\n" + pad + " " * IND
+            return "(" + sep + sep.join([base, *rest]) + "\n" + pad + ")"
+        return code
+
+
+def _render(e: dict, lvl: int, shared: _Prefixes | None) -> str:
+    def render(child: dict, level: int) -> str:
+        return _render(child, level, shared)
+
     ((kind, val),) = e.items()
     pad = " " * (IND * (lvl + 1))
     end = " " * (IND * lvl)
@@ -50,19 +117,45 @@ def expr_to_code(e: dict, lvl: int = 0) -> str:
     if kind == "object":
         if not val:
             return "{}"
-        body = ",\n".join(f"{pad}{k!r}: {expr_to_code(v, lvl + 1)}" for k, v in val.items())
+        body = ",\n".join(f"{pad}{k!r}: {render(v, lvl + 1)}" for k, v in val.items())
         return "{\n" + body + ",\n" + end + "}"
     if kind == "list":
         if not val:
             return "[]"
-        body = ",\n".join(f"{pad}{expr_to_code(v, lvl + 1)}" for v in val)
+        body = ",\n".join(f"{pad}{render(v, lvl + 1)}" for v in val)
         return "[\n" + body + ",\n" + end + "]"
     if kind == "pipe":
-        return "T" + "".join(_op(o, lvl) for o in val)
+        steps = [_op(o, lvl, render) for o in val]
+        if shared is None:
+            return "T" + "".join(steps)
+        return shared.pipe(steps, lvl)
     raise ValueError(f"unknown IR node {kind!r}")
 
 
-def _op(o: Any, lvl: int) -> str:
+# Only these keyword names can be emitted into executable Python.
+_OPTIONS: dict[str, dict[str, Any]] = {
+    "js_string": {"var": None, "max_bytes": None},
+    "base64_decode": {"encoding": "utf-8", "urlsafe": False, "padding": None, "max_bytes": None, "on_error": "raise"},
+    "parse_data_uri": {"encoding": None, "verify_format": False, "max_bytes": None},
+    "url_decode": {"mode": "url", "encoding": "utf-8", "max_bytes": None},
+    "hex_decode": {"encoding": "utf-8", "max_bytes": None},
+    "decode_jwt_unverified": {"max_bytes": None},
+    "visible": {"mode": "static", "include_unknown": False},
+    "visibility": {"mode": "static"},
+    "json_ld": {"schema_type": None, "resolve_refs": False},
+    "microdata": {"schema_type": None},
+    "next_flight": {"key": None},
+    "price": {"decimal": None, "currency": None},
+    "parse_srcset": {"pick": None, "min_width": None, "min_density": None},
+    "markdown": {"without": None},
+    "table": {"mode": "records", "strip": True, "header_sep": " / "},
+    "comments": {"deep": True},
+    "repeated": {"min_items": 3, "similarity": 0.85},
+    "text_opts": {"sep": "", "strip": False, "without": None, "br": None},
+}
+
+
+def _op(o: Any, lvl: int, render: Callable[[dict, int], str]) -> str:
     if isinstance(o, str):
         if o not in _UNIT_OPS:
             raise ValueError(f"unknown operation {o!r}")
@@ -72,77 +165,35 @@ def _op(o: Any, lvl: int) -> str:
     if name in _STR_ARG:
         return f".{m}({arg!r})"
     if name in _EXPR_ARG:
-        return f".{m}({expr_to_code(arg, lvl)})"
-    if name == "text_opts":
-        if arg.get("deep") is False:
-            parts = []
-            if arg.get("sep"):
-                parts.append(repr(arg["sep"]))
-            if arg.get("strip"):
-                parts.append("strip=True")
-            if arg.get("br") is not None:
-                parts.append(f"br={arg['br']!r}")
-            return ".own_text(" + ", ".join(parts) + ")"
-        parts = []
-        if arg.get("sep"):
-            parts.append(repr(arg["sep"]))
-        if arg.get("strip"):
-            parts.append("strip=True")
-        if arg.get("without") is not None:
-            parts.append(f"without={arg['without']!r}")
-        if arg.get("br") is not None:
-            parts.append(f"br={arg['br']!r}")
-        return ".text(" + ", ".join(parts) + ")"
-    if name == "table":
-        parts = []
-        if arg.get("mode") is not None and arg.get("mode") != "records":
-            parts.append(f"mode={arg['mode']!r}")
-        if arg.get("strip") is False:
-            parts.append("strip=False")
-        if arg.get("header_sep") is not None and arg.get("header_sep") != " / ":
-            parts.append(f"header_sep={arg['header_sep']!r}")
-        return ".table(" + ", ".join(parts) + ")"
-    if name == "comments":
-        return ".comments(deep=False)" if arg.get("deep") is False else ".comments()"
+        return f".{m}({render(arg, lvl)})"
     if name == "unique":
         parts = []
         if arg.get("by") is not None:
-            parts.append(expr_to_code(arg["by"], lvl))
+            parts.append(render(arg["by"], lvl))
         if arg.get("keep") is not None and arg.get("keep") != "first":
             parts.append(f"keep={arg['keep']!r}")
         return ".unique(" + ", ".join(parts) + ")"
-    if name == "parse_srcset":
-        parts = []
-        if arg.get("pick") is not None:
-            parts.append(f"pick={arg['pick']!r}")
-        if arg.get("min_width") is not None:
-            parts.append(f"min_width={arg['min_width']!r}")
-        if arg.get("min_density") is not None:
-            parts.append(f"min_density={arg['min_density']!r}")
-        return ".parse_srcset(" + ", ".join(parts) + ")"
-    if name == "price":
-        parts = []
-        if arg.get("decimal") is not None:
-            parts.append(f"decimal={arg['decimal']!r}")
-        if arg.get("currency") is not None:
-            parts.append(f"currency={arg['currency']!r}")
-        return ".price(" + ", ".join(parts) + ")"
-    if name == "markdown":
-        return ".markdown(" + (f"without={arg['without']!r}" if arg.get("without") is not None else "") + ")"
+    if name in _OPTIONS:
+        parts = [f"{key}={arg[key]!r}" for key, default in _OPTIONS[name].items()
+                 if arg.get(key) is not None and arg[key] != default]
+        method = name
+        if name == "text_opts":
+            method = "own_text" if arg.get("deep") is False else "text"
+        return f".{method}(" + ", ".join(parts) + ")"
     if name == "map_opts":
-        return f".map({expr_to_code(arg['body'], lvl)}, on_error={arg.get('on_error', 'raise')!r})"
+        return f".map({render(arg['body'], lvl)}, on_error={arg.get('on_error', 'raise')!r})"
     if name == "resolve_url":
         parts = []
         if arg.get("base") is not None:
-            parts.append(expr_to_code(arg["base"], lvl))
+            parts.append(render(arg["base"], lvl))
         if arg.get("schemes") is not None:
             parts.append(f"schemes={arg['schemes']!r}")
         return ".url(" + ", ".join(parts) + ")"
     if name == "js_json":
         return f".js_json({arg['var']!r})" if arg.get("var") is not None else ".js_json()"
-    if name == "sections":
+    if name in ("sections", "group_by"):
         extra = f", items={arg['items']!r}" if arg.get("items") is not None else ""
-        return f".sections({arg['header']!r}{extra})"
+        return f".{name}({arg['header']!r}{extra})"
     if name == "distill":
         return f".distill({arg.get('keep', 2)}, {arg.get('max_text', 80)}, {arg.get('max_chars', 20000)})"
     if name == "slice":
@@ -150,20 +201,6 @@ def _op(o: Any, lvl: int) -> str:
         if b is None and a == 1:
             return ".rest()"
         return f".slice({a!r}, {b!r})"
-    if name == "group_by":
-        extra = f", items={arg['items']!r}" if arg.get("items") is not None else ""
-        return f".group_by({arg['header']!r}{extra})"
-    if name == "json_ld":
-        parts = []
-        if arg.get("schema_type") is not None:
-            parts.append(repr(arg["schema_type"]))
-        if arg.get("resolve_refs"):
-            parts.append("resolve_refs=True")
-        return ".json_ld(" + ", ".join(parts) + ")"
-    if name == "microdata":
-        return f".microdata({arg['schema_type']!r})" if arg.get("schema_type") is not None else ".microdata()"
-    if name == "next_flight":
-        return f".next_flight({arg['key']!r})" if arg.get("key") is not None else ".next_flight()"
     if name == "meta_tags":
         extra = f", values={arg['values']!r}" if arg.get("values") else ""
         return f".meta_tags({arg.get('prefixes', [])!r}{extra})"
@@ -180,51 +217,60 @@ def _op(o: Any, lvl: int) -> str:
         if arg.get("sample_rate") is not None:
             parts.append(f"sample_rate={arg['sample_rate']!r}")
         return ".css(" + ", ".join(parts) + ")"
-    if name == "repeated":
-        parts = []
-        if arg.get("min_items") is not None and arg.get("min_items") != 3:
-            parts.append(f"min_items={arg['min_items']!r}")
-        if arg.get("similarity") is not None and arg.get("similarity") != 0.85:
-            parts.append(f"similarity={arg['similarity']!r}")
-        return ".repeated(" + ", ".join(parts) + ")"
     if name == "replace":
         return f".replace({arg['from']!r}, {arg['to']!r})"
     if name in ("regex", "regex_all"):
         g = arg.get("group", 0)
         return f".{name}({arg['pattern']!r})" if g == 0 else f".{name}({arg['pattern']!r}, {g})"
     if name == "coalesce":
-        return ".coalesce(" + ", ".join(expr_to_code(a, lvl) for a in arg) + ")"
+        parts = [render(a, lvl + 1) for a in arg]
+        compact = ".coalesce(" + ", ".join(parts) + ")"
+        if len(compact) + lvl * IND <= 80 and "\n" not in compact:
+            return compact
+        pad = " " * IND * lvl
+        sep = "\n" + pad + " " * IND
+        return ".coalesce(" + sep + ("," + sep).join(parts) + ",\n" + pad + ")"
     if name == "if":
-        return f".if_({expr_to_code(arg['cond'], lvl)}, {expr_to_code(arg['then'], lvl)}, {expr_to_code(arg['otherwise'], lvl)})"
+        return f".if_({render(arg['cond'], lvl)}, {render(arg['then'], lvl)}, {render(arg['otherwise'], lvl)})"
     if name == "link_header":
         rel = arg.get("rel")
         return ".link_header()" if rel == "next" else f".link_header({rel!r})"
+    if name == "js_call":
+        parts = []
+        if arg.get("name") is not None:
+            parts.append(repr(arg["name"]))
+        if arg.get("strict"):
+            parts.append("strict=True")
+        call_code = ".js_call(" + ", ".join(parts) + ")"
+        if arg.get("arg") is not None:
+            return call_code + f".arg({arg['arg']!r})"
+        return call_code
     if name == "parse_html":
         if isinstance(arg, dict) and "schema" in arg:
-            parts = [expr_to_code(arg["schema"], lvl)]
+            parts = [render(arg["schema"], lvl)]
             if arg.get("fragment") is not None:
                 parts.append(f"fragment={arg['fragment']!r}")
             return ".parse_html(" + ", ".join(parts) + ")"
-        return f".parse_html({expr_to_code(arg, lvl)})"
+        return f".parse_html({render(arg, lvl)})"
     if name == "follow":
-        parts = [f"request={expr_to_code(arg['request'], lvl)}", f"schema={expr_to_code(arg['schema'], lvl)}"]
+        parts = [f"request={render(arg['request'], lvl)}", f"schema={render(arg['schema'], lvl)}"]
         if arg.get("meta") is not None:
-            parts.append(f"meta={expr_to_code(arg['meta'], lvl)}")
+            parts.append(f"meta={render(arg['meta'], lvl)}")
         if arg.get("format") is not None:
             parts.append(f"format={arg['format']!r}")
         if arg.get("on_error") is not None and arg.get("on_error") != "raise":
             parts.append(f"on_error={arg['on_error']!r}")
         return ".follow(" + ", ".join(parts) + ")"
     if name == "paginate":
-        parts = [f"items={expr_to_code(arg['items'], lvl)}", f"next={expr_to_code(arg['next'], lvl)}"]
+        parts = [f"items={render(arg['items'], lvl)}", f"next={render(arg['next'], lvl)}"]
         if arg.get("max_pages") is not None:
             parts.append(f"max_pages={arg['max_pages']!r}")
         if arg.get("max_items") is not None:
             parts.append(f"max_items={arg['max_items']!r}")
         if arg.get("meta") is not None:
-            parts.append(f"meta={expr_to_code(arg['meta'], lvl)}")
+            parts.append(f"meta={render(arg['meta'], lvl)}")
         if arg.get("unique_by") is not None:
-            parts.append(f"unique_by={expr_to_code(arg['unique_by'], lvl)}")
+            parts.append(f"unique_by={render(arg['unique_by'], lvl)}")
         if arg.get("keep") is not None and arg.get("keep") != "first":
             parts.append(f"keep={arg['keep']!r}")
         if arg.get("on_error") is not None and arg.get("on_error") != "raise":
@@ -252,6 +298,14 @@ def decompile(ir: dict, name: str = "schema") -> str:
         >>> "my_schema = " in code
         True
     """
-    if not name.isidentifier():
+    if not name.isidentifier() or keyword.iskeyword(name):
         raise ValueError(f"target variable name must be a valid Python identifier, got {name!r}")
-    return f"from oxide_parse import T\n\n{name} = {expr_to_code(ir)}\n"
+    shared = _Prefixes(name)
+    body = _render(ir, 0, shared)
+    shared.finish()
+    if shared.shared or any(len(line) > 88 for line in body.splitlines()):
+        body = _render(ir, 0, shared)
+    bindings = "\n".join(shared.bindings)
+    if bindings:
+        bindings += "\n\n"
+    return f"from oxide_parse import T\n\n{bindings}{name} = {body}\n"

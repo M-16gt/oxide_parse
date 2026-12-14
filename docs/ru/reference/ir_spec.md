@@ -79,6 +79,15 @@ IR — это промежуточное представление схемы �
 | `regex_all` | `pattern*: str`, `group?: uint` |
 | `if` | `cond*: Expr`, `then*: Expr`, `otherwise*: Expr` |
 | `parse_html` | `<Expr>` или `schema*: Expr`, `fragment?: str \| null` |
+| `visibility` | `mode?: "static" \| "browser" \| null` |
+| `visible` | `mode?: "static" \| "browser" \| null`, `include_unknown?: bool \| null` |
+| `js_call` | `name?: str \| null`, `arg?: uint \| null`, `strict?: bool \| null` |
+| `js_string` | `var?: str \| null`, `max_bytes?: posint \| null` |
+| `base64_decode` | `encoding?: str \| null`, `urlsafe?: bool \| null`, `padding?: "strict" \| "optional" \| null`, `max_bytes?: posint \| null`, `on_error?: "raise" \| "null" \| null` |
+| `parse_data_uri` | `encoding?: str \| null`, `verify_format?: bool \| null`, `max_bytes?: posint \| null` |
+| `url_decode` | `mode?: "url" \| "form" \| null`, `encoding?: str \| null`, `max_bytes?: posint \| null` |
+| `hex_decode` | `encoding?: str \| null`, `max_bytes?: posint \| null` |
+| `decode_jwt_unverified` | `max_bytes?: posint \| null` |
 | `follow` | `request*: Expr`, `meta?: Expr \| null`, `schema*: Expr`, `format?: "html" \| "json" \| "xml" \| null`, `on_error?: "raise" \| "null"` |
 | `paginate` | `items*: Expr`, `next*: Expr`, `meta?: Expr \| null`, `max_pages?: posint \| null`, `max_items?: posint \| null`, `unique_by?: Expr \| null`, `keep?: "first" \| "last"`, `on_error?: "raise" \| "stop" \| "null"` |
 

@@ -1472,6 +1472,303 @@ class Expr:
         """
         return self._then({"link_header": {"rel": rel}})
 
+    def visibility(self, mode: Literal["static", "browser"] = "static") -> "Expr":
+        """Assess element visibility under `"static"` CSS/HTML rules or precomputed `meta["visibility"]` (`"browser"`).
+
+        Returns `{state, in_dom, in_layout, interactive, source, reasons}` (and `in_viewport`, `viewport`,
+        `captured_at` in `"browser"` mode). Whenever external stylesheets, `@media`, or scripts make static
+        visibility indeterminate, `state` is `"unknown"`.
+
+        Args:
+            mode: `"static"` (default) or `"browser"` (reads precomputed DOM visibility snapshot from `meta`).
+
+        Returns:
+            New `Expr` yielding a visibility report dictionary (DOM engines only).
+
+        Examples:
+            >>> from oxide_parse import T, compile
+            >>> html = '<button style="display:none">Hidden</button>'
+            >>> compile(T.css("button").visibility()["state"], backend="lite").extract(html)
+            'hidden'
+        """
+        if mode not in ("static", "browser"):
+            raise ValueError('visibility(): mode must be "static" or "browser"')
+        spec: Dict[str, Any] = {}
+        if mode != "static":
+            spec["mode"] = mode
+        return self._then({"visibility": spec})
+
+    def visible(self, mode: Literal["static", "browser"] = "static", *, include_unknown: builtins.bool = False) -> "Expr":
+        """Filter matched elements to visible nodes using `"static"` CSS/HTML rules or `"browser"` snapshot metadata.
+
+        Args:
+            mode: `"static"` (default) or `"browser"`.
+            include_unknown: Keep elements whose visibility is `"unknown"` (default `False`, strict filtering).
+
+        Returns:
+            New `Expr` holding only visible elements (DOM engines only).
+
+        Examples:
+            >>> from oxide_parse import T, compile
+            >>> html = '<button>Shown</button><button style="display:none">Hidden</button>'
+            >>> compile(T.css("button").visible().map(T.text()), backend="lite").extract(html)
+            ['Shown']
+        """
+        if mode not in ("static", "browser"):
+            raise ValueError('visible(): mode must be "static" or "browser"')
+        spec: Dict[str, Any] = {}
+        if mode != "static":
+            spec["mode"] = mode
+        if include_unknown:
+            spec["include_unknown"] = True
+        return self._then({"visible": spec})
+
+    def js_call(
+        self,
+        name: Optional[str] = None,
+        *,
+        arg: Optional[builtins.int] = None,
+        strict: builtins.bool = False,
+    ) -> "Expr":
+        r"""Parse a static JS function call attribute (e.g. `onclick="openBook('BK-42')"`) without running JS.
+
+        Without `arg` (or chained `.arg(i)`), returns `{name, args, static, dynamic_args, reason}`.
+        With `arg` or `.arg(i)`, returns argument `i` directly (`None` when dynamic unless `strict=True`).
+
+        Args:
+            name: Optional function name filter when multiple statements exist.
+            arg: Optional zero-based positional argument index to extract directly.
+            strict: When `True`, fail with an execution error on dynamic or non-static expressions.
+
+        Returns:
+            New `Expr` returning call metadata dict or extracted argument value.
+
+        Examples:
+            >>> from oxide_parse import T, compile
+            >>> html = '<button onclick="showEdition(\'Vol. 1, part 2\')">Edition</button>'
+            >>> compile(T.css("button").attr("onclick").js_call().arg(0), backend="lite").extract(html)
+            'Vol. 1, part 2'
+        """
+        spec: Dict[str, Any] = {}
+        if name is not None:
+            spec["name"] = name
+        if arg is not None:
+            if int(arg) < 0:
+                raise ValueError("js_call(): arg must be >= 0")
+            spec["arg"] = int(arg)
+        if strict:
+            spec["strict"] = True
+        return self._then({"js_call": spec})
+
+    def arg(self, index: builtins.int, *, strict: Optional[builtins.bool] = None) -> "Expr":
+        r"""Select positional argument `index` from a preceding `.js_call()` call step (or `args[index]`).
+
+        Args:
+            index: Zero-based positional argument index.
+            strict: Optional override raising an execution error if the argument is dynamic or missing.
+
+        Returns:
+            New `Expr` extracting argument `index`.
+
+        Examples:
+            >>> from oxide_parse import T, compile
+            >>> html = '<button onclick="openBook( \'BK-43\' )">Open</button>'
+            >>> compile(T.css("button").attr("onclick").js_call().arg(0), backend="lite").extract(html)
+            'BK-43'
+        """
+        idx = int(index)
+        if idx < 0:
+            raise ValueError("arg(): index must be >= 0")
+        if isinstance(self._op, dict) and "js_call" in self._op and "arg" not in self._op["js_call"]:
+            jc = dict(self._op["js_call"])
+            jc["arg"] = idx
+            if strict is not None:
+                jc["strict"] = builtins.bool(strict)
+            return Expr(self._prev, {"js_call": jc})
+        return self._then({"key": "args"})._then({"at": idx})
+
+    def js_string(self, var: Optional[str] = None, *, max_bytes: Optional[builtins.int] = None) -> "Expr":
+        """Extract a static JavaScript string literal (`'...'`, `"..."`, or static `` `...` ``) without eval.
+
+        Args:
+            var: Optional assignment target (e.g. `"window.__HTML__"`). When omitted, decodes a bare literal.
+            max_bytes: Optional decoded byte limit (default 1 MiB, max 16 MiB).
+
+        Returns:
+            New `Expr` yielding the unescaped string value.
+
+        Examples:
+            >>> from oxide_parse import T, compile
+            >>> compile(T.css("script").text().js_string("window.__H__"), backend="lite").extract('<script>window.__H__ = "<b>ok</b>";</script>')
+            '<b>ok</b>'
+        """
+        spec: Dict[str, Any] = {}
+        if var is not None:
+            spec["var"] = var
+        if max_bytes is not None:
+            spec["max_bytes"] = int(max_bytes)
+        return self._then({"js_string": spec})
+
+    def base64_decode(
+        self,
+        *,
+        encoding: str = "utf-8",
+        urlsafe: builtins.bool = False,
+        padding: Optional[Literal["strict", "optional"]] = None,
+        max_bytes: Optional[builtins.int] = None,
+        on_error: Literal["raise", "null"] = "raise",
+    ) -> "Expr":
+        """Decode a Base64 or Base64URL string into text, ready to chain with `.parse_html()` or `.parse_json()`.
+
+        Args:
+            encoding: Target text encoding (`"utf-8"`, `"ascii"`, `"latin-1"`).
+            urlsafe: Accept URL-safe `-` / `_` alphabet instead of `+` / `/`.
+            padding: `"strict"` (default when `urlsafe=False`) or `"optional"` (default when `urlsafe=True`).
+            max_bytes: Maximum allowed decoded byte count (default 1 MiB, max 16 MiB).
+            on_error: `"raise"` (default) or `"null"` on malformed input.
+
+        Returns:
+            New `Expr` yielding decoded text.
+
+        Examples:
+            >>> from oxide_parse import T, compile
+            >>> html = '<div data-html="PGgyPkJvb2s8L2gyPg=="></div>'
+            >>> compile(T.css("div").attr("data-html").base64_decode().parse_html(T.css("h2").text())).extract(html)
+            'Book'
+        """
+        if padding is not None and padding not in ("strict", "optional"):
+            raise ValueError('base64_decode(): padding must be "strict" or "optional"')
+        if on_error not in ("raise", "null"):
+            raise ValueError('base64_decode(): on_error must be "raise" or "null"')
+        spec: Dict[str, Any] = {}
+        if encoding != "utf-8":
+            spec["encoding"] = encoding
+        if urlsafe:
+            spec["urlsafe"] = True
+        if padding is not None:
+            spec["padding"] = padding
+        if max_bytes is not None:
+            spec["max_bytes"] = int(max_bytes)
+        if on_error != "raise":
+            spec["on_error"] = on_error
+        return self._then({"base64_decode": spec})
+
+    def parse_data_uri(
+        self,
+        *,
+        encoding: Optional[str] = None,
+        verify_format: builtins.bool = False,
+        max_bytes: Optional[builtins.int] = None,
+    ) -> "Expr":
+        """Decompose a `data:` URI into `{mime, charset, base64, size, text, detected_format, valid_format, width, height}`.
+
+        Binary Base64 payloads do NOT decode `text` unless `encoding` is passed explicitly. Image dimensions and
+        `detected_format` come from actual magic bytes rather than the declared MIME label.
+
+        Args:
+            encoding: Optional explicit encoding used to decode `text`.
+            verify_format: When `True`, fail if an `image/*` payload's binary signature does not match its MIME type.
+            max_bytes: Maximum decoded byte budget (default 1 MiB, max 16 MiB).
+
+        Returns:
+            New `Expr` yielding the Data URI metadata dictionary.
+
+        Examples:
+            >>> from oxide_parse import T, compile
+            >>> compile(T["u"].parse_data_uri(encoding="utf-8")["text"], backend="json").extract({"u": "data:text/plain;base64,SGVsbG8="})
+            'Hello'
+        """
+        spec: Dict[str, Any] = {}
+        if encoding is not None:
+            spec["encoding"] = encoding
+        if verify_format:
+            spec["verify_format"] = True
+        if max_bytes is not None:
+            spec["max_bytes"] = int(max_bytes)
+        return self._then({"parse_data_uri": spec})
+
+    def url_decode(
+        self,
+        mode: Literal["url", "form"] = "url",
+        *,
+        encoding: str = "utf-8",
+        max_bytes: Optional[builtins.int] = None,
+    ) -> "Expr":
+        """Percent-decode a string using RFC 3986 (`"url"`, preserves `+`) or form rules (`"form"`, `+` -> space).
+
+        Args:
+            mode: `"url"` (default) or `"form"`.
+            encoding: Target text encoding (default `"utf-8"`).
+            max_bytes: Maximum decoded byte limit (default 1 MiB, max 16 MiB).
+
+        Returns:
+            New `Expr` yielding decoded text.
+
+        Examples:
+            >>> from oxide_parse import T, compile
+            >>> (compile(T["v"].url_decode("url"), backend="json").extract({"v": "A+B%20C"}), compile(T["v"].url_decode("form"), backend="json").extract({"v": "A+B%20C"}))
+            ('A+B C', 'A B C')
+        """
+        if mode not in ("url", "form"):
+            raise ValueError('url_decode(): mode must be "url" or "form"')
+        spec: Dict[str, Any] = {}
+        if mode != "url":
+            spec["mode"] = mode
+        if encoding != "utf-8":
+            spec["encoding"] = encoding
+        if max_bytes is not None:
+            spec["max_bytes"] = int(max_bytes)
+        return self._then({"url_decode": spec})
+
+    def hex_decode(
+        self,
+        *,
+        encoding: str = "utf-8",
+        max_bytes: Optional[builtins.int] = None,
+    ) -> "Expr":
+        """Decode an even-length hexadecimal string into text (rejects odd length and invalid hex digits).
+
+        Args:
+            encoding: Target text encoding (default `"utf-8"`).
+            max_bytes: Maximum decoded byte limit (default 1 MiB, max 16 MiB).
+
+        Returns:
+            New `Expr` yielding decoded text.
+
+        Examples:
+            >>> from oxide_parse import T, compile
+            >>> compile(T["h"].hex_decode(), backend="json").extract({"h": "4869"})
+            'Hi'
+        """
+        spec: Dict[str, Any] = {}
+        if encoding != "utf-8":
+            spec["encoding"] = encoding
+        if max_bytes is not None:
+            spec["max_bytes"] = int(max_bytes)
+        return self._then({"hex_decode": spec})
+
+    def decode_jwt_unverified(self, *, max_bytes: Optional[builtins.int] = None) -> "Expr":
+        """Decode a 3-segment JWS/JWT token into `{header, payload, verified: False, ...}` without verifying signature.
+
+        Intended strictly for explicit diagnostic inspection; `verified` is always `False`.
+
+        Args:
+            max_bytes: Maximum decoded segment size (default 1 MiB, max 16 MiB).
+
+        Returns:
+            New `Expr` yielding decoded header/payload dictionary with `verified: False`.
+
+        Examples:
+            >>> from oxide_parse import T, compile
+            >>> res = compile(T["t"].decode_jwt_unverified(), backend="json").extract({"t": "e30.eyJwYWdlIjoyfQ.c2ln"})
+            >>> res["payload"]["page"], res["verified"]
+            (2, False)
+        """
+        spec: Dict[str, Any] = {}
+        if max_bytes is not None:
+            spec["max_bytes"] = int(max_bytes)
+        return self._then({"decode_jwt_unverified": spec})
+
     # -- logic -------------------------------------------------------------
     def eq(self, other: Any) -> "Expr":
         """Compare equality against `other` (also exposed as `expr == other`; `int` and `float` compare numerically).

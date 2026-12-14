@@ -7,7 +7,8 @@
 - `compile(schema, backend="html", *, adaptive_store=None, adaptive_state=None) -> Plan` — компилирует схему (`dict`, `list`, `Expr` или литерал) в переиспользуемый `Plan`. `backend`: `"html"`, `"auto"`, `"stream"`, `"lite"`, `"scraper"`, `"json"`.
 - `extract(source, schema, backend="html", *, meta=None, fetch=None, repair=None, repair_batch=None) -> Any` — разовое извлечение (компилирует схему при каждом вызове; для повторного использования предпочтительнее `compile`).
 - `to_ir(schema) -> dict` — преобразует схему в JSON-совместимое IR.
-- `decompile(ir: dict, name: str = "schema") -> str` — преобразует IR обратно в исходный код Python DSL.
+- `decompile(ir: dict, name: str = "schema") -> str` — преобразует IR обратно в исходный код Python DSL. Повторяющиеся длинные выражения могут стать именованными переменными без изменения IR. В пределах документа DOM-план повторно использует последнюю строку `T.css(...).map(T.text()).join(...)` при совпадении узла, CSS-селектора и разделителя. Остальные операции выполняются отдельно.
+- Для соседних полей, элементов списка и ветвей coalesce DOM-планы также могут повторно использовать первое совпадение CSS и общие операции над строкой (текст или атрибут, strip, смена регистра, replace, regex). Кэш действует в пределах одного документа с привязкой к исходному узлу. Порядок выбора ветвей и независимые запросы сохраняются.
 - `if_(cond, then, otherwise=None) -> Expr` — условная ветка, вычисляемая в текущем контексте.
 - `coalesce(*alternatives) -> Expr` — первое не-`None` выражение из аргументов.
 - `follow(request, schema, meta=None, *, format=None, on_error="raise") -> Expr` — подзапрос к связанному документу (см. «Подзапросы и пагинация» ниже).
@@ -75,6 +76,11 @@
 - `T.parse_json()` — разбор строки JSON; ошибки прерывают извлечение с указанием пути поля.
 - `T.parse_html(schema, *, fragment=None)` — разбор HTML-фрагмента из строки (`iframe[srcdoc]`, HTML внутри JSON) с опциональным контекстом HTML5 (`"tr"`, `"select"`, `"svg"`, ...).
 - `T.js_json(var: str | None = None)` — извлечение JSON-объекта или массива из JS-присваиваний или строк `JSON.parse("...")`.
+- `T.js_call(name: str | None = None, *, arg: int | None = None, strict: bool = False)` / `.arg(index: int, *, strict: bool | None = None)` — статический разбор литеральных аргументов встроенного JS-вызова без `eval` и браузера.
+- `T.js_string(var: str | None = None, *, max_bytes: int | None = None)` — извлечение статических строковых литералов JS (отклоняет шаблонную интерполяцию `${...}`). При поиске присваивания пропускаются комментарии и строки. Перенос перед оператором продолжает выражение. Неоднозначный знак деления или регулярное выражение до присваивания вызывает ошибку.
+- `T.base64_decode(*, encoding: str = "utf-8", urlsafe: bool = False, padding: bool | None = None, max_bytes: int | None = None, on_error: str = "raise")` — декодирование Base64 / Base64URL в текст (комбинируется с `.parse_html()` / `.parse_json()`).
+- `T.parse_data_uri(*, encoding: str | None = None, verify_format: bool = False, max_bytes: int | None = None)` — разбор метаданных `data:` URI (RFC 2397) и бинарных размеров PNG/GIF/JPEG/WebP.
+- `T.url_decode(mode: str = "url", *, encoding: str = "utf-8", max_bytes: int | None = None)`, `T.hex_decode(*, encoding: str = "utf-8", max_bytes: int | None = None)`, `T.decode_jwt_unverified(*, max_bytes: int | None = None)` (`verified: False`, без криптографической проверки подписи).
 
 ### Гибридный HTML и примитивы плоской разметки
 
@@ -89,6 +95,8 @@
 - `T.kv(label: str, *, exact: bool = True)` — соседний элемент (`following-sibling::*[1]`) рядом с меткой в `th`/`dt`/`td`/`label`/`strong`/`b`/`span`/`div` (реализовано через XPath).
 - `T.label(labels: str | Sequence[str], *, relation: str = "next", exact: bool = True, exclude: Sequence[str] | None = None)` — поиск значения по синонимам метки и структурной связи в DOM (`"next"`, `"row"`, `"dd"`, `"for"`) с исключением зачёркнутых элементов и негативных меток (DOM-движки).
 - `T.repeated(*, min_items: int = 2, similarity: float = 0.6)` — автоматическое обнаружение медоида основной группы повторяющихся карточек без эталона (игнорируя header/nav/footer/рекламу).
+  > **Движки:** `lite` · `scraper` | **Откат в `auto`:** переключается на DOM
+- `T.visibility(mode: str = "static")` / `T.visible(mode: str = "static", *, include_unknown: bool = False)` — разделяет наличие узла в DOM и видимость элемента (`"static"` возвращает `"visible"`/`"hidden"`/`"unknown"` + `reason`; `"browser"` использует `meta["visibility"]` из `browser_visibility_script()`). Статический режим возвращает unknown при неразрешённых условных правилах CSS. Флаг interactive оценивает доступность для указателя с учётом наследования и переопределения pointer-events. Фокус клавиатуры и перекрытие другими элементами не проверяются.
   > **Движки:** `lite` · `scraper` | **Откат в `auto`:** переключается на DOM
 
 ### Коллекции, обработка null и логика
@@ -193,7 +201,9 @@
 - `template_fingerprint(html, *, url=None) -> dict` — структурная сигнатура шаблона и тип раскладки (`"desktop"` / `"mobile"`).
 - `compare_schemas(current_ir, candidate_ir, corpus, *, contract=None, backend="lite") -> dict` — выявляет регрессии на корпусе страниц.
 - `generate_schema(samples, *, generate_fn, validation_samples=(), query=None, contract=None, expected_fields=None, output="ir", max_attempts=3, candidates=1, backend="lite", min_field_coverage=0.95, min_complete_ratio=0.95) -> GenerationResult`
-- `SmartPlan(schema, *, backend="lite", contract=None, repair=None, repair_batch=None, validation_samples=(), protect_fingerprints=True, on_violation="null", dedup_fetch=False, adaptive_store=None)`
+- `SmartPlan(schema, *, backend="lite", contract=None, repair=None, repair_batch=None, validation_samples=(), protect_fingerprints=True, on_violation="null", dedup_fetch=False, adaptive_store=None, diagnostic_schema=None)` — `.diagnose(html, *, schema=None, meta=None) -> DiagnosticReport` и `.inspect(html, *, mode="normal"|"diagnose", ...) -> DiagnosticReport`.
+- `DiagnosticReport` — замороженный результат диагностической проверки (`classification`, `decision`, `data`, `diagnostic_data`, `contract_report`, `allow_training`, `errors`, `misses`).
+- `browser_visibility_script() -> str` — компактный JS-скрипт, возвращающий снимки видимости `getComputedStyle` для `T.visibility("browser")` / `T.visible("browser")`.
 - `TemplateMatchSpec(root_css=None, required_css=(), forbidden_css=(), min_roots=1, max_roots=1, active_css=None, task="default", url_pattern=None)` — правила структурного распознавания одного варианта шаблона.
 - `StructuredSourceSpec.json_ld_product(name="ld", *, sku_path="sku", price_path="offers.price", extra_fields=None, resolve_refs=True, task="default")` — спецификация структурированного источника (например, JSON-LD) с перекрёстной сверкой против DOM.
 - `TemplateVariant(name, schema_or_ir, match, *, contract=None, contract_version=1, adaptive_state=None)` / `derive_match_spec_from_ir(ir, *, task="default")`

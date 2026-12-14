@@ -308,6 +308,77 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rel: Option<String>,
     },
+    /// Assess element visibility (`static` CSS/HTML rules or precomputed `meta["visibility"]` browser snapshot).
+    Visibility {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
+    },
+    /// Filter matched nodes to visible ones under `mode` (`"static"` or `"browser"`).
+    Visible {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_unknown: Option<bool>,
+    },
+    /// Parse a static JS call handler string (`openBook('BK-42')`) into `{name, args, static, dynamic_args, reason}` or `args[arg]`.
+    JsCall {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        arg: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        strict: Option<bool>,
+    },
+    /// Extract a static JS string literal (directly or from `var = '...'`), without executing script.
+    JsString {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        var: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<usize>,
+    },
+    /// Decode Base64 / Base64URL text into a string with strict padding/encoding/size controls.
+    Base64Decode {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encoding: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        urlsafe: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        padding: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_error: Option<String>,
+    },
+    /// Decompose a `data:` URI into `{mime, charset, base64, size, text, detected_format, valid_format, width, height}`.
+    ParseDataUri {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encoding: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verify_format: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<usize>,
+    },
+    /// Percent-decode a URL segment (`"url"`) or `application/x-www-form-urlencoded` string (`"form"`).
+    UrlDecode {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encoding: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<usize>,
+    },
+    /// Decode an even-length hexadecimal string into text using the specified encoding.
+    HexDecode {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encoding: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<usize>,
+    },
+    /// Decode JWT/JWS Base64URL header & payload without verifying signature (`verified: false`).
+    DecodeJwtUnverified {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<usize>,
+    },
     // logic
     Eq(Box<Expr>),
     Ne(Box<Expr>),

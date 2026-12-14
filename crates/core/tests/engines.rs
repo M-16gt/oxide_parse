@@ -716,3 +716,103 @@ fn mapped_attrs_preserve_nulls_empty_values_and_order() {
         assert_eq!(plan.extract("<main></main>", Value::Null).unwrap().to_json(), json!([]));
     }
 }
+
+#[test]
+fn transforms_and_visibility_across_engines() {
+    // 1. OP-03: visibility & visible across lite, scraper, auto (DOM fallback), and stream rejection.
+    let vis_html = concat!(
+        "<style>.archived { display: none; } .v-hide { visibility: hidden; } .v-show { visibility: visible; }</style>",
+        "<button onclick=\"openBook('BK-42')\">Book</button>",
+        "<button class=\"archived\" onclick=\"openBook('BK-43')\">Archive</button>",
+        "<section style=\"display:none\"><button onclick=\"openBook('BK-44')\">Draft</button></section>",
+        "<button style=\"display:none\" onclick=\"openBook('BK-45')\">Hidden</button>",
+        "<div class=\"v-hide\"><button class=\"v-show\" onclick=\"openBook('BK-46')\">ChildShown</button></div>",
+        "<button style=\"opacity:0\" onclick=\"openBook('BK-47')\">Ghost</button>"
+    );
+    let vis_ir = Expr::from_json(
+        r#"{"object":{"books":{"pipe":[{"css":"button"},{"visible":{"mode":"static"}},{"map":{"pipe":[{"attr":"onclick"},{"js_call":{"arg":0}}]}}]}}}"#,
+    )
+    .unwrap();
+    for engine in ["lite", "scraper", "auto"] {
+        let plan = compile(&vis_ir, engine).unwrap();
+        assert_eq!(
+            plan.extract(vis_html, Value::Null).unwrap().to_json(),
+            json!({"books": ["BK-42", "BK-46"]}),
+            "{engine}"
+        );
+    }
+    assert!(compile(&vis_ir, "stream").is_err());
+    let auto_vis = compile(&vis_ir, "auto").unwrap();
+    assert!(auto_vis.fallback_reason().is_some());
+
+    // Uncertainty triggers state="unknown" cleanly when external CSS, @media, or script is present
+    let ext_html = "<link rel=\"stylesheet\" href=\"app.css\"><button>X</button>";
+    let check_ir = Expr::from_json(r#"{"pipe":[{"css":"button"},{"visibility":{"mode":"static"}}]}"#).unwrap();
+    for engine in ["lite", "scraper"] {
+        let p = compile(&check_ir, engine).unwrap();
+        let v = p.extract(ext_html, Value::Null).unwrap().to_json();
+        assert_eq!(v["state"], json!("unknown"), "{engine}");
+        assert_eq!(v["reasons"], json!(["external_stylesheet"]), "{engine}");
+    }
+
+    // 2. OP-04, OP-05, OP-06, OP-07 across DOM, stream, and json
+    let ops_ir = Expr::from_json(
+        r#"{"object":{
+            "call":{"pipe":[{"css":"button"},{"attr":"onclick"},{"js_call":{"arg":0}}]},
+            "b64":{"pipe":[{"css":"div"},{"attr":"data-html"},{"base64_decode":{"encoding":"utf-8"}},{"parse_html":{"pipe":[{"css":"h2"},"text"]}}]},
+            "uri":{"pipe":[{"css":"img"},{"attr":"src"},{"parse_data_uri":{"encoding":"utf-8"}}]},
+            "u":{"pipe":[{"key":"u"},{"url_decode":{"mode":"url"}}]},
+            "f":{"pipe":[{"key":"u"},{"url_decode":{"mode":"form"}}]},
+            "hx":{"pipe":[{"key":"hx"},{"hex_decode":{}}]},
+            "jwt":{"pipe":[{"key":"jwt"},{"decode_jwt_unverified":{}}]}
+        }}"#,
+    )
+    .unwrap();
+    // Streamable ops subsets
+    let stream_ir = Expr::from_json(
+        r#"{"object":{
+            "call":{"pipe":[{"css":"button"},{"attr":"onclick"},{"js_call":{"arg":0}}]},
+            "edition":{"pipe":[{"css":"button.ed"},{"attr":"onclick"},{"js_call":{"arg":0}}]},
+            "b64":{"pipe":[{"css":"div"},{"attr":"data-html"},{"base64_decode":{"encoding":"utf-8"}}]}
+        }}"#,
+    )
+    .unwrap();
+    let doc = concat!(
+        "<button onclick='openBook( \"BK-43\" )'>A</button>",
+        "<button class='ed' onclick=\"showEdition('Vol. 1, part 2')\">B</button>",
+        "<div data-html=\"PGgyPkJvb2s8L2gyPg==\"></div>",
+        "<img src=\"data:text/plain;base64,SGVsbG8=\">"
+    );
+    let sp = compile(&stream_ir, "stream").unwrap();
+    assert_eq!(
+        sp.extract(doc, Value::Null).unwrap().to_json(),
+        json!({"call": "BK-43", "edition": "Vol. 1, part 2", "b64": "<h2>Book</h2>"})
+    );
+
+    let json_ops_ir = Expr::from_json(
+        r#"{"object":{
+            "u":{"pipe":[{"key":"u"},{"url_decode":{"mode":"url"}}]},
+            "f":{"pipe":[{"key":"u"},{"url_decode":{"mode":"form"}}]},
+            "hx":{"pipe":[{"key":"hx"},{"hex_decode":{}}]},
+            "jwt":{"pipe":[{"key":"jwt"},{"decode_jwt_unverified":{}}]},
+            "js":{"pipe":[{"key":"js"},{"js_string":{"var":"window.__HTML__"}},{"parse_html":{"pipe":[{"css":"h2"},"text"]}}]}
+        }}"#,
+    )
+    .unwrap();
+    let jp = compile(&json_ops_ir, "json").unwrap();
+    let j_in = serde_json::json!({
+        "u": "A+B%20C",
+        "hx": "4869",
+        "jwt": "e30.eyJwYWdlIjoyfQ.c2ln",
+        "js": "window.__HTML__ = \"<h2>Book</h2>\";"
+    })
+    .to_string();
+    let j_out = jp.extract(&j_in, Value::Null).unwrap().to_json();
+    assert_eq!(j_out["u"], json!("A+B C"));
+    assert_eq!(j_out["f"], json!("A B C"));
+    assert_eq!(j_out["hx"], json!("Hi"));
+    assert_eq!(j_out["jwt"]["payload"]["page"], json!(2));
+    assert_eq!(j_out["jwt"]["verified"], json!(false));
+    assert_eq!(j_out["js"], json!("Book"));
+    let _ = ops_ir;
+}

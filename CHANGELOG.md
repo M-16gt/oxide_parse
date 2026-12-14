@@ -1,5 +1,11 @@
 # Changelog
 
+## 9.1.7
+
+- Extract structured values from HTML attributes with visibility filters, JavaScript call parsing and Base64 decoding.
+- Reuse common expressions and reduce copying in map, filter and Python result conversion.
+- Improve CSS reads in lite and update the English and Russian guides.
+
 ## 9.1.6
 
 - Route multiple HTML layouts with TemplateRouter and SchemaRegistry, reconcile DOM and JSON-LD, and validate candidate schemas on held-out examples.

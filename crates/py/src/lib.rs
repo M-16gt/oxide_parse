@@ -51,32 +51,49 @@ enum KeyCache<'a, 'py> {
 impl<'a, 'py> KeyCache<'a, 'py> {
     #[inline]
     fn new() -> Self {
-        KeyCache::Small(Vec::with_capacity(16))
+        KeyCache::Small(Vec::new())
     }
 
     #[inline]
-    fn get_or_intern(&mut self, py: Python<'py>, k: &'a str) -> Bound<'py, PyString> {
-        match self {
-            KeyCache::Small(v) => {
-                for (ek, ev) in v.iter() {
-                    if *ek == k {
-                        return ev.clone();
-                    }
-                }
-                let py_s = PyString::intern(py, k);
-                if v.len() < SMALL_KEYS_CAP {
-                    v.push((k, py_s.clone()));
-                } else {
-                    let mut m: std::collections::HashMap<&'a str, Bound<'py, PyString>> =
-                        v.drain(..).collect();
-                    m.insert(k, py_s.clone());
-                    *self = KeyCache::Map(m);
-                }
-                py_s
+    fn get_or_intern(&mut self, py: Python<'py>, k: &'a str, index: usize) -> &Bound<'py, PyString> {
+        if let Self::Small(v) = self {
+            if v.len() == SMALL_KEYS_CAP && !v.iter().any(|(name, _)| *name == k) {
+                *self = Self::Map(v.drain(..).collect());
             }
-            KeyCache::Map(m) => m.entry(k).or_insert_with(|| PyString::intern(py, k)).clone(),
+        }
+        match self {
+            Self::Small(v) => {
+                // Repeated records usually have the same key order. Always check the name.
+                let i = if v.get(index).is_some_and(|(name, _)| *name == k) {
+                    index
+                } else if let Some(i) = v.iter().position(|(name, _)| *name == k) {
+                    i
+                } else {
+                    v.push((k, PyString::intern(py, k)));
+                    v.len() - 1
+                };
+                &v[i].1
+            }
+            Self::Map(m) => m.entry(k).or_insert_with(|| PyString::intern(py, k)),
         }
     }
+}
+
+// Let PyList::new fill the final list directly and propagate conversion errors.
+struct ListElement<'py>(PyResult<Bound<'py, PyAny>>);
+
+impl<'py> IntoPyObject<'py> for ListElement<'py> {
+    type Target = PyAny;
+    type Output = Bound<'py, PyAny>;
+    type Error = PyErr;
+
+    fn into_pyobject(self, _py: Python<'py>) -> PyResult<Self::Output> {
+        self.0
+    }
+}
+
+fn to_py_list<'a, 'py>(py: Python<'py>, values: &'a [Value], keys: &mut KeyCache<'a, 'py>) -> PyResult<Bound<'py, PyList>> {
+    PyList::new(py, values.iter().map(|v| ListElement(to_py_cached(py, v, keys))))
 }
 
 fn to_py<'py>(py: Python<'py>, v: &Value) -> PyResult<Bound<'py, PyAny>> {
@@ -91,19 +108,12 @@ fn to_py_cached<'a, 'py>(py: Python<'py>, v: &'a Value, keys: &mut KeyCache<'a, 
         Value::Int(i) => i.into_pyobject(py)?.into_any(),
         Value::Float(f) => PyFloat::new(py, *f).into_any(),
         Value::Str(s) => PyString::new(py, s).into_any(),
-        Value::List(l) => {
-            let mut items = Vec::with_capacity(l.len());
-            for x in l {
-                items.push(to_py_cached(py, x, keys)?);
-            }
-            PyList::new(py, items)?.into_any()
-        }
+        Value::List(l) => to_py_list(py, l, keys)?.into_any(),
         Value::Map(m) => {
             let d = PyDict::new(py);
-            for (k, x) in m {
+            for (index, (k, x)) in m.iter().enumerate() {
                 let val = to_py_cached(py, x, keys)?;
-                let key = keys.get_or_intern(py, k.as_str());
-                d.set_item(&key, val)?;
+                d.set_item(keys.get_or_intern(py, k.as_str(), index), val)?;
             }
             d.into_any()
         }
@@ -271,22 +281,19 @@ impl PyPlan {
             },
             None => run(),
         });
-        let mut items = Vec::with_capacity(results.len());
-        let mut errors: Vec<(usize, String)> = Vec::new();
+        let mut errors = Vec::new();
         let mut keys = KeyCache::new();
-        for (i, r) in results.iter().enumerate() {
-            match r {
-                Ok(v) => items.push(to_py_cached(py, v, &mut keys)?),
+        let items = PyList::new(py, results.iter().enumerate().map(|(i, r)| {
+            ListElement(match r {
+                Ok(v) => to_py_cached(py, v, &mut keys),
+                Err(e) if !collect_errors => Err(err(e.clone())),
                 Err(e) => {
-                    if !collect_errors {
-                        return Err(err(e.clone()));
-                    }
                     errors.push((i, e.to_string()));
-                    items.push(py.None().into_bound(py));
+                    Ok(py.None().into_bound(py))
                 }
-            }
-        }
-        Ok((PyList::new(py, items)?, errors))
+            })
+        }))?;
+        Ok((items, errors))
     }
 
     /// Extract many documents in parallel (rayon), GIL released.
@@ -297,12 +304,7 @@ impl PyPlan {
         let results = py
             .allow_threads(|| slices.par_iter().map(|s| engine.extract(s.as_ref(), Value::Null)).collect::<Result<Vec<_>, Error>>())
             .map_err(err)?;
-        let mut items = Vec::with_capacity(results.len());
-        let mut keys = KeyCache::new();
-        for v in &results {
-            items.push(to_py_cached(py, v, &mut keys)?);
-        }
-        PyList::new(py, items)
+        to_py_list(py, &results, &mut KeyCache::new())
     }
 }
 

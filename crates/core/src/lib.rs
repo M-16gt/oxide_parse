@@ -33,6 +33,8 @@ mod exec;
 mod jsjson;
 mod plan;
 mod structured;
+mod transforms;
+mod visibility;
 
 #[cfg(feature = "engine-lite")]
 pub mod markup;

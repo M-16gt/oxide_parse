@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Literal, 
 from urllib.parse import urlsplit
 
 from .migrate import _is_populated_value, _validate_ir_for_crawl4ai
-from .plan import Detailed, Plan, _FetchReplay, compile as _compile_plan, validate_ir
+from .plan import Detailed, OxideParseError, Plan, _FetchReplay, compile as _compile_plan, validate_ir
 
 if TYPE_CHECKING:
     from .routing import (
@@ -52,8 +52,10 @@ __all__ = [
     "DataContract",
     "ContractReport",
     "ContractViolationError",
+    "DiagnosticReport",
     "evaluate_contract",
     "PageClassification",
+    "browser_visibility_script",
     "classify_document",
     "template_fingerprint",
     "compare_schemas",
@@ -642,10 +644,22 @@ def classify_document(html: str, *, expected_template: Optional[str] = None) -> 
     )
     layout_kind: Literal["desktop", "mobile"] = "mobile" if is_mobile else "desktop"
 
-    # 1. Challenge / bot-block stub
+    has_catalog_density = low.count("<article") >= 2 or "application/ld+json" in low or 'itemprop="price"' in low
+
+    # 1. Challenge / bot-block stub (requires short gate text + no catalog density so articles about CAPTCHA stay content)
+    challenge_markers = (
+        "enable javascript",
+        "checking your browser",
+        "проверка браузера",
+        "включите javascript",
+        "подтвердите, что вы человек",
+        "cf-browser-verification",
+        "g-recaptcha",
+    )
     if (
-        ("enable javascript" in vis_low or "checking your browser" in vis_low or "cf-browser-verification" in low or "g-recaptcha" in low)
-        and len(vis) < 400
+        (any(m in vis_low for m in challenge_markers[:5]) or "cf-browser-verification" in low or "g-recaptcha" in low)
+        and len(vis) < 350
+        and not has_catalog_density
     ):
         signals.append("bot_challenge_marker")
         return PageClassification("challenge_stub", False, False, layout_kind, "Bot challenge or JS gate detected", tuple(signals))
@@ -653,15 +667,14 @@ def classify_document(html: str, *, expected_template: Optional[str] = None) -> 
     # 2. Auth wall / login page
     has_pw = bool(re.search(r'<input[^>]+type=["\']?password', low))
     has_login_words = any(tok in vis_low for tok in ("sign in", "log in", "войти", "авторизац", "enter password"))
-    has_catalog_density = low.count("<article") >= 2 or "application/ld+json" in low or 'itemprop="price"' in low
     if has_pw or (has_login_words and len(vis) < 350 and not has_catalog_density):
         signals.append("auth_form" if has_pw else "login_prompt")
         return PageClassification("auth_wall", False, False, layout_kind, "Login or authentication wall detected", tuple(signals))
 
-    # 3. Incomplete SPA shell
+    # 3. Incomplete SPA shell / loading container
     has_spa_mount = bool(re.search(r'<div[^>]+id=["\']?(?:root|app|__next)["\']?[^>]*>\s*</div>', low))
     has_loading_msg = any(tok in vis_low for tok in ("loading", "загрузка", "please wait"))
-    if (has_spa_mount and len(vis) < 160) or (has_loading_msg and len(vis) < 120 and not has_catalog_density):
+    if (has_spa_mount and len(vis) < 160) or (has_loading_msg and len(vis) < 160 and not has_catalog_density):
         signals.append("spa_empty_mount" if has_spa_mount else "loading_stub")
         return PageClassification("incomplete_shell", False, False, layout_kind, "Incomplete client shell or loading stub", tuple(signals))
 
@@ -997,6 +1010,140 @@ def generate_schema(
     )
 
 
+@dataclass(frozen=True)
+class DiagnosticReport:
+    """Result of isolated inspection/diagnostics distinguishing blocked, empty, violation, and error states.
+
+    Examples:
+        >>> from oxide_parse import T
+        >>> from oxide_parse.resilience import SmartPlan
+        >>> rep = SmartPlan({"p": T.css("#x").text()}).diagnose('<div id="__next"></div>Loading...')
+        >>> rep.classification.kind, rep.decision, rep.allow_training
+        ('incomplete_shell', 'diagnostic', False)
+    """
+
+    classification: PageClassification
+    decision: Literal["extract", "diagnostic", "blocked", "empty", "violation", "error"]
+    data: Any
+    diagnostic_data: Optional[Dict[str, Any]] = None
+    errors: Tuple[Dict[str, Any], ...] = ()
+    misses: Tuple[Dict[str, Any], ...] = ()
+    contract_report: Optional[ContractReport] = None
+    allow_training: bool = False
+
+
+def browser_visibility_script() -> str:
+    """Return a zero-dependency JavaScript snippet collecting browser DOM visibility metadata for `meta['visibility']`.
+
+    Evaluates `getComputedStyle` and `getBoundingClientRect` for every element inside `document.documentElement`
+    and keys results by canonical `tag[nth]/...` DOM paths (as well as `#id` and `data-oxide-vid`).
+
+    Examples:
+        >>> from oxide_parse.resilience import browser_visibility_script
+        >>> "getComputedStyle" in browser_visibility_script()
+        True
+    """
+    return r"""(() => {
+  const nodes = {};
+  const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+  const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+  function pathOf(el) {
+    const parts = [];
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      const tag = cur.tagName.toLowerCase();
+      let idx = 0;
+      let sib = cur.previousElementSibling;
+      while (sib) {
+        if (sib.tagName.toLowerCase() === tag) idx++;
+        sib = sib.previousElementSibling;
+      }
+      parts.push(tag + "[" + idx + "]");
+      cur = cur.parentElement;
+    }
+    return parts.reverse().join("/");
+  }
+  const all = document.documentElement ? [document.documentElement, ...document.documentElement.querySelectorAll("*")] : [];
+  for (const el of all) {
+    const st = window.getComputedStyle(el);
+    const rect = el.getBoundingClientRect();
+    const reasons = [];
+    if (st.display === "none") reasons.push("display_none");
+    if (st.visibility === "hidden") reasons.push("visibility_hidden");
+    if (st.visibility === "collapse") reasons.push("visibility_collapse");
+    const op = parseFloat(st.opacity || "1");
+    if (!Number.isNaN(op) && op <= 0) reasons.push("opacity_zero");
+    const inLayout = st.display !== "none" && st.visibility !== "collapse" && (rect.width > 0 || rect.height > 0);
+    const visible = st.display !== "none" && st.visibility === "visible" && (Number.isNaN(op) || op > 0) && (rect.width > 0 || rect.height > 0);
+    const inViewport = visible && rect.bottom > 0 && rect.right > 0 && rect.top < vh && rect.left < vw;
+    const rec = {
+      state: visible ? "visible" : "hidden",
+      in_layout: inLayout,
+      interactive: visible && !el.disabled && st.pointerEvents !== "none",
+      in_viewport: inViewport,
+      reasons: reasons
+    };
+    nodes[pathOf(el)] = rec;
+    if (el.id) nodes["#" + el.id] = rec;
+    const vid = el.getAttribute("data-oxide-vid");
+    if (vid) nodes[vid] = rec;
+  }
+  return {
+    viewport: { width: vw, height: vh, dpr: window.devicePixelRatio || 1 },
+    captured_at: new Date().toISOString(),
+    nodes: nodes
+  };
+})()"""
+
+
+def _native_error_entry(exc: OxideParseError) -> Dict[str, str]:
+    """Unpack the display format of core::Error used by the PyO3 exception."""
+    message = str(exc)
+    path = "$"
+    kind = "extraction_error"
+    match = re.match(r"^(compile|extraction) error at `(\$.*?)`: ", message, re.DOTALL)
+    if match:
+        phase, path = match.groups()
+        message = message[match.end():]
+        if phase == "compile":
+            kind = "compile_error"
+    op = message.partition(":")[0]
+    if op in {"base64_decode", "hex_decode", "url_decode", "decode_jwt_unverified", "parse_data_uri"}:
+        kind = "decode_error"
+    elif op in {"js_string", "js_call", "js_json", "parse_json"}:
+        kind = "invalid_format"
+    elif message.startswith("schema cannot be streamed:") or re.match(
+        r"^(?:IR error: )?engine `[^`]+` is not compiled into this build", message
+    ):
+        kind = "unsupported_engine"
+    elif message.startswith("document error:"):
+        kind = "document_error"
+    elif message.startswith("session error:"):
+        kind = "session_error"
+    return {"path": path, "kind": kind, "message": message}
+
+
+def _contract_error_entries(crep: ContractReport, contract: DataContract) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    seen = set()
+    for iss in crep.field_issues:
+        idx = int(iss.get("index", 0) or 0)
+        fld = str(iss.get("field", ""))
+        why = str(iss.get("reason", "contract validation error"))
+        if fld == "__constraint__":
+            path = "$" if contract.kind == "object" and idx == 0 else f"$[{idx}]"
+            kind = "invalid_constraint"
+        else:
+            path = f"$.{fld}" if contract.kind == "object" and idx == 0 else f"$[{idx}].{fld}"
+            kind = "missing_required" if "missing" in why else "invalid_format"
+        sig = (path, kind, why)
+        if sig in seen:
+            continue
+        seen.add(sig)
+        out.append({"path": path, "kind": kind, "message": f"{fld}: {why}" if fld != "__constraint__" else why})
+    return out
+
+
 class SmartPlan:
     """High-level wrapper pairing an `oxide_parse.Plan` with a `DataContract`, page classifier, and isolated repair.
 
@@ -1017,6 +1164,7 @@ class SmartPlan:
         repair: Optional[Callable[[Dict[str, Any]], Optional[Dict[str, str]]]] = None,
         repair_batch: Optional[Callable[[Dict[str, Any]], Optional[Dict[str, str]]]] = None,
         validation_samples: Sequence[str] = (),
+        diagnostic_schema: Any = None,
         protect_fingerprints: bool = True,
         on_violation: Literal["null", "raise", "keep"] = "null",
         dedup_fetch: bool = False,
@@ -1031,6 +1179,7 @@ class SmartPlan:
         self.repair = repair
         self.repair_batch = repair_batch
         self.validation_samples = tuple(validation_samples)
+        self.diagnostic_schema = diagnostic_schema
         self.protect_fingerprints = protect_fingerprints
         self.on_violation = on_violation
         self.dedup_fetch = dedup_fetch
@@ -1084,7 +1233,7 @@ class SmartPlan:
             pcls = classify_document(source)
             if not pcls.is_valid_sample:
                 msg = f"blocked {pcls.kind}: {pcls.reason}"
-                err = [{"path": "$", "message": msg}]
+                err = [{"path": "$", "kind": "blocked", "message": msg}]
                 bad_det = Detailed(None, err, [], {})
                 if self.on_violation == "raise":
                     raise ContractViolationError(msg, detailed=bad_det)
@@ -1131,7 +1280,8 @@ class SmartPlan:
                 msg = f"contract violation: {'; '.join(crep.reasons)}"
                 errs = list(det.errors)
                 if not any("contract violation:" in str(e.get("message", "")) for e in errs):
-                    errs.append({"path": "$", "message": msg})
+                    errs.append({"path": "$", "kind": "violation", "message": msg})
+                errs.extend(_contract_error_entries(crep, self.contract))
                 out_data = det.data if self.on_violation == "keep" else None
                 bad_det = Detailed(out_data, errs, list(det.misses), dict(det.repairs))
                 if self.on_violation == "raise":
@@ -1148,9 +1298,11 @@ class SmartPlan:
 
         if self.contract is not None:
             already_rejected = any("repair rejected:" in str(e.get("message", "")) for e in det.errors)
-            if already_rejected and self.on_violation == "null":
-                return Detailed(None, list(det.errors), list(det.misses), dict(det.repairs))
             crep = evaluate_contract(self.contract, det)
+            if already_rejected and self.on_violation == "null":
+                errs = list(det.errors)
+                errs.extend(_contract_error_entries(crep, self.contract))
+                return Detailed(None, errs, list(det.misses), dict(det.repairs))
             if not crep.passed:
                 msg = f"contract violation: {'; '.join(crep.reasons)}"
                 errs = list(det.errors)
@@ -1158,13 +1310,139 @@ class SmartPlan:
                     "repair rejected:" in str(e.get("message", "")) or "contract violation:" in str(e.get("message", ""))
                     for e in errs
                 ):
-                    errs.append({"path": "$", "message": msg})
+                    errs.append({"path": "$", "kind": "violation", "message": msg})
+                errs.extend(_contract_error_entries(crep, self.contract))
                 out_data = det.data if self.on_violation == "keep" else None
                 bad_det = Detailed(out_data, errs, list(det.misses), dict(det.repairs))
                 if self.on_violation == "raise":
                     raise ContractViolationError("; ".join(crep.reasons), report=crep, detailed=bad_det)
                 return bad_det
         return det
+
+    def diagnose(
+        self,
+        source: str,
+        *,
+        schema: Any = None,
+        meta: Optional[dict] = None,
+    ) -> DiagnosticReport:
+        """Read metadata or status fields from any page (including service/blocked pages) without training or IO.
+
+        Executes `schema` (or `self.diagnostic_schema`, or a default `{title, heading, lang, message}` schema) on a
+        fresh isolated in-memory `Plan` with `fetch=None`, zero adaptive mutations, and `allow_training=False`.
+
+        Examples:
+            >>> from oxide_parse import T
+            >>> from oxide_parse.resilience import SmartPlan
+            >>> sp = SmartPlan({"price": T.css(".p").text().float()})
+            >>> rep = sp.diagnose('<html lang="ru"><title>Wait</title><body><div id="__next"></div>Loading...</body></html>')
+            >>> rep.classification.kind, rep.diagnostic_data["lang"], rep.allow_training
+            ('incomplete_shell', 'ru', False)
+        """
+        from .expr import T as _T, to_ir as _to_ir
+        from .routing import _contains_network_ops, _looks_like_ir
+
+        pcls = classify_document(source)
+        target_schema = schema if schema is not None else self.diagnostic_schema
+        if target_schema is None:
+            target_schema = {
+                "title": _T.css("title").text(),
+                "heading": _T.css("h1").text(),
+                "lang": _T.css("html").attr("lang"),
+                "message": _T.coalesce(_T.css("#content p, main p, body p").text(), _T.css("#content, main").text()),
+            }
+        diag_ir = dict(target_schema) if _looks_like_ir(target_schema) else _to_ir(target_schema)
+        if _contains_network_ops(diag_ir):
+            raise ValueError("SmartPlan.diagnose(): diagnostic schema cannot contain `follow` or `paginate`")
+        diag_backend = "lite" if self.plan._backend in ("stream", "json", "xml") else self.plan._backend
+        iso = Plan(
+            diag_ir,
+            backend=diag_backend,
+            adaptive_store=None,
+            adaptive_state=None,
+            engine_strict=False,
+            _ir=True,
+        )
+        det = iso.extract_detailed(source, meta=meta, fetch=None)
+        diag_dict = det.data if isinstance(det.data, dict) else {"value": det.data}
+        return DiagnosticReport(
+            classification=pcls,
+            decision="diagnostic",
+            data=det.data,
+            diagnostic_data=diag_dict,
+            errors=tuple(det.errors),
+            misses=tuple(det.misses),
+            contract_report=None,
+            allow_training=False,
+        )
+
+    def inspect(
+        self,
+        source: str,
+        *,
+        meta: Optional[dict] = None,
+        fetch: Optional[Callable[..., Any]] = None,
+        mode: Literal["normal", "diagnose"] = "normal",
+    ) -> DiagnosticReport:
+        """Inspect `source` and return a structured `DiagnosticReport` explaining classification, data, and errors.
+
+        Examples:
+            >>> from oxide_parse import T
+            >>> from oxide_parse.resilience import DataContract, FieldSpec, SmartPlan
+            >>> sp = SmartPlan({"label": T.css("#content p").text()}, contract=DataContract(kind="object", fields={"label": FieldSpec(type="string", required=True)}))
+            >>> rep = sp.inspect('<div id="content"><span>No text</span></div>')
+            >>> rep.decision, rep.errors[-1]["path"], rep.errors[-1]["kind"]
+            ('violation', '$.label', 'missing_required')
+        """
+        pcls = classify_document(source)
+        try:
+            if mode == "diagnose":
+                return self.diagnose(source, meta=meta)
+            det = self.extract_detailed(source, meta=meta, fetch=fetch)
+        except ContractViolationError as exc:
+            errs = tuple(exc.detailed.errors) if exc.detailed is not None else ({"path": "$", "kind": "violation", "message": str(exc)},)
+            return DiagnosticReport(
+                classification=pcls,
+                decision="violation",
+                data=exc.detailed.data if exc.detailed is not None else None,
+                diagnostic_data=None,
+                errors=errs,
+                misses=tuple(exc.detailed.misses) if exc.detailed is not None else (),
+                contract_report=exc.report,
+                allow_training=False,
+            )
+        except OxideParseError as exc:
+            return DiagnosticReport(
+                classification=pcls,
+                decision="error",
+                data=None,
+                diagnostic_data=None,
+                errors=(_native_error_entry(exc),),
+                misses=(),
+                contract_report=None,
+                allow_training=False,
+            )
+
+        crep = evaluate_contract(self.contract, det) if (self.contract is not None and pcls.is_valid_sample and pcls.kind != "empty_results") else None
+        if not pcls.is_valid_sample:
+            decision: Literal["extract", "diagnostic", "blocked", "empty", "violation", "error"] = "blocked"
+        elif pcls.kind == "empty_results":
+            decision = "empty"
+        elif det.errors or (crep is not None and not crep.passed):
+            decision = "violation"
+        else:
+            decision = "extract"
+        allow_train = decision == "extract" and pcls.is_valid_sample and pcls.allow_fingerprint_update
+        return DiagnosticReport(
+            classification=pcls,
+            decision=decision,
+            data=det.data,
+            diagnostic_data=None,
+            errors=tuple(det.errors),
+            misses=tuple(det.misses),
+            contract_report=crep,
+            allow_training=allow_train,
+        )
 
     def extract(self, source: str, *, meta: Optional[dict] = None, fetch: Optional[Callable[..., Any]] = None) -> Any:
         """Extract data from `source`, returning the extracted payload directly.

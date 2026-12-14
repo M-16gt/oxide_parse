@@ -1373,6 +1373,8 @@ impl<S: Send + Sync> Plan<S> {
                 misses: Vec::new(),
                 prefetch: None,
                 json_cache: None,
+                shared_reads: Vec::new(),
+                joined_text: None,
                 json_nodes: HashMap::new(),
                 js_nodes: HashMap::new(),
                 base_href: None,
@@ -1386,6 +1388,7 @@ impl<S: Send + Sync> Plan<S> {
                 escalated_dirty: HashSet::new(),
                 verified_keys: HashSet::new(),
                 reverify_needed: false,
+                style_ctx: None,
             };
             let start = Val::Node(dom.root());
             let v = match which {
@@ -1473,6 +1476,8 @@ impl<S: Send + Sync> Plan<S> {
             misses: Vec::new(),
             prefetch: None,
             json_cache: json_cache.take(),
+            shared_reads: Vec::new(),
+            joined_text: None,
             json_nodes: HashMap::new(),
             js_nodes: HashMap::new(),
             // a stream run has seen the document's `<base>` while it went by
@@ -1487,6 +1492,7 @@ impl<S: Send + Sync> Plan<S> {
             escalated_dirty: HashSet::new(),
             verified_keys: HashSet::new(),
             reverify_needed: false,
+            style_ctx: None,
         };
         let ctx: Val<Nd<D>> = Val::V(Value::Null);
         let res = ev.run_ops(ops, Val::V(v), &ctx, idx);
@@ -1517,6 +1523,12 @@ enum Val<N> {
     Node(N),
     Nodes(Vec<N>),
     V(Value),
+}
+
+// Keep the original compact buffers until an individual element is evaluated.
+enum Items<N> {
+    Nodes(Vec<N>),
+    Values(Vec<Value>),
 }
 
 impl<N: Clone> Clone for Val<N> {
@@ -1757,6 +1769,10 @@ struct Eval<'a, D: Dom> {
     prefetch: Option<Prefetch<D::Node>>,
     /// the last large JSON text parsed by `parse_json` / `json_path` and its parsed form
     json_cache: Option<(String, Rc<serde_json::Value>)>,
+    // Direct-mapped cache scoped to this document. A collision only evicts a value.
+    shared_reads: Vec<Option<(usize, usize, Val<D::Node>)>>,
+    // A single document-local entry. Never retain a string per card.
+    joined_text: Option<((usize, usize, &'a str), String)>,
     /// parsed JSON per `node_key` (an `Eval` lives for one document, so keys never clash): a second field reading the
     /// same `<script id="__NEXT_DATA__">` neither copies its text nor hashes it
     json_nodes: HashMap<usize, Rc<serde_json::Value>>,
@@ -1785,6 +1801,8 @@ struct Eval<'a, D: Dom> {
     verified_keys: HashSet<String>,
     /// Set when a sampled key detected degradation after an earlier card in the same doc was skipped.
     reverify_needed: bool,
+    /// Per-document static stylesheet/script signals built lazily on first `visibility`/`visible`.
+    style_ctx: Option<crate::visibility::StaticStyleContext<D::Sel>>,
 }
 
 /// Results of the leading selectors of a record's fields, found by one `Dom::select_multi` walk.
@@ -1962,6 +1980,12 @@ fn json_kind(j: &serde_json::Value) -> &'static str {
     }
 }
 
+fn regex_value(re: &regex::Regex, group: usize, text: &str) -> Value {
+    re.captures(text)
+        .and_then(|c| c.get(group))
+        .map_or(Value::Null, |m| Value::Str(m.as_str().to_owned()))
+}
+
 fn expr_uses_ctx(e: &CExpr) -> bool {
     match e {
         CExpr::Lit(_) => false,
@@ -2052,17 +2076,9 @@ impl<'a, D: Dom> Eval<'a, D> {
                 // Most pipelines never filter price text. Do not seed a new
                 // HashMap per field, but still isolate nested pipelines on errors.
                 let saved_skips = self.node_text_skips.take();
-                let mut cur = ctx.clone();
-                let mut start = 0usize;
-                if let Some(first) = ops.first() {
-                    if let Some(v) = self.prefetched(first, ctx) {
-                        cur = v;
-                        start = 1;
-                    }
-                }
-                let pipe_res = self.run_ops(&ops[start..], cur, ctx, idx);
+                let pipe_res = self.eval_pipe(ops, ctx, idx);
                 self.node_text_skips = saved_skips;
-                cur = pipe_res?;
+                let cur = pipe_res?;
                 if self.is_missing(&cur) {
                     // the pipeline produced nothing: do not let it teach the adaptive store anything
                     self.pending.truncate(mark);
@@ -2409,16 +2425,72 @@ impl<'a, D: Dom> Eval<'a, D> {
     }
 
     /// Items a collection-like value iterates over. A single node iterates its children.
-    fn items(&self, op: &str, v: Val<Nd<D>>) -> Result<Option<Vec<Val<Nd<D>>>>> {
+    fn items(&self, op: &str, v: Val<Nd<D>>) -> Result<Option<Items<Nd<D>>>> {
         match v {
-            Val::Nodes(ns) => Ok(Some(ns.into_iter().map(Val::Node).collect())),
+            Val::Nodes(ns) => Ok(Some(Items::Nodes(ns))),
             Val::Node(n) if self.dom.node_is_null(&n) => Ok(None),
-            Val::Node(n) => Ok(Some(
-                self.children_of(&n).into_iter().map(Val::Node).collect(),
-            )),
-            Val::V(Value::List(l)) => Ok(Some(l.into_iter().map(|x| Val::V(x)).collect())),
+            Val::Node(n) => Ok(Some(Items::Nodes(self.children_of(&n)))),
+            Val::V(Value::List(l)) => Ok(Some(Items::Values(l))),
             Val::V(Value::Null) => Ok(None),
             other => self.err(op, format!("expected a collection, got {}", kind(&other))),
+        }
+    }
+
+    fn filter_items(&mut self, pred: &'a CExpr, items: Items<Nd<D>>) -> Result<Val<Nd<D>>> {
+        let dom = self.dom;
+        let mut keep = |i, item: &Val<Nd<D>>| -> Result<bool> {
+            self.path.push(PathSeg::Idx(i));
+            let r = self.eval(pred, item, Some(i))?;
+            self.path.pop();
+            Ok(self.is_truthy(&r))
+        };
+        match items {
+            Items::Nodes(mut nodes) => {
+                // Only borrow inputs for comparisons with a literal RHS.
+                if let CExpr::Pipe(ops) = pred {
+                    match ops.as_slice() {
+                        [COp::Attr(name), cmp @ (COp::Eq(CExpr::Lit(Value::Str(expected))) |
+                                                COp::Ne(CExpr::Lit(Value::Str(expected))))] => {
+                            let eq = matches!(cmp, COp::Eq(_));
+                            nodes.retain(|node| {
+                                let same = !dom.node_is_null(node)
+                                    && dom.with_attr(node, name, |s| s == Some(expected.as_str()));
+                                same == eq
+                            });
+                            return Ok(Val::Nodes(nodes));
+                        }
+                        [COp::HasAttr(name)] => {
+                            nodes.retain(|node| !dom.node_is_null(node)
+                                && dom.with_attr(node, name, |s| s.is_some()));
+                            return Ok(Val::Nodes(nodes));
+                        }
+                        _ => {}
+                    }
+                }
+                let mut write = 0;
+                for read in 0..nodes.len() {
+                    if keep(read, &Val::Node(nodes[read].clone()))? {
+                        nodes.swap(write, read);
+                        write += 1;
+                    }
+                }
+                nodes.truncate(write);
+                Ok(Val::Nodes(nodes))
+            }
+            Items::Values(mut values) => {
+                let mut write = 0;
+                for read in 0..values.len() {
+                    let item = Val::V(std::mem::replace(&mut values[read], Value::Null));
+                    if keep(read, &item)? {
+                        if let Val::V(v) = item {
+                            values[write] = v;
+                            write += 1;
+                        }
+                    }
+                }
+                values.truncate(write);
+                Ok(Val::V(Value::List(values)))
+            }
         }
     }
 
@@ -2465,7 +2537,7 @@ impl<'a, D: Dom> Eval<'a, D> {
                 if let CExpr::Pipe(ops) = e {
                     let (i, all) = match ops.first() {
                         Some(COp::Select(i)) => (*i, true),
-                        Some(COp::SelectFirst(i)) | Some(COp::SelectExists(i)) => (*i, false),
+                        Some(COp::SelectFirst(i, _)) | Some(COp::SelectExists(i)) => (*i, false),
                         _ => continue,
                     };
                     match heads.iter_mut().find(|h| h.0 == i) {
@@ -2479,6 +2551,90 @@ impl<'a, D: Dom> Eval<'a, D> {
     }
 
     /// The result of a pipeline's first operation if it was already computed by the fused walk (`map_items`) for this very node.
+    fn join_nodes<'n>(&self, nodes: impl Iterator<Item = &'n Nd<D>>, sep: &str) -> String
+    where
+        Nd<D>: 'n,
+    {
+        let mut text = String::new();
+        for (i, node) in nodes.enumerate() {
+            if i > 0 {
+                text.push_str(sep);
+            }
+            self.dom.with_text(node, |part| text.push_str(part));
+        }
+        text
+    }
+
+    fn eval_pipe(&mut self, ops: &'a [COp], ctx: &Val<Nd<D>>, idx: Option<usize>) -> Result<Val<Nd<D>>> {
+        const SLOTS: usize = 16;
+        if let (Val::Node(root), Some(COp::SelectFirst(_, Some((id, len))))) = (ctx, ops.first()) {
+            if !self.dom.node_is_null(root) {
+                let key = self.dom.node_key(root);
+                let slot = *id % SLOTS;
+                let (prefix, tail) = ops.split_at(*len);
+                if let Some(Some((prev, node, value))) = self.shared_reads.get(slot) {
+                    if *prev == *id && *node == key {
+                        if let (Val::V(Value::Str(text)), [COp::Regex(re, group), rest @ ..]) = (value, tail) {
+                            let v = regex_value(re, *group, text);
+                            return self.run_ops(rest, Val::V(v), ctx, idx);
+                        }
+                        return self.run_ops(tail, value.clone(), ctx, idx);
+                    }
+                }
+                let (initial, start) = self.pipe_start(prefix, ctx);
+                let v = self.run_ops(&prefix[start..], initial, ctx, idx)?;
+                // Bound retained string data to 16 * 64 KiB regardless of schema size.
+                if !matches!(&v, Val::V(Value::Str(s)) if s.len() > 64 * 1024) {
+                    if self.shared_reads.len() <= slot {
+                        self.shared_reads.resize_with(slot + 1, || None);
+                    }
+                    self.shared_reads[slot] = Some((*id, key, v.clone()));
+                }
+                return self.run_ops(tail, v, ctx, idx);
+            }
+        }
+        let (initial, start) = self.pipe_start(ops, ctx);
+        self.run_ops(&ops[start..], initial, ctx, idx)
+    }
+
+    fn pipe_start(&mut self, ops: &'a [COp], ctx: &Val<Nd<D>>) -> (Val<Nd<D>>, usize) {
+        // Reading one field of a materialised record need not clone its siblings.
+        if let (Val::V(Value::Map(m)), Some(COp::Key(k))) = (ctx, ops.first()) {
+            return (Val::V(m.get(k.as_str()).cloned().unwrap_or(Value::Null)), 1);
+        }
+        // Only fuse pure reads. Scope the key to a single node, selector and separator.
+        // Alternatives remain lazy: a skipped coalesce branch never reaches here.
+        if let (Val::Node(root), [COp::Select(sel), COp::Map(CExpr::Pipe(body)), COp::Join(sep), tail @ ..]) =
+            (ctx, ops)
+        {
+            if matches!(body.as_slice(), [COp::Text]) && !self.dom.node_is_null(root) {
+                let key = (self.dom.node_key(root), *sel, sep.as_str());
+                if self.joined_text.as_ref().map(|(k, _)| *k) != Some(key) {
+                    let nodes = match self.prefetched(&ops[0], ctx) {
+                        Some(Val::Nodes(ns)) => ns,
+                        _ => {
+                            let mut ns = Vec::new();
+                            self.dom.select(root, &self.plan.sels[*sel], false, &mut ns);
+                            ns
+                        }
+                    };
+                    let text = self.join_nodes(nodes.iter().filter(|n| !self.dom.node_is_null(n)), sep);
+                    self.joined_text = Some((key, text));
+                }
+                if let Some((_, text)) = &self.joined_text {
+                    return match tail.first() {
+                        Some(COp::Regex(re, group)) => (Val::V(regex_value(re, *group, text)), 4),
+                        _ => (Val::V(Value::Str(text.clone())), 3),
+                    };
+                }
+            }
+        }
+        match ops.first().and_then(|op| self.prefetched(op, ctx)) {
+            Some(v) => (v, 1),
+            None => (ctx.clone(), 0),
+        }
+    }
+
     fn prefetched(&self, op: &COp, ctx: &Val<Nd<D>>) -> Option<Val<Nd<D>>> {
         let pf = self.prefetch.as_ref()?;
         let n = match ctx {
@@ -2490,7 +2646,7 @@ impl<'a, D: Dom> Eval<'a, D> {
         }
         let (i, kind) = match op {
             COp::Select(i) => (*i, 0u8),
-            COp::SelectFirst(i) => (*i, 1u8),
+            COp::SelectFirst(i, _) => (*i, 1u8),
             COp::SelectExists(i) => (*i, 2u8),
             _ => return None,
         };
@@ -2561,10 +2717,31 @@ impl<'a, D: Dom> Eval<'a, D> {
         Ok(rc)
     }
 
+    /// Infallible per-node reads need no error path or record context.
+    fn map_scalars(&self, nodes: &[Nd<D>], ops: &[COp]) -> Option<Vec<Value>> {
+        let (read, strip) = match ops {
+            [read @ (COp::Text | COp::Attr(_))] => (read, false),
+            [read @ (COp::Text | COp::Attr(_)), COp::Strip] => (read, true),
+            _ => return None,
+        };
+        let trim = |s: &str| Value::Str(s.trim().to_owned());
+        Some(nodes.iter().map(|node| {
+            if self.dom.node_is_null(node) {
+                return Value::Null;
+            }
+            match read {
+                COp::Attr(name) if strip => self.dom.with_attr(node, name, |s| s.map_or(Value::Null, trim)),
+                COp::Attr(name) => self.dom.attr(node, name).map_or(Value::Null, Value::Str),
+                _ if strip => self.dom.with_text(node, trim),
+                _ => Value::Str(self.dom.text(node)),
+            }
+        }).collect())
+    }
+
     fn map_items(
         &mut self,
         body: &'a CExpr,
-        items: &[Val<Nd<D>>],
+        items: impl ExactSizeIterator<Item = Val<Nd<D>>>,
         mode: OnError,
     ) -> Result<Vec<Value>> {
         let mut out = Vec::with_capacity(items.len());
@@ -2590,7 +2767,8 @@ impl<'a, D: Dom> Eval<'a, D> {
             }
             _ => None,
         };
-        for (i, it) in items.iter().enumerate() {
+        for (i, item) in items.enumerate() {
+            let it = &item;
             if self.groups_mode {
                 if let Val::Nodes(ns) = it {
                     self.group_cur = Some(ns.iter().map(|n| self.dom.node_key(n)).collect());
@@ -3346,6 +3524,186 @@ impl<'a, D: Dom> Eval<'a, D> {
                     }
                 }
             },
+            COp::Visibility { mode, style_sel, link_sel, script_sel } => {
+                if self.style_ctx.is_none() {
+                    self.style_ctx = Some(crate::visibility::StaticStyleContext::build(
+                        self.dom,
+                        &self.plan.sels[*style_sel],
+                        &self.plan.sels[*link_sel],
+                        &self.plan.sels[*script_sel],
+                    ));
+                }
+                let node_opt = match &cur {
+                    Val::Node(n) => Some(n),
+                    Val::Nodes(ns) => ns.first(),
+                    Val::V(Value::Null) => None,
+                    other => return self.err("visibility", format!("expected a node, got {}", kind(other))),
+                };
+                match (node_opt, self.style_ctx.as_ref()) {
+                    (Some(n), Some(ctx_ref)) => {
+                        Val::V(crate::visibility::eval_visibility(self.dom, n, ctx_ref, self.meta, mode))
+                    }
+                    _ => null(),
+                }
+            }
+            COp::Visible {
+                mode,
+                include_unknown,
+                style_sel,
+                link_sel,
+                script_sel,
+            } => {
+                if self.style_ctx.is_none() {
+                    self.style_ctx = Some(crate::visibility::StaticStyleContext::build(
+                        self.dom,
+                        &self.plan.sels[*style_sel],
+                        &self.plan.sels[*link_sel],
+                        &self.plan.sels[*script_sel],
+                    ));
+                }
+                let nodes: Vec<Nd<D>> = match &cur {
+                    Val::Node(n) => vec![n.clone()],
+                    Val::Nodes(ns) => ns.clone(),
+                    Val::V(Value::Null) => return Ok(Val::Nodes(Vec::new())),
+                    other => return self.err("visible", format!("expected node(s), got {}", kind(other))),
+                };
+                let Some(ctx_ref) = self.style_ctx.as_ref() else {
+                    return Ok(Val::Nodes(Vec::new()));
+                };
+                let mut kept = Vec::new();
+                for n in nodes {
+                    let info = crate::visibility::eval_visibility(self.dom, &n, ctx_ref, self.meta, mode);
+                    let state_s = match &info {
+                        Value::Map(m) => match m.get("state") {
+                            Some(Value::Str(s)) => s.as_str(),
+                            _ => "unknown",
+                        },
+                        _ => "unknown",
+                    };
+                    if state_s == "visible" || (*include_unknown && state_s == "unknown") {
+                        kept.push(n);
+                    }
+                }
+                Val::Nodes(kept)
+            }
+            COp::JsCall { name, arg, strict } => match self.to_str("js_call", &cur)? {
+                None => null(),
+                Some(s) => {
+                    let parsed = crate::transforms::js_call_value(&s, name.as_deref());
+                    match arg {
+                        None => {
+                            if *strict {
+                                if let Value::Map(m) = &parsed {
+                                    if matches!(m.get("static"), Some(Value::Bool(false))) {
+                                        let why = match m.get("reason") {
+                                            Some(Value::Str(r)) => r.clone(),
+                                            _ => "non-static call expression".to_string(),
+                                        };
+                                        return self.err("js_call", why);
+                                    }
+                                }
+                            }
+                            Val::V(parsed)
+                        }
+                        Some(idx) => match parsed {
+                            Value::Null => null(),
+                            Value::Map(m) => {
+                                let reason_s = match m.get("reason") {
+                                    Some(Value::Str(r)) => Some(r.clone()),
+                                    _ => None,
+                                };
+                                let has_name = !matches!(m.get("name"), None | Some(Value::Null));
+                                if !has_name {
+                                    if *strict {
+                                        return self.err("js_call", reason_s.unwrap_or_else(|| "invalid call".to_string()));
+                                    }
+                                    return Ok(null());
+                                }
+                                let is_dyn = matches!(
+                                    m.get("dynamic_args"),
+                                    Some(Value::List(dl)) if dl.iter().any(|x| matches!(x, Value::Int(i) if *i as usize == *idx))
+                                );
+                                if is_dyn {
+                                    if *strict {
+                                        return self.err("js_call", reason_s.unwrap_or_else(|| format!("argument {idx} is dynamic")));
+                                    }
+                                    return Ok(null());
+                                }
+                                match m.get("args") {
+                                    Some(Value::List(al)) => match al.get(*idx) {
+                                        Some(val) => Val::V(val.clone()),
+                                        None => {
+                                            if *strict {
+                                                return self.err("js_call", format!("argument index {idx} out of range"));
+                                            }
+                                            null()
+                                        }
+                                    },
+                                    _ => null(),
+                                }
+                            }
+                            other => Val::V(other),
+                        },
+                    }
+                }
+            },
+            COp::JsString { var, max_bytes } => match self.to_str("js_string", &cur)? {
+                None => null(),
+                Some(s) => match crate::transforms::js_string_extract(&s, var.as_deref(), *max_bytes) {
+                    Ok(v) => Val::V(v),
+                    Err(msg) => return self.err("js_string", msg),
+                },
+            },
+            COp::Base64Decode {
+                encoding,
+                urlsafe,
+                strict_padding,
+                max_bytes,
+                null_on_error,
+            } => match self.to_str("base64_decode", &cur)? {
+                None => null(),
+                Some(s) => match crate::transforms::base64_decode_str(&s, *urlsafe, *strict_padding, encoding, *max_bytes) {
+                    Ok(dec) => Val::V(Value::Str(dec)),
+                    Err(_) if *null_on_error => null(),
+                    Err(msg) => return self.err("base64_decode", msg),
+                },
+            },
+            COp::ParseDataUri {
+                encoding,
+                verify_format,
+                max_bytes,
+            } => match self.to_str("parse_data_uri", &cur)? {
+                None => null(),
+                Some(s) => match crate::transforms::parse_data_uri(&s, encoding.as_deref(), *verify_format, *max_bytes) {
+                    Ok(v) => Val::V(v),
+                    Err(msg) => return self.err("parse_data_uri", msg),
+                },
+            },
+            COp::UrlDecode {
+                form_mode,
+                encoding,
+                max_bytes,
+            } => match self.to_str("url_decode", &cur)? {
+                None => null(),
+                Some(s) => match crate::transforms::url_decode_str(&s, *form_mode, encoding, *max_bytes) {
+                    Ok(dec) => Val::V(Value::Str(dec)),
+                    Err(msg) => return self.err("url_decode", msg),
+                },
+            },
+            COp::HexDecode { encoding, max_bytes } => match self.to_str("hex_decode", &cur)? {
+                None => null(),
+                Some(s) => match crate::transforms::hex_decode_str(&s, encoding, *max_bytes) {
+                    Ok(dec) => Val::V(Value::Str(dec)),
+                    Err(msg) => return self.err("hex_decode", msg),
+                },
+            },
+            COp::DecodeJwtUnverified { max_bytes } => match self.to_str("decode_jwt_unverified", &cur)? {
+                None => null(),
+                Some(s) => match crate::transforms::decode_jwt_unverified(&s, *max_bytes) {
+                    Ok(v) => Val::V(v),
+                    Err(msg) => return self.err("decode_jwt_unverified", msg),
+                },
+            },
             COp::Run(e) => self.eval(e, ctx, idx)?,
             COp::ResolveUrl { base, schemes } => {
                 let rel = match self.to_str("url", &cur)? {
@@ -3496,10 +3854,10 @@ impl<'a, D: Dom> Eval<'a, D> {
                             }
                         }
                     }
-                    let items_v: Vec<Val<Nd<D>>> = groups.into_iter().map(Val::Nodes).collect();
+                    let items_v = groups.into_iter().map(Val::Nodes);
                     let saved_mode = std::mem::replace(&mut self.groups_mode, true);
                     let saved_cur = self.group_cur.take();
-                    let r = self.map_items(body, &items_v, *mode);
+                    let r = self.map_items(body, items_v, *mode);
                     self.groups_mode = saved_mode;
                     self.group_cur = saved_cur;
                     Val::V(Value::List(r?))
@@ -3656,7 +4014,7 @@ impl<'a, D: Dom> Eval<'a, D> {
                     Val::V(Value::Map(m))
                 }
             },
-            COp::SelectFirst(i) => match &cur {
+            COp::SelectFirst(i, _) => match &cur {
                 Val::Node(n) => match self.dom.select_first(n, &self.plan.sels[*i]) {
                     Some(hit) => Val::Node(hit),
                     None => null(),
@@ -3849,34 +4207,29 @@ impl<'a, D: Dom> Eval<'a, D> {
                 Val::V(Value::Int(n as i64))
             }
             COp::Exists => Val::V(Value::Bool(self.is_truthy(&cur))),
-            COp::Map(body) | COp::MapSafe(body, _) => {
-                // Mapping one attribute over selected nodes cannot produce per-item
-                // errors. Preserve nulls without materializing a second Vec<Val>.
-                if let (Val::Nodes(nodes), CExpr::Pipe(ops)) = (&cur, body) {
-                    if let [COp::Attr(name)] = ops.as_slice() {
-                        let values = nodes.iter().map(|node| {
-                            if self.dom.node_is_null(node) {
-                                Value::Null
-                            } else {
-                                self.dom.attr(node, name).map_or(Value::Null, Value::Str)
-                            }
-                        }).collect();
-                        return Ok(Val::V(Value::List(values)));
-                    }
-                }
+            COp::Map(body) | COp::MapSafe(body, _) | COp::FlatMap(body) => {
+                let flat = matches!(op, COp::FlatMap(_));
                 let mode = match op {
                     COp::MapSafe(_, mode) => *mode,
                     _ => OnError::Raise,
                 };
-                match self.items("map", cur)? {
-                    Some(items) => Val::V(Value::List(self.map_items(body, &items, mode)?)),
-                    None => null(),
-                }
-            }
-            COp::FlatMap(body) => match self.items("flat_map", cur)? {
-                Some(items) => {
+                let mapped = match self.items(if flat { "flat_map" } else { "map" }, cur)? {
+                    None => return Ok(null()),
+                    Some(Items::Nodes(nodes)) => {
+                        if !flat {
+                            if let CExpr::Pipe(ops) = body {
+                                if let Some(values) = self.map_scalars(&nodes, ops) {
+                                    return Ok(Val::V(Value::List(values)));
+                                }
+                            }
+                        }
+                        self.map_items(body, nodes.into_iter().map(Val::Node), mode)?
+                    }
+                    Some(Items::Values(values)) => self.map_items(body, values.into_iter().map(Val::V), mode)?,
+                };
+                if flat {
                     let mut out = Vec::new();
-                    for v in self.map_items(body, &items, OnError::Raise)? {
+                    for v in mapped {
                         match v {
                             Value::List(l) => out.extend(l),
                             Value::Null => {}
@@ -3884,48 +4237,22 @@ impl<'a, D: Dom> Eval<'a, D> {
                         }
                     }
                     Val::V(Value::List(out))
-                }
-                None => null(),
-            },
-            COp::Filter(pred) => {
-                let was_nodes = matches!(cur, Val::Nodes(_) | Val::Node(_));
-                match self.items("filter", cur)? {
-                    Some(items) => {
-                        let mut keep = Vec::new();
-                        for (i, it) in items.into_iter().enumerate() {
-                            self.path.push(PathSeg::Idx(i));
-                            let r = self.eval(pred, &it, Some(i))?;
-                            self.path.pop();
-                            if self.is_truthy(&r) {
-                                keep.push(it);
-                            }
-                        }
-                        if was_nodes {
-                            Val::Nodes(
-                                keep.into_iter()
-                                    .filter_map(
-                                        |v| if let Val::Node(n) = v { Some(n) } else { None },
-                                    )
-                                    .collect(),
-                            )
-                        } else {
-                            Val::V(Value::List(
-                                keep.into_iter()
-                                    .filter_map(|v| if let Val::V(x) = v { Some(x) } else { None })
-                                    .collect(),
-                            ))
-                        }
-                    }
-                    None => null(),
+                } else {
+                    Val::V(Value::List(mapped))
                 }
             }
-            COp::Unique { by, keep_last } => match self.items("unique", cur)? {
+            COp::Filter(pred) => match self.items("filter", cur)? {
+                Some(items) => self.filter_items(pred, items)?,
                 None => null(),
-                Some(items) => {
-                    let values: Vec<Value> = items.into_iter().map(|it| self.finalize(it)).collect();
-                    Val::V(Value::List(self.dedup_values(values, by.as_ref(), *keep_last)?))
-                }
             },
+            COp::Unique { by, keep_last } => {
+                let values = match self.items("unique", cur)? {
+                    None => return Ok(null()),
+                    Some(Items::Nodes(ns)) => ns.into_iter().map(|n| self.dom.to_value(&n)).collect(),
+                    Some(Items::Values(values)) => values,
+                };
+                Val::V(Value::List(self.dedup_values(values, by.as_ref(), *keep_last)?))
+            }
             COp::Default(fb) => {
                 if self.is_missing(&cur) {
                     self.eval(fb, ctx, idx)?
@@ -3963,7 +4290,7 @@ impl<'a, D: Dom> Eval<'a, D> {
             })?,
             COp::Join(sep) => {
                 let parts: Vec<String> = match &cur {
-                    Val::Nodes(ns) => ns.iter().map(|n| self.dom.text(n)).collect(),
+                    Val::Nodes(ns) => return Ok(Val::V(Value::Str(self.join_nodes(ns.iter(), sep)))),
                     Val::V(Value::List(l)) => l.iter().filter_map(|x| x.scalar_string()).collect(),
                     Val::V(Value::Null) => return Ok(null()),
                     other => {
@@ -3972,12 +4299,10 @@ impl<'a, D: Dom> Eval<'a, D> {
                 };
                 Val::V(Value::Str(parts.join(sep.as_str())))
             }
-            COp::Regex(re, g) => self.str_op("regex", &cur, |s| {
-                match re.captures(&s).and_then(|c| c.get(*g)) {
-                    Some(m) => Value::Str(m.as_str().to_string()),
-                    None => Value::Null,
-                }
-            })?,
+            COp::Regex(re, g) => match &cur {
+                Val::V(Value::Str(s)) => Val::V(regex_value(re, *g, s)),
+                _ => self.str_op("regex", &cur, |s| regex_value(re, *g, &s))?,
+            },
             COp::RegexAll(re, g) => self.str_op("regex_all", &cur, |s| {
                 Value::List(
                     re.captures_iter(&s)
@@ -4054,9 +4379,11 @@ impl<'a, D: Dom> Eval<'a, D> {
                 },
             },
             COp::Eq(rhs) | COp::Ne(rhs) => {
-                let r = self.sub_value(rhs, ctx, idx)?;
                 let l = self.finalize(cur);
-                let eq = loose_eq(&l, &r);
+                let eq = match rhs {
+                    CExpr::Lit(r) => loose_eq(&l, r),
+                    _ => loose_eq(&l, &self.sub_value(rhs, ctx, idx)?),
+                };
                 Val::V(Value::Bool(if matches!(op, COp::Eq(_)) { eq } else { !eq }))
             }
             COp::Contains(rhs) => {

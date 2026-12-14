@@ -209,6 +209,13 @@ fn text_like_op(op: &COp) -> bool {
             | COp::NextFlight { .. }
             | COp::ParseHtml { .. }
             | COp::LinkHeader(_)
+            | COp::JsCall { .. }
+            | COp::JsString { .. }
+            | COp::Base64Decode { .. }
+            | COp::ParseDataUri { .. }
+            | COp::UrlDecode { .. }
+            | COp::HexDecode { .. }
+            | COp::DecodeJwtUnverified { .. }
             | COp::Eq(_)
             | COp::Ne(_)
             | COp::Contains(_)
@@ -261,6 +268,13 @@ fn is_value_op(op: &COp) -> bool {
         | COp::NextFlight { .. }
         | COp::ParseHtml { .. }
         | COp::LinkHeader(_)
+        | COp::JsCall { .. }
+        | COp::JsString { .. }
+        | COp::Base64Decode { .. }
+        | COp::ParseDataUri { .. }
+        | COp::UrlDecode { .. }
+        | COp::HexDecode { .. }
+        | COp::DecodeJwtUnverified { .. }
         | COp::ResolveUrl { base: None, .. }
         | COp::Exists => true,
         COp::ResolveUrl { base: Some(e), .. } => is_value_expr(e),
@@ -323,8 +337,8 @@ fn analyze_field(name: &str, e: &CExpr, in_item: bool, sels: &[Selector]) -> std
     let (kind, rest): (FieldKind, &[COp]) = match ops.first() {
         Some(COp::Index) if in_item => (FieldKind::Index, &ops[1..]),
         Some(COp::Doctype) => (FieldKind::Doctype, &ops[1..]),
-        Some(COp::Select(i)) | Some(COp::SelectFirst(i)) => {
-            let first_only = matches!(ops[0], COp::SelectFirst(_));
+        Some(COp::Select(i)) | Some(COp::SelectFirst(i, _)) => {
+            let first_only = matches!(ops[0], COp::SelectFirst(..));
             check_sel(sels, *i)?;
             let cap = |take: Take| FieldKind::Cap(Cap { src: Source::Sel(*i), take });
             match ops.get(1) {

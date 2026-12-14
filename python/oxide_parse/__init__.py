@@ -61,6 +61,7 @@ from .resilience import (
     ContractReport,
     ContractViolationError,
     DataContract,
+    DiagnosticReport,
     DriftDetector,
     DriftReport,
     FieldSpec,
@@ -77,6 +78,7 @@ from .resilience import (
     TemplateRouter,
     TemplateVariant,
     VariantOnboardingResult,
+    browser_visibility_script,
     classify_document,
     compare_schemas,
     derive_match_spec_from_ir,
@@ -130,8 +132,10 @@ __all__ = [
     "DataContract",
     "ContractReport",
     "ContractViolationError",
+    "DiagnosticReport",
     "evaluate_contract",
     "PageClassification",
+    "browser_visibility_script",
     "classify_document",
     "template_fingerprint",
     "compare_schemas",
@@ -154,4 +158,4 @@ __all__ = [
     "DriftDetector",
     "mutate_html",
 ]
-__version__ = "9.1.6"
+__version__ = "9.1.7"

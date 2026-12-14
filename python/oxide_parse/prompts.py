@@ -49,7 +49,8 @@ EXTRACT
 CLEAN AND CONVERT
   .strip() .lower() .upper() .replace("a", "b") .regex(r"(\\d+)", 1) .regex_all(...) .split(",") .join(", ")
   .int() .float() .price() .parse_srcset("max") .bool() .parse_json()["a"]["b"]  .parse_html({...})  .js_json()  .url()
-  .link_header("next")                                      extract RFC 8288 Link header URL from T.meta("headers")["link"]
+  .js_call().arg(0) .js_string() .base64_decode() .parse_data_uri() .url_decode() .hex_decode() .decode_jwt_unverified()
+  .visibility() .visible() .link_header("next")            visibility checks & Link headers
 STRUCTURE
   {"title": T.css("h1").text(), "tags": T.css(".tag").map(T.text()).unique()}
   T.css(".card").map({"name": T.css("h2").text(), "price": T.css(".price").text().float()}, on_error="skip")
@@ -204,6 +205,9 @@ SELECTOR AND EXTRACTION OPS
   "strip" | "lower" | "upper" | {"replace": {"from": "a", "to": "b"}} | {"split": ","} | {"join": ", "}
   {"regex": {"pattern": "([0-9.]+)", "group": 1}} | "int" | "float" | "bool"
   {"price": {"decimal": "."}} | {"parse_srcset": {"pick": "max"}} | {"resolve_url": {}}
+  {"visibility": {"mode": "static"}} | {"visible": {"mode": "static"}}
+  {"js_call": {"arg": 0}} | {"js_string": {}} | {"base64_decode": {"encoding": "utf-8"}}
+  {"parse_data_uri": {}} | {"url_decode": {"mode": "url"}} | {"hex_decode": {}} | {"decode_jwt_unverified": {}}
   "parse_json" | {"json_ld": {"schema_type": "Product", "resolve_refs": true}} | {"microdata": {"schema_type": "Product"}} | {"next_flight": {}}
 
 CANONICAL EXAMPLE (repeating cards)

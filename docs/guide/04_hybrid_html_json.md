@@ -142,3 +142,31 @@ The `values` mode controls repeated tags like `og:image`:
 - `"list"`: always a `list`.
 
 `T.meta_tags()` runs in `stream` and stops parsing once `<body>` opens. If a site puts `<meta>` tags inside `<body>`, compile with `backend="html"` instead.
+
+## Static Transforms and Element Visibility
+
+When structured payloads live inside inline attributes or script literals rather than plain HTML text, use pure static transforms (no `eval`, no network IO) alongside `.visibility()` / `.visible()`:
+
+```python
+import base64
+
+b64 = base64.b64encode(b"<h2>Book</h2>").decode("ascii")
+doc = (
+    f'<button onclick="openBook(\'BK-42\')">Open</button>'
+    f'<button style="display:none" onclick="openBook(\'BK-43\')">Hidden</button>'
+    f'<div data-html="{b64}"></div>'
+    f'<img src="data:text/plain;base64,SGVsbG8=">'
+)
+vis_schema = {
+    "shown": T.css("button").visible("static").map(T.attr("onclick").js_call().arg(0)),
+    "title": T.css("[data-html]").attr("data-html").base64_decode().parse_html(T.css("h2").text()),
+    "uri_text": T.css("img").attr("src").parse_data_uri(encoding="utf-8")["text"],
+}
+print(compile(vis_schema, backend="lite").extract(doc))
+```
+
+```text
+{'shown': ['BK-42'], 'title': 'Book', 'uri_text': 'Hello'}
+```
+
+Static `.visibility("static")` only evaluates self-contained inline `style="..."`, HTML `hidden`, and internal `<style>` rules (`display`, `visibility`, `opacity`); external `<link rel="stylesheet">`, `@media`, or executable `<script>` elements report `state="unknown"` instead of guessing. To filter using real browser styles, run `browser_visibility_script()` in a headless browser and pass the snapshot via `meta={"visibility": snapshot}` with `mode="browser"`. Similarly, `.decode_jwt_unverified()` always sets `"verified": False` and must never be used for trust decisions.

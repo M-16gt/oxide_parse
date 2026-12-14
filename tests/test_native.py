@@ -625,3 +625,125 @@ def test_paginate_friends_limits_cycles_and_json():
     )
     assert det.data == {"nums": [1, 3]}
     assert len(det.errors) == 1 and det.errors[0]["message"].startswith("int:")
+
+
+@pytest.mark.parametrize("backend", ["lite", "scraper"])
+def test_reuse_joined_text_is_local_and_lazy(backend):
+    joined = T.css("b").map(T.text()).join("|")
+    schema = T.css("article").map({
+        "value": T.coalesce(joined.regex("missing"), joined.regex(r"([^|]+)", 1)),
+        "text": joined,
+        "spaces": T.css("b").map(T.text()).join(" "),
+        "other": T.css("i").map(T.text()).join("|"),
+    })
+    plan = compile(schema, backend=backend)
+    card = "<article><b>{}</b><b></b><b>Z</b><i>other</i></article>"
+    docs = [card.format("A") + card.format("B"), card.format("C")]
+    def expected(v):
+        return {"value": v, "text": v + "||Z", "spaces": v + "  Z", "other": "other"}
+    assert plan.extract_many(docs) == [[expected("A"), expected("B")], [expected("C")]]
+    assert plan.extract("<article></article>") == [{"value": None, "text": "", "spaces": "", "other": ""}]
+    lazy = compile(T.coalesce(joined, joined.int()), backend=backend)
+    assert lazy.extract(docs[1]) == "C||Z"
+
+
+@pytest.mark.parametrize("backend", ["lite", "scraper", "auto", "stream"])
+def test_shared_read_different_suffixes_and_missing_fields(backend):
+    title = T.css("b").text().strip().lower().replace("-", " ")
+    link = T.css("a")
+    plan = compile({"cards": T.css("article").map({
+        "label": title,
+        "href": link.attr("href"),
+        "name": title.regex(r"([a-z]+)", 1),
+        "url_title": link.attr("title"),
+        "number": title.regex(r"(\d+)", 1),
+    })}, backend=backend)
+    def card(n):
+        return f'<article><b>  ITEM-{n} </b><b>ignore</b><a href="/{n}" title="T{n}">link</a></article>'
+    def expected(n):
+        return {"label": f"item {n}", "name": "item", "number": str(n), "href": f"/{n}", "url_title": f"T{n}"}
+    docs = ["".join(card(i) for i in range(6)), card(42), card(0)]
+    assert [row["cards"] for row in plan.extract_many(docs)] == [[expected(i) for i in range(6)], [expected(42)], [expected(0)]]
+    assert plan.extract("<article></article>")["cards"] == [dict.fromkeys(expected(0))]
+
+
+@pytest.mark.parametrize("backend", ["lite", "scraper"])
+def test_shared_read_lazy_and_quarantined_errors(backend):
+    label = T.css("b").text().strip()
+    lazy = compile(T.coalesce(label, label.int()), backend=backend)
+    assert lazy.extract("<b>word</b>") == "word"
+    schema = T.css("article").map({"label": label, "amount": label.int()}, on_error="skip")
+    result = compile(schema, backend=backend).extract_detailed(
+        "<article><b> nope </b></article><article><b> 12 </b></article>"
+    )
+    assert result.data == [{"label": "12", "amount": 12}]
+    assert len(result.errors) == 1 and result.errors[0]["path"] == "$[0].amount"
+
+
+@pytest.mark.parametrize("backend", ["lite", "scraper"])
+def test_shared_read_keys_and_eviction(backend):
+    value = T.css("b").attr("data-label").strip()
+    fields = [T.css(f".p{i}").text() for i in range(20)]
+    plan = compile([
+        value.replace("-", "+"), value.replace("-", "/"),
+        value.regex(r"(\w+)-(\d+)", 1), value.regex(r"(\w+)-(\d+)", 2),
+        value.regex(r"(\d+)", 1), *fields, *fields,
+    ], backend=backend)
+    doc = '<b data-label=" SKU-15 "></b>' + "".join(f'<i class="p{i}">{i}</i>' for i in range(20))
+    assert plan.extract(doc) == ["SKU+15", "SKU/15", "SKU", "15", "15"] + list(map(str, range(20))) * 2
+
+
+@pytest.mark.parametrize("backend", ["lite", "scraper"])
+def test_shared_read_preserves_independent_follow_requests(backend):
+    url = T.css("a").attr("href").strip()
+    plan = compile({"first": url.follow(url, T.css("b").text()), "second": url.follow(url, T.css("b").text())},
+                   backend=backend)
+    calls = []
+    def fetch(url):
+        calls.append(url)
+        return f"<b>{len(calls)}</b>"
+    assert plan.extract('<a href=" https://ex.test/item ">item</a>', fetch=fetch) == {"first": "1", "second": "2"}
+    assert calls == ["https://ex.test/item"] * 2
+
+
+@pytest.mark.parametrize("backend", ["lite", "scraper"])
+def test_map_filter_compaction_and_record_keys(backend):
+    if backend not in _engine_names():
+        pytest.skip(f"{backend} not built")
+    html = '<b x="1"> A </b><b> B </b><b x="0"> C </b><b x="1"> D </b>'
+    nodes = T.css("b")
+    rows = nodes.map({"flag": T.attr("x"), "name": T.text().strip(), "pos": T.index()})
+    plan = compile({
+        "yes": nodes.filter(T.attr("x").eq("1")).map(T.text().strip()),
+        "other": nodes.filter(T.attr("x").ne("1")).map(T.attr("x").strip()),
+        "present": nodes.filter(T.has_attr("x")).map(T.text()),
+        "renumber": nodes.filter(T.index().ne(1)).map({"i": T.index(), "x": T.attr("x")}),
+        "original": rows.filter(T["flag"].eq("1")).map(T["pos"]),
+        "missing": rows.filter(T.index().ne(0)).map(T["absent"]),
+        "none": nodes.filter(T.attr("x").eq("missing")).map(T.text()),
+    }, backend=backend)
+    assert plan.extract(html) == {
+        "yes": ["A", "D"], "other": [None, "0"], "present": [" A ", " C ", " D "],
+        "renumber": [{"i": 0, "x": "1"}, {"i": 1, "x": "0"}, {"i": 2, "x": "1"}],
+        "original": [0, 3], "missing": [None, None, None], "none": [],
+    }
+
+
+def test_python_result_nested_lists_and_changing_key_order():
+    import json
+
+    if "json" not in _engine_names():
+        pytest.skip("json not built")
+    rows = [{"a": 1, "b": [None, False, [], {"c": 3.5}]}, {"b": 2, "a": "ok"},
+            {f"k{i}": [i] for i in range(30)}, {"c": 4, "a": 5}]
+    src = json.dumps({"items": rows})
+    plan = compile(T["items"], backend="json")
+    assert plan.extract(src) == rows
+    for fn in (plan.extract_many, plan.extract_batch):
+        results = fn([src, src])
+        assert results == [rows, rows]
+        results[0][0]["b"].clear()
+        assert results[1] == rows
+    assert compile(T["items"].map(T.text().strip()), backend="json").extract(
+        '{"items":[" A ",null," B "]}'
+    ) == ["A", None, "B"]

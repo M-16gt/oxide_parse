@@ -245,3 +245,30 @@ def test_paginate_ir_decompile_and_validation():
     joined = "\n".join(errs)
     assert "$.p[0].paginate.next: missing" in joined
     assert "$.p[0].paginate.max_pages: expected a positive integer" in joined
+
+
+def test_decompile_shared_prefix_roundtrip_and_names():
+    scripts = T.css("script").map(T.text()).join("\n")
+    literal = "T.css('script').map(T.text()).join('\\n')"
+    ir = to_ir({"message": T.coalesce(T.css("p").text(), scripts.regex("welcome"), scripts.regex("hello")),
+                "literal": literal, "nested": T.css("article").map(scripts.strip())})
+    code = decompile(ir)
+    assert "scripts = " + literal in code
+    assert "T.coalesce(\n" in code
+    assert "scripts.regex('hello')" in code
+    assert code == decompile(json.loads(json.dumps(ir)))
+    for name in ("schema", "scripts", "expr"):
+        ns = {}
+        exec(decompile(ir, name=name), ns)
+        assert to_ir(ns[name]) == ir
+
+
+def test_decompile_uses_longest_repeated_chain():
+    prefix = T.css("h1").text().strip().lower()
+    ir = to_ir([prefix.contains("book"), prefix.contains("paper"), prefix.default("missing")])
+    code = decompile(ir)
+    assert code.count("T.css(") == 1
+    assert ".strip().lower()\n" in code
+    ns = {}
+    exec(code, ns)
+    assert to_ir(ns["schema"]) == ir
