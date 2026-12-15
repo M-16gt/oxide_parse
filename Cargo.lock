@@ -645,8 +645,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 
 [[package]]
+name = "oxide-parse-abi"
+version = "1.0.0"
+
+[[package]]
 name = "oxide_parse-core"
-version = "9.1.7+3"
+version = "9.1.8"
 dependencies = [
  "criterion",
  "indexmap",
@@ -662,8 +666,9 @@ dependencies = [
 
 [[package]]
 name = "oxide_parse-py"
-version = "9.1.7+3"
+version = "9.1.8"
 dependencies = [
+ "oxide-parse-abi",
  "oxide_parse-core",
  "pyo3",
  "rayon",

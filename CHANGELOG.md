@@ -1,5 +1,13 @@
 # Changelog
 
+## 9.1.8
+
+- Write portable numeric functions with `@fn` and use `T.let_()`, `T.var()` and `T.calc()` in extraction plans. Rust reuses invariant calculations within each document.
+- Register Python callbacks with `@udf` or use native plugins through the versioned C ABI. Missing inputs skip callbacks and preserve `.default()` behavior.
+- Save integration manifests in JSON, YAML, TOML and declarative Python. Validate schemas without loading plugins. Use `oxide-parse plugins sync` to install reviewed, pinned integrations explicitly.
+- Keep multi-function plugins available across plan reloads and recover incomplete installations. The Rust core reads version 1.0 envelopes in JSON and YAML.
+- Fall back to a DOM engine when an expression needs the original node after a streaming capture. Explicit `stream` now reports an unsupported context instead of returning a silent null.
+
 ## 9.1.7.3
 
 - Select the original item with the lowest or highest numeric key using `min_by` and `max_by`. Use `unique=True` to reject tied results.

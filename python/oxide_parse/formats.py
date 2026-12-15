@@ -225,12 +225,16 @@ def _python_dumps(data: Any, *, name: str = "schema") -> str:
     from .decompile import decompile
     from .expr import to_ir
 
-    is_ir = isinstance(data, dict) and len(data) == 1 and set(data.keys()) <= _IR_ROOT_KEYS
+    is_ir = isinstance(data, dict) and (
+        (len(data) == 1 and set(data) <= _IR_ROOT_KEYS)
+        or set(data) == {"oxide_ir", "integrations", "schema"}
+        or (set(data) == {"defs", "schema"} and isinstance(data["defs"], dict) and isinstance(data["schema"], dict))
+    )
     ir = data if is_ir else to_ir(data)
     return decompile(ir, name=name)
 
 
-_SAFE_PY_SYMBOLS: Tuple[str, ...] = ("T", "Expr", "if_", "coalesce", "follow", "paginate", "to_ir")
+_SAFE_PY_SYMBOLS: Tuple[str, ...] = ("T", "Expr", "fn", "call", "Integration", "with_integrations", "calc", "let_", "var", "if_", "coalesce", "follow", "paginate", "to_ir")
 _MAX_PY_AST_NODES = 20_000
 _MAX_PY_AST_DEPTH = 128
 
@@ -406,6 +410,8 @@ def _eval_py_ast(
         obj = _eval_py_ast(node.value, env, safe_symbols, expr_cls, safe_callables, filename, state, depth + 1)
         if isinstance(obj, _SafeModuleNamespace):
             return getattr(obj, node.attr)
+        if isinstance(obj, safe_symbols["Integration"]) and node.attr == "call":
+            return obj.call
         if isinstance(obj, expr_cls):
             cls_attr = getattr(expr_cls, node.attr, None)
             if cls_attr is None or not callable(cls_attr):
@@ -421,7 +427,11 @@ def _eval_py_ast(
             and getattr(getattr(fn, "__func__", None), "__name__", "").isidentifier()
             and not getattr(fn, "__name__", "").startswith("_")
         )
-        if fn not in safe_callables and not is_expr_method:
+        integration_call = (
+            isinstance(getattr(fn, "__self__", None), safe_symbols["Integration"])
+            and getattr(fn, "__func__", None) is safe_symbols["Integration"].call
+        )
+        if not is_expr_method and not integration_call and not any(fn is allowed for allowed in safe_callables):
             raise _unsafe_py_error(filename, node, "arbitrary function calls are forbidden")
         args: List[Any] = []
         for a in node.args:
@@ -472,24 +482,35 @@ def load_python_schema(
         ns: Dict[str, Any] = {"__name__": "oxide_parse_schema", "__file__": filename}
         exec(compile(text, filename, "exec"), ns)
         candidates = (name,) if name else ("schema", "SCHEMA")
-        for var in candidates:
-            if var in ns:
-                return ns[var]
+        for candidate in candidates:
+            if candidate in ns:
+                return ns[candidate]
         expected = f"`{name}`" if name else "`schema`"
         raise ValueError(f"{filename} must define a variable {expected}")
 
-    from .expr import Expr, T, coalesce, follow, if_, paginate, to_ir
+    from .expr import Expr, T, calc, coalesce, follow, if_, let_, paginate, to_ir, var
+
+    from .functions import _Function, fn
+    from .extensions import call
+    from .integrations import Integration, with_integrations
 
     safe_symbols: Dict[str, Any] = {
+        "fn": fn,
+        "call": call,
+        "Integration": Integration,
+        "with_integrations": with_integrations,
         "T": T,
         "Expr": Expr,
+        "calc": calc,
+        "let_": let_,
+        "var": var,
         "if_": if_,
         "coalesce": coalesce,
         "follow": follow,
         "paginate": paginate,
         "to_ir": to_ir,
     }
-    safe_callables: Tuple[Any, ...] = (Expr, if_, coalesce, follow, paginate, to_ir)
+    safe_callables: Tuple[Any, ...] = (Expr, call, Integration, with_integrations, calc, let_, var, if_, coalesce, follow, paginate, to_ir)
     env: Dict[str, Any] = {**safe_symbols, "True": True, "False": False, "None": None}
 
     tree = ast.parse(text, filename=filename, mode="exec")
@@ -499,8 +520,23 @@ def load_python_schema(
             continue
         if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
             continue
+        if isinstance(stmt, ast.FunctionDef):
+            decorator = stmt.decorator_list[0] if len(stmt.decorator_list) == 1 else None
+            direct = isinstance(decorator, ast.Name) and env.get(decorator.id) is fn
+            qualified = (isinstance(decorator, ast.Attribute) and decorator.attr == "fn"
+                         and isinstance(decorator.value, ast.Name)
+                         and isinstance(env.get(decorator.value.id), _SafeModuleNamespace))
+            if not (direct or qualified):
+                raise _unsafe_py_error(filename, stmt, "only @fn definitions are allowed")
+            portable = _Function(stmt, env)
+            env[stmt.name] = portable
+            safe_callables += (portable,)
+            continue
         if isinstance(stmt, ast.Import):
             for alias in stmt.names:
+                if alias.name == "math" and alias.asname is None:
+                    # Only the numeric AST translator understands math. No module is imported.
+                    continue
                 if alias.name not in ("oxide_parse", "oxide_parse.expr"):
                     raise _unsafe_py_error(filename, stmt, f"import {alias.name!r} is forbidden")
                 bind = alias.asname or alias.name.split(".")[0]
@@ -544,9 +580,9 @@ def load_python_schema(
         raise _unsafe_py_error(filename, stmt, f"disallowed Python statement ({type(stmt).__name__})")
 
     candidates = (name,) if name else ("schema", "SCHEMA")
-    for var in candidates:
-        if var in env:
-            return env[var]
+    for candidate in candidates:
+        if candidate in env:
+            return env[candidate]
     expected = f"`{name}`" if name else "`schema`"
     raise ValueError(f"{filename} must define a variable {expected}")
 

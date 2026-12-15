@@ -73,11 +73,13 @@ def _load_schema(path: str, *, allow_exec: bool = False) -> Any:
     return data, None
 
 
-def _plan(path: str, backend: str, *, engine_strict: bool = False, allow_exec: bool = False) -> Any:
+def _plan(path: str, backend: str, *, engine_strict: bool = False, allow_exec: bool = False, auto_install: bool = False) -> Any:
     from .plan import Plan
 
     ir, schema = _load_schema(path, allow_exec=allow_exec)
-    return Plan.from_ir(ir, backend, engine_strict=engine_strict) if schema is None else Plan(schema, backend, engine_strict=engine_strict)
+    if schema is None:
+        return Plan.from_ir(ir, backend, engine_strict=engine_strict, auto_install=auto_install)
+    return Plan(schema, backend, engine_strict=engine_strict, auto_install=auto_install)
 
 
 def _ir_of(path: str, *, allow_exec: bool = False) -> dict:
@@ -102,12 +104,26 @@ def _cmd_markdown(a: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_plugins(a: argparse.Namespace) -> int:
+    from .extensions import _references
+    from .integrations import _resolve, _unwrap
+
+    body, plugins = _unwrap(_ir_of(a.schema))
+    resolved = _resolve(body, plugins, True)
+    missing = _references(body) - resolved.keys()
+    if missing:
+        raise CliError(f"missing integration declarations for {', '.join(sorted(missing))}")
+    print("Resolved " + ", ".join(sorted(resolved)) if resolved else "No integrations required")
+    return 0
+
+
 def _cmd_run(a: argparse.Namespace) -> int:
     from .formats import FORMATS
 
     plan = _plan(
         a.schema,
         a.backend,
+        auto_install=a.install_integrations,
         engine_strict=getattr(a, "engine_strict", False),
         allow_exec=getattr(a, "allow_exec", False),
     )
@@ -137,7 +153,7 @@ def _cmd_decompile(a: argparse.Namespace) -> int:
 
 
 def _cmd_validate(a: argparse.Namespace) -> int:
-    from .plan import Plan, validate_ir
+    from .plan import _validation_plan, validate_ir
 
     ir = _ir_of(a.schema, allow_exec=getattr(a, "allow_exec", False))
     require_stream = getattr(a, "stream", False)
@@ -154,7 +170,7 @@ def _cmd_validate(a: argparse.Namespace) -> int:
         return 1
     if target_backend == "auto":
         try:
-            plan = Plan.from_ir(ir, "auto")
+            plan = _validation_plan(ir, "auto")
             if plan.fallback_reason:
                 why = plan.fallback_reason.removeprefix("schema cannot be streamed:").strip()
                 print(
@@ -279,6 +295,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--backend", default="html")
     out(s)
 
+    s = add("plugins", "manage schema integrations", _cmd_plugins)
+    s.add_argument("action", choices=["sync"])
+    s.add_argument("schema")
+
     s = add("run", "run a schema (.json / .yaml / .toml IR, or a .py file defining `schema`) on an HTML file", _cmd_run)
     s.add_argument("schema")
     s.add_argument("html", help="HTML file (- for stdin)")
@@ -288,6 +308,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--format", choices=("json", "yaml", "toml"), default="json")
     s.add_argument("--allow-exec", action="store_true", help="execute arbitrary Python code when loading a trusted .py schema")
     out(s)
+
+    s.add_argument("--install-integrations", action="store_true", help="install missing plugins from trusted pinned sources")
 
     s = add("decompile", "turn a JSON/YAML/TOML IR (or a .py schema) into readable Python code", _cmd_decompile)
     s.add_argument("schema")

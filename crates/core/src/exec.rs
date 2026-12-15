@@ -1374,6 +1374,8 @@ impl<S: Send + Sync> Plan<S> {
                 prefetch: None,
                 json_cache: None,
                 root_reads: Vec::new(),
+                call_cache: Vec::new(),
+                locals: Vec::new(),
                 shared_reads: Vec::new(),
                 joined_text: None,
                 json_nodes: HashMap::new(),
@@ -1479,6 +1481,8 @@ impl<S: Send + Sync> Plan<S> {
             prefetch: None,
             json_cache: json_cache.take(),
             root_reads: Vec::new(),
+            call_cache: Vec::new(),
+            locals: Vec::new(),
             shared_reads: Vec::new(),
             joined_text: None,
             json_nodes: HashMap::new(),
@@ -1785,6 +1789,9 @@ struct Eval<'a, D: Dom> {
     // Direct-mapped cache scoped to this document. A collision only evicts a value.
     shared_reads: Vec<Option<(usize, usize, Val<D::Node>)>>,
     root_reads: Vec<Option<Val<D::Node>>>,
+    call_cache: Vec<Option<Vec<f64>>>,
+    // Absolute slots assigned by the compiler. A frame lives only during its let body.
+    locals: Vec<Value>,
     // A single document-local entry. Never retain a string per card.
     joined_text: Option<((usize, usize, &'a str), String)>,
     /// parsed JSON per `node_key` (an `Eval` lives for one document, so keys never clash): a second field reading the
@@ -2008,13 +2015,13 @@ fn expr_uses_ctx(e: &CExpr) -> bool {
         CExpr::Object(fs) => fs.iter().any(|(_, x)| expr_uses_ctx(x)),
         CExpr::List(xs) => xs.iter().any(expr_uses_ctx),
         CExpr::Pipe(ops) => {
-            let starts_ctx = !matches!(ops.first(), Some(COp::Root(_) | COp::Meta(_) | COp::Index));
+            let starts_ctx = !matches!(ops.first(), Some(COp::Root(_) | COp::Meta(_) | COp::Index | COp::Var(_)));
             starts_ctx || ops_use_ctx(ops)
         }
     }
 }
 
-fn ops_use_ctx(ops: &[COp]) -> bool {
+pub(crate) fn ops_use_ctx(ops: &[COp]) -> bool {
     ops.iter().any(|op| match op {
         COp::Default(e)
         | COp::Arithmetic(_, e)
@@ -2025,10 +2032,11 @@ fn ops_use_ctx(ops: &[COp]) -> bool {
         | COp::EndsWith(e)
         | COp::And(e)
         | COp::Or(e)
-        | COp::Run(e)
-        | COp::Unique { by: Some(e), .. } => expr_uses_ctx(e),
+        | COp::Run(e) => expr_uses_ctx(e),
+        // Map, filter, extreme and unique keys bind their own per-item context.
         COp::ResolveUrl { base: Some(e), .. } => expr_uses_ctx(e),
         COp::ResolveUrl { base: None, .. } => false,
+        COp::Call { args, .. } | COp::External { args, .. } => args.iter().any(expr_uses_ctx),
         COp::Coalesce(es) => es.iter().any(expr_uses_ctx),
         COp::If(c, t, o) => expr_uses_ctx(c) || expr_uses_ctx(t) || expr_uses_ctx(o),
         COp::Follow { request, meta, on_null, .. }
@@ -2622,7 +2630,31 @@ impl<'a, D: Dom> Eval<'a, D> {
         text
     }
 
+    fn eval_let(
+        &mut self, bindings: &'a [CExpr], body: &'a CExpr, ctx: &Val<Nd<D>>, idx: Option<usize>,
+    ) -> Result<Val<Nd<D>>> {
+        let base = self.locals.len();
+        let result = (|| {
+            for binding in bindings {
+                let value = self.sub_value(binding, ctx, idx)?;
+                self.locals.push(value);
+            }
+            self.eval(body, ctx, idx)
+        })();
+        // Restore the stack even when a surrounding map catches an extraction error.
+        self.locals.truncate(base);
+        result
+    }
+
     fn eval_pipe(&mut self, ops: &'a [COp], ctx: &Val<Nd<D>>, idx: Option<usize>) -> Result<Val<Nd<D>>> {
+        if let Some((op @ (COp::Call { .. } | COp::External { .. }), tail)) = ops.split_first() {
+            let value = self.apply(op, null(), ctx, idx)?;
+            return self.run_ops(tail, value, ctx, idx);
+        }
+        if let Some((COp::Let { bindings, body }, tail)) = ops.split_first() {
+            let value = self.eval_let(bindings, body, ctx, idx)?;
+            return self.run_ops(tail, value, ctx, idx);
+        }
         if let Some(COp::Root(Some((slot, len)))) = ops.first() {
             let (prefix, tail) = ops.split_at(*len);
             let v = if let Some(Some(value)) = self.root_reads.get(*slot) {
@@ -2674,7 +2706,7 @@ impl<'a, D: Dom> Eval<'a, D> {
             return (Val::V(algorithm.evaluate(value)), 1);
         }
         if let (Val::V(value), Some(COp::Formula(formula))) = (ctx, ops.first()) {
-            return (Val::V(formula.evaluate(value)), 1);
+            return (Val::V(formula.evaluate(value, &self.locals)), 1);
         }
         // Reading one field of a materialised record need not clone its siblings.
         if let (Val::V(Value::Map(m)), Some(COp::Key(k))) = (ctx, ops.first()) {
@@ -3021,10 +3053,35 @@ impl<'a, D: Dom> Eval<'a, D> {
                 Some(v) => Val::Nodes(v),
                 None => null(),
             },
+            COp::External { name, func, args } => {
+                let input = self.sub_value(&args[0], ctx, idx)?;
+                if input.is_null() {
+                    return Ok(null());
+                }
+                let rest = args[1..].iter().map(|a| self.sub_value(a, ctx, idx)).collect::<Result<Vec<_>>>()?;
+                match func.call(&input, &rest) {
+                    Ok(v) => Val::V(v),
+                    Err(msg) => return self.err(name, msg),
+                }
+            }
+            COp::Call { program, args, id } => {
+                let mut cached = self.call_cache.get_mut(*id).and_then(Option::take);
+                let result = program.eval(&mut cached, |i| self.sub_value(&args[i], ctx, idx));
+                if cached.is_some() {
+                    if self.call_cache.len() <= *id { self.call_cache.resize_with(*id + 1, || None); }
+                    self.call_cache[*id] = cached;
+                }
+                Val::V(result?)
+            }
+            COp::Let { bindings, body } => self.eval_let(bindings, body, &cur, idx)?,
+            COp::Var(slot) => match self.locals.get(*slot) {
+                Some(value) => Val::V(value.clone()),
+                None => return self.err("var", "variable outside its lexical scope"),
+            },
             COp::Algorithm(algorithm) => Val::V(algorithm.evaluate(&self.finalize(cur))),
             COp::Formula(formula) => Val::V(match cur {
-                Val::Node(n) => formula.evaluate_node(self.dom, &n),
-                other => formula.evaluate(&self.finalize(other)),
+                Val::Node(n) => formula.evaluate_node(self.dom, &n, &self.locals),
+                other => formula.evaluate(&self.finalize(other), &self.locals),
             }),
             COp::XPath(i) => {
                 let xp = &self.plan.xpaths[*i];

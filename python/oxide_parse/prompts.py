@@ -49,6 +49,9 @@ EXTRACT
   T.json_ld("Product", resolve_refs=True)  T.microdata("Product")  T.next_flight("key")  T.meta_tags()
   .len() counts characters, items or keys and preserves None. .count() returns 0 for None.
 NUMERIC KEYS
+  T.let_({"target": T["budget"]}, T["offers"].min_by(T.calc("let d = price - $target; d * d")))
+  Bind extracted values in order. Read them with T.var("target") or $target in calc. Use . for current input.
+  T.calc("if(qty > 0, total / qty, 0)") evaluates only the selected branch. Use parse_int(code, 16) for hex. In calc, a-b means subtraction.
   Convert text first. Use +, -, *, /, **, unary minus and .abs() on numbers. Missing operands propagate None.
   T.css(".offer").min_by((T.attr("data-price").float() - 20) ** 2, unique=True).attr("id")
   T["rows"].max_by(T["score"]) returns the original item. Both methods skip None keys and return None

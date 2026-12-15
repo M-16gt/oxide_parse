@@ -37,6 +37,8 @@ Serialized as `{"<name>": arg}`:
 | Op | Argument Type | Purpose |
 |---|---|---|
 | `css` | `str` | CSS selector |
+| `calc` | `str` | Compiled numeric formula over the current input, record fields and `$name` bindings |
+| `var` | `str` | Read the nearest lexical binding |
 | `xpath` | `str` | XPath 1.0 expression |
 | `key` | `str` | Object key lookup |
 | `attr` | `str` | Attribute lookup |
@@ -89,6 +91,8 @@ Serialized as `{"<name>": {field: value, ...}}`:
 | `regex` | `pattern*: str`, `group?: uint` |
 | `regex_all` | `pattern*: str`, `group?: uint` |
 | `if` | `cond*: Expr`, `then*: Expr`, `otherwise*: Expr` |
+| `let` | `bindings*: object[str, Expr]`, `body*: Expr` |
+| `call` | `fn*: str`, `args*: list[Expr]` |
 | `min_by` | `key*: Expr`, `unique?: bool` |
 | `max_by` | `key*: Expr`, `unique?: bool` |
 | `unique` | `by?: Expr \| null`, `keep?: "first" \| "last" \| null` |
@@ -108,6 +112,14 @@ Serialized as `{"<name>": {field: value, ...}}`:
 | `decode_jwt_unverified` | `max_bytes?: posint \| null` |
 | `follow` | `request*: Expr`, `meta?: Expr \| null`, `schema*: Expr`, `format?: "html" \| "json" \| "xml" \| null`, `on_error?: "raise" \| "null" \| null` |
 | `paginate` | `items*: Expr`, `next*: Expr`, `meta?: Expr \| null`, `max_pages?: posint \| null`, `max_items?: posint \| null`, `unique_by?: Expr \| null`, `keep?: "first" \| "last" \| null`, `on_error?: "raise" \| "stop" \| "null" \| null` |
+
+`let` evaluates its bindings in insertion order, then evaluates `body` against the same input. Each binding can use earlier ones. Preserve key order when serializing dependent bindings. Names match `[A-Za-z_][A-Za-z0-9_]*`. A plan may have up to 64 simultaneously active bindings.
+
+A schema with portable functions uses `{"defs": {...}, "schema": Expr}`. Each name in `defs` maps to `params`, `body` (pairs of target names and an expression) and `result`. Numbers denote constants, strings denote local names and arrays hold an operator followed by arguments, e.g. `["-", "a", "b"]` or `["@square", "x"]`. A `call` starts a pipeline. Recursion is forbidden. Schemas without functions retain their original format.
+
+A qualified `call.fn` such as `shop:scale` names an external function. Each component starts with an ASCII letter and contains ASCII letters, digits or `_`. In `args` the first argument is the input followed by up to 31 parameters. All arguments evaluate in the current record context. External functions do not need `defs`. The application provides the registry. Within `@fn`, `int_strict` with base 16 rejects `#` while legacy base-16 `int` accepts it. `and` and `or` return the selected operand.
+
+A version `1.0` package has three fields, `oxide_ir` (the string `1.0`), `integrations` and `schema`. The `schema` field contains an ordinary expression or a program with `defs`. Each namespace in `integrations` maps to an object with `git`, `rev` and optional `sha256`. Schemas without a manifest keep their existing format. The `sha256` field is mandatory for installation and cache loading. In Rust, `Expr::from_json` and `Expr::from_yaml` (with the `yaml` feature) check version `1.0` and extract the inner schema. Quote the string `"1.0"` in YAML. Serializing the resulting `Expr` omits the manifest. Supply your own registry to `compile_with_extensions` for external functions.
 
 `min_by` and `max_by` evaluate the numeric `key` once per item and return the original item with the lowest or highest score. They skip `null` keys and return `null` if no score remains. By default the first best item wins. With `unique: true`, a tie for the best score yields `null`.
 

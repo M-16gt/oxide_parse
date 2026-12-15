@@ -372,7 +372,11 @@ class VariantOnboardingResult:
 
 
 def _looks_like_ir(obj: Any) -> bool:
-    return isinstance(obj, Mapping) and len(obj) == 1 and next(iter(obj)) in ("pipe", "object", "list", "lit")
+    return isinstance(obj, Mapping) and (
+        (len(obj) == 1 and next(iter(obj)) in ("pipe", "object", "list", "lit"))
+        or (set(obj) == {"oxide_ir", "integrations", "schema"} and _looks_like_ir(obj["schema"]))
+        or (set(obj) == {"defs", "schema"} and isinstance(obj["defs"], Mapping) and _looks_like_ir(obj["schema"]))
+    )
 
 
 def _contains_network_ops(ir_node: Any) -> bool:
@@ -406,6 +410,9 @@ def _leading_css_from_ir(expr_node: Any) -> Optional[str]:
     if isinstance(pipe, list) and pipe:
         first = pipe[0]
         if isinstance(first, Mapping):
+            call = first.get("call")
+            if isinstance(call, Mapping) and isinstance(call.get("args"), list) and call["args"]:
+                return _leading_css_from_ir(call["args"][0])
             if isinstance(first.get("css"), str) and first["css"].strip():
                 return first["css"].strip()
             ad = first.get("adaptive")
@@ -426,6 +433,9 @@ def derive_match_spec_from_ir(ir: Dict[str, Any], *, task: str = "default") -> O
     """
     if not isinstance(ir, Mapping):
         return None
+    for keys in ({"oxide_ir", "integrations", "schema"}, {"defs", "schema"}):
+        if set(ir) == keys and isinstance(ir["schema"], dict):
+            ir = ir["schema"]
     lead = _leading_css_from_ir(ir)
     if lead is not None:
         return TemplateMatchSpec(root_css=lead, max_roots=None, task=task)

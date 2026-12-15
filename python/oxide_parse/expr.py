@@ -153,6 +153,78 @@ class Expr:
             spec["sample_rate"] = sample_rate
         return self._then({"adaptive": spec})
 
+    def call(self, name: str, *args: Any) -> "Expr":
+        """Pass the current expression to a registered extension as its first argument.
+
+        Examples:
+            >>> from oxide_parse import T
+            >>> T.call("shop:discount", 2)
+            call('shop:discount', T, 2)
+        """
+        from .extensions import call
+
+        return call(name, self, *args)
+
+    def pipe(self, function: Any, *args: Any) -> "Expr":
+        """Pass this expression as the first argument of a portable function.
+
+        Examples:
+            >>> from oxide_parse import T
+            >>> callable(T.pipe)
+            True
+        """
+        from .functions import _Function
+
+        from .integrations import _BoundCall
+
+        if isinstance(function, _BoundCall) and not args:
+            return function(self)
+        if not isinstance(function, _Function):
+            raise TypeError("pipe expects an @fn function or bound integration")
+        return function(self, *args)
+
+    def let_(self, bindings: Dict[str, Any], body: Any) -> "Expr":
+        """Evaluate named values once in order, then run body on the same input.
+
+        Examples:
+            >>> from oxide_parse import T, compile
+            >>> schema = T.let_({"tax": T["rate"]}, T["prices"].map(T * T.var("tax")))
+            >>> compile(schema, backend="json").extract({"rate": 2, "prices": [4, 6]})
+            [8, 12]
+        """
+        if not isinstance(bindings, dict) or not bindings:
+            raise ValueError("let_ expects a non-empty dictionary of bindings")
+        for name in bindings:
+            if not isinstance(name, str) or not name.isascii() or not name.isidentifier():
+                raise ValueError(f"invalid binding name {name!r}")
+        values = {name: _fragment(value) for name, value in bindings.items()}
+        return self._then({"let": {"bindings": values, "body": _fragment(body)}})
+
+    def var(self, name: str) -> "Expr":
+        """Read the nearest enclosing binding with this name.
+
+        Examples:
+            >>> from oxide_parse import T, compile
+            >>> compile(T.let_({"x": 5}, T.var("x") + 1), backend="json").extract({})
+            6
+        """
+        if not isinstance(name, str) or not name.isascii() or not name.isidentifier():
+            raise ValueError(f"invalid variable name {name!r}")
+        return self._then({"var": name})
+
+    def calc(self, formula: str) -> "Expr":
+        """Compile a numeric formula. Use . for the current value and $name for let_ bindings.
+
+        Examples:
+            >>> from oxide_parse import T, compile
+            >>> plan = compile(T.calc("let x = parse_int(hex, 16); bitand(x, 255)"), backend="json")
+            >>> plan.extract({"hex": "#1122ff"})
+            255.0
+        """
+        if not isinstance(formula, str):
+            raise TypeError("calc expects a formula string")
+        return self._then({"calc": formula})
+
     def xpath(self, selector: str) -> "Expr":
         """Evaluate XPath on DOM nodes or a compiled calculation on extracted values.
 
@@ -297,7 +369,7 @@ class Expr:
     def _extreme(self, op: str, key: Any, unique: builtins.bool) -> "Expr":
         if not isinstance(unique, builtins.bool):
             raise TypeError("unique must be a boolean")
-        spec: dict[str, Any] = {"key": to_ir(key)}
+        spec: dict[str, Any] = {"key": _fragment(key)}
         if unique:
             spec["unique"] = True
         return self._then({op: spec})
@@ -651,7 +723,7 @@ class Expr:
             >>> compile(T.css("a").attr("href").url(schemes=("http", "https"))).extract('<a href="javascript:alert(1)">x</a>') is None
             True
         """
-        spec: Dict[str, Any] = {} if base is None else {"base": to_ir(base)}
+        spec: Dict[str, Any] = {} if base is None else {"base": _fragment(base)}
         if schemes is not None:
             if isinstance(schemes, (str, bytes)) or not isinstance(schemes, Sequence):
                 raise TypeError("url(): schemes must be a sequence of scheme names")
@@ -1104,10 +1176,10 @@ class Expr:
             [1, 3]
         """
         if on_error is None or on_error == "raise":
-            return self._then({"map": to_ir(body)})
+            return self._then({"map": _fragment(body)})
         if on_error not in ("skip", "null"):
             raise ValueError('on_error must be "raise", "skip" or "null"')
-        return self._then({"map_opts": {"body": to_ir(body), "on_error": on_error}})
+        return self._then({"map_opts": {"body": _fragment(body), "on_error": on_error}})
 
     def flat_map(self, body: Any) -> "Expr":
         """Map `body` over each item and flatten nested lists/node sets one level.
@@ -1124,7 +1196,7 @@ class Expr:
             >>> compile(T.css("li").flat_map(T.text().split(","))).extract(html)
             ['a', 'b', 'c']
         """
-        return self._then({"flat_map": to_ir(body)})
+        return self._then({"flat_map": _fragment(body)})
 
     def filter(self, pred: Any) -> "Expr":
         """Keep items in a node set or list where `pred` evaluates truthy.
@@ -1141,7 +1213,7 @@ class Expr:
             >>> compile(T.css("li").filter(T.attr("data-on") == "1").map(T.text())).extract(html)
             ['A']
         """
-        return self._then({"filter": to_ir(pred)})
+        return self._then({"filter": _fragment(pred)})
 
     def unique(self, by: Any = None, *, keep: Literal["first", "last"] = "first") -> "Expr":
         """Deduplicate items in a list while preserving original order (null-safe).
@@ -1167,7 +1239,7 @@ class Expr:
             raise ValueError('unique(): keep must be "first" or "last"')
         spec: Dict[str, Any] = {}
         if by is not None:
-            spec["by"] = to_ir(by)
+            spec["by"] = _fragment(by)
         if keep != "first":
             spec["keep"] = keep
         return self._then({"unique": spec})
@@ -1190,7 +1262,7 @@ class Expr:
             >>> compile(T.css(".price").text().default("N/A")).extract("<p>No price</p>")
             'N/A'
         """
-        return self._then({"default": to_ir(value)})
+        return self._then({"default": _fragment(value)})
 
     def required(self) -> "Expr":
         """Fail extraction with a field-path error if the incoming value is missing (`None` or empty node set).
@@ -1238,7 +1310,7 @@ class Expr:
             >>> compile(T.css("a").map(coalesce(T.attr("data-name"), T.attr("title"), T.text()))).extract(html)
             ['Full Title']
         """
-        return self._then({"coalesce": [to_ir(a) for a in alternatives]})
+        return self._then({"coalesce": [_fragment(a) for a in alternatives]})
 
     # -- strings -----------------------------------------------------------
     def strip(self) -> "Expr":
@@ -1526,10 +1598,10 @@ class Expr:
             ['1', '2']
         """
         if fragment is None:
-            return self._then({"parse_html": to_ir(schema)})
+            return self._then({"parse_html": _fragment(schema)})
         if not isinstance(fragment, str) or not fragment:
             raise ValueError("parse_html(): fragment must be a non-empty tag name string")
-        return self._then({"parse_html": {"schema": to_ir(schema), "fragment": fragment}})
+        return self._then({"parse_html": {"schema": _fragment(schema), "fragment": fragment}})
 
     def link_header(self, rel: Optional[str] = "next") -> "Expr":
         """Parse an HTTP `Link` header string (RFC 8288) into a URL or `{rel: url}` map.
@@ -1896,7 +1968,7 @@ class Expr:
             >>> compile(T.css("span").text().eq("OK")).extract("<span>OK</span>")
             True
         """
-        return self._then({"eq": to_ir(other)})
+        return self._then({"eq": _fragment(other)})
 
     def ne(self, other: Any) -> "Expr":
         """Compare inequality against `other` (also exposed as `expr != other`).
@@ -1912,7 +1984,7 @@ class Expr:
             >>> compile(T.css("span").text().ne("Sold out")).extract("<span>In stock</span>")
             True
         """
-        return self._then({"ne": to_ir(other)})
+        return self._then({"ne": _fragment(other)})
 
     def contains(self, other: Any) -> "Expr":
         """Check substring, list membership, or dict key containment against `other`.
@@ -1928,7 +2000,7 @@ class Expr:
             >>> compile(T.css("p").text().contains("Sale")).extract("<p>Winter Sale</p>")
             True
         """
-        return self._then({"contains": to_ir(other)})
+        return self._then({"contains": _fragment(other)})
 
     def startswith(self, other: Any) -> "Expr":
         """Check whether a string starts with `other`.
@@ -1944,7 +2016,7 @@ class Expr:
             >>> compile(T.css("a").attr("href").startswith("https://")).extract('<a href="https://ex.test">x</a>')
             True
         """
-        return self._then({"starts_with": to_ir(other)})
+        return self._then({"starts_with": _fragment(other)})
 
     def endswith(self, other: Any) -> "Expr":
         """Check whether a string ends with `other`.
@@ -1960,7 +2032,7 @@ class Expr:
             >>> compile(T.css("a").attr("href").endswith(".pdf")).extract('<a href="/doc.pdf">x</a>')
             True
         """
-        return self._then({"ends_with": to_ir(other)})
+        return self._then({"ends_with": _fragment(other)})
 
     def not_(self) -> "Expr":
         """Logical negation of the current value (also written `~expr`).
@@ -1989,7 +2061,7 @@ class Expr:
             >>> compile(T.css(".in-stock").exists().and_(T.css(".price").exists())).extract('<i class="in-stock"></i><i class="price">5</i>')
             True
         """
-        return self._then({"and": to_ir(other)})
+        return self._then({"and": _fragment(other)})
 
     def or_(self, other: Any) -> "Expr":
         """Short-circuiting logical OR (also written `expr | other`), with `other` evaluated against current context.
@@ -2005,7 +2077,7 @@ class Expr:
             >>> compile(T.css(".a").exists().or_(T.css(".b").exists())).extract('<i class="b">1</i>')
             True
         """
-        return self._then({"or": to_ir(other)})
+        return self._then({"or": _fragment(other)})
 
     def if_(self, cond: Any, then: Any, otherwise: Any = None) -> "Expr":
         """Branch conditionally inside a schema without Python `if/else`.
@@ -2023,7 +2095,7 @@ class Expr:
             >>> compile(T.if_(T.css(".sale").exists(), "sale", "regular")).extract("<b class='sale'>!</b>")
             'sale'
         """
-        return self._then({"if": {"cond": to_ir(cond), "then": to_ir(then), "otherwise": to_ir(otherwise)}})
+        return self._then({"if": {"cond": _fragment(cond), "then": _fragment(then), "otherwise": _fragment(otherwise)}})
 
     def follow(
         self,
@@ -2069,9 +2141,9 @@ class Expr:
             raise ValueError('follow(): format must be "html", "json", or "xml"')
         if on_error not in ("raise", "null"):
             raise ValueError('follow(): on_error must be "raise" or "null"')
-        spec: Dict[str, Any] = {"request": to_ir(request), "schema": to_ir(schema)}
+        spec: Dict[str, Any] = {"request": _fragment(request), "schema": _fragment(schema)}
         if meta is not None:
-            spec["meta"] = to_ir(meta)
+            spec["meta"] = _fragment(meta)
         if format is not None:
             spec["format"] = format
         if on_error != "raise":
@@ -2131,9 +2203,9 @@ class Expr:
             raise ValueError('paginate(): keep must be "first" or "last"')
         if on_error not in ("raise", "stop", "null"):
             raise ValueError('paginate(): on_error must be "raise", "stop", or "null"')
-        spec: Dict[str, Any] = {"items": to_ir(items), "next": to_ir(next)}
+        spec: Dict[str, Any] = {"items": _fragment(items), "next": _fragment(next)}
         if meta is not None:
-            spec["meta"] = to_ir(meta)
+            spec["meta"] = _fragment(meta)
         if max_pages is not None:
             if isinstance(max_pages, builtins.bool) or not isinstance(max_pages, builtins.int) or max_pages < 1:
                 raise ValueError("max_pages must be a positive integer (>= 1)")
@@ -2143,7 +2215,7 @@ class Expr:
                 raise ValueError("max_items must be a positive integer (>= 1)")
             spec["max_items"] = max_items
         if unique_by is not None:
-            spec["unique_by"] = to_ir(unique_by)
+            spec["unique_by"] = _fragment(unique_by)
         if keep != "first":
             spec["keep"] = keep
         if on_error != "raise":
@@ -2152,28 +2224,28 @@ class Expr:
 
     # -- operators (sugar) -------------------------------------------------
     def __add__(self, other: Any) -> "Expr":
-        return self._then({"add": to_ir(other)})
+        return self._then({"add": _fragment(other)})
 
     def __sub__(self, other: Any) -> "Expr":
-        return self._then({"sub": to_ir(other)})
+        return self._then({"sub": _fragment(other)})
 
     def __mul__(self, other: Any) -> "Expr":
-        return self._then({"mul": to_ir(other)})
+        return self._then({"mul": _fragment(other)})
 
     def __truediv__(self, other: Any) -> "Expr":
-        return self._then({"div": to_ir(other)})
+        return self._then({"div": _fragment(other)})
 
     def __pow__(self, other: Any) -> "Expr":
-        return self._then({"pow": to_ir(other)})
+        return self._then({"pow": _fragment(other)})
 
     def __rsub__(self, other: Any) -> "Expr":
-        return self._then({"rsub": to_ir(other)})
+        return self._then({"rsub": _fragment(other)})
 
     def __rtruediv__(self, other: Any) -> "Expr":
-        return self._then({"rdiv": to_ir(other)})
+        return self._then({"rdiv": _fragment(other)})
 
     def __rpow__(self, other: Any) -> "Expr":
-        return self._then({"rpow": to_ir(other)})
+        return self._then({"rpow": _fragment(other)})
 
     __radd__ = __add__
     __rmul__ = __mul__
@@ -2231,12 +2303,22 @@ def to_ir(x: Any) -> dict:
         >>> to_ir({"title": T.css("h1").text()})
         {'object': {'title': {'pipe': [{'css': 'h1'}, 'text']}}}
     """
+    from .functions import _collect
+
+    from .integrations import _Packaged, _pack
+
+    if isinstance(x, _Packaged):
+        return _pack(to_ir(x.schema), x.integrations)
+    return _collect(_fragment(x))
+
+
+def _fragment(x: Any) -> dict:
     if isinstance(x, Expr):
         return {"pipe": x._steps()}
     if isinstance(x, dict):
-        return {"object": {str(k): to_ir(v) for k, v in x.items()}}
+        return {"object": {str(k): _fragment(v) for k, v in x.items()}}
     if isinstance(x, (list, tuple)):
-        return {"list": [to_ir(v) for v in x]}
+        return {"list": [_fragment(v) for v in x]}
     if x is None or isinstance(x, (bool, int, float, str)):
         return {"lit": x}
     raise TypeError(f"unsupported schema element of type {type(x).__name__}")
@@ -2244,6 +2326,39 @@ def to_ir(x: Any) -> dict:
 
 #: Root pipeline builder representing the current node (document root or active `.map()` item).
 T = Expr()
+
+
+def let_(bindings: Dict[str, Any], body: Any) -> Expr:
+    """Bind values in the current context.
+
+    Examples:
+        >>> from oxide_parse import T, let_, compile
+        >>> compile(let_({"x": 2}, T.var("x")), backend="json").extract({})
+        2
+    """
+    return T.let_(bindings, body)
+
+
+def var(name: str) -> Expr:
+    """Read a named value from an enclosing let_.
+
+    Examples:
+        >>> from oxide_parse import var
+        >>> var("price")
+        T.var('price')
+    """
+    return T.var(name)
+
+
+def calc(formula: str) -> Expr:
+    """Build a numeric calculation on the current value.
+
+    Examples:
+        >>> from oxide_parse import calc
+        >>> calc("sqrt(.)")
+        T.calc('sqrt(.)')
+    """
+    return T.calc(formula)
 
 
 def if_(cond: Any, then: Any, otherwise: Any = None) -> Expr:

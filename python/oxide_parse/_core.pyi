@@ -86,6 +86,7 @@ class Plan:
         adaptive_store: Optional[str] = None,
         adaptive_state: Optional[str] = None,
         engine_strict: bool = False,
+        extensions: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Compile a JSON IR string for `backend` (`auto`, `html`, `stream`, `lite`, `scraper`, `xml`, `json`)."""
 
@@ -126,3 +127,7 @@ class Plan:
 
     def forget_adaptive_keys(self, keys: List[str]) -> None:
         """Delete stored baseline and `#healed` fingerprints for `keys`."""
+
+
+def plugin_names(capsule: Any) -> List[str]:
+    """Check a trusted V1 plugin capsule and return its exported function names."""

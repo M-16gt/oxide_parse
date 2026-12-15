@@ -1,7 +1,8 @@
-use oxide_parse_core::{available, compile_with_options, Engine, Error, Expr, FileStore, MemoryStore, Session as CoreSession, Store, Value};
+use oxide_parse_core::{available, compile_with_extensions, Engine, Error, Expr, FileStore, MemoryStore, Session as CoreSession, Store, Value};
 use pyo3::conversion::IntoPyObject;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyList, PyString, PyTuple};
+mod extensions;
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -146,13 +147,14 @@ struct PyPlan {
 #[pymethods]
 impl PyPlan {
     #[new]
-    #[pyo3(signature = (ir_json, backend = "html", adaptive_store = None, adaptive_state = None, engine_strict = false))]
+    #[pyo3(signature = (ir_json, backend = "html", adaptive_store = None, adaptive_state = None, engine_strict = false, extensions = None))]
     fn new(
         ir_json: &str,
         backend: &str,
         adaptive_store: Option<&str>,
         adaptive_state: Option<&str>,
         engine_strict: bool,
+        extensions: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         let ir = Expr::from_json(ir_json).map_err(err)?;
         let store: Option<Arc<dyn Store>> = match (adaptive_store, adaptive_state) {
@@ -167,7 +169,8 @@ impl PyPlan {
             (None, Some(s)) => Some(Arc::new(MemoryStore::from_json(s).map_err(err)?)),
             (None, None) => None,
         };
-        let engine = compile_with_options(&ir, backend, store, engine_strict).map_err(err)?;
+        let registry = extensions.map(extensions::registry).transpose()?;
+        let engine = compile_with_extensions(&ir, backend, store, engine_strict, registry).map_err(err)?;
         Ok(PyPlan { engine: Arc::from(engine) })
     }
 
@@ -469,6 +472,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     #[cfg(feature = "lite")]
     m.add_function(wrap_pyfunction!(distill, m)?)?;
     m.add_function(wrap_pyfunction!(engines, m)?)?;
+    m.add_function(wrap_pyfunction!(extensions::plugin_names, m)?)?;
     m.add_class::<PyPlan>()?;
     m.add_class::<PySession>()?;
     m.add("OxideParseError", m.py().get_type::<OxideParseError>())?;

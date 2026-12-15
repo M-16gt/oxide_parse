@@ -42,4 +42,6 @@ jobs:
       - name: IR JSON Schema is up to date
         run: python scripts/gen_ir_schema.py --check
       - run: python -m pip install ".[toml]"
+      - name: Build the native extension fixture
+        run: python -m pip install ./examples/native_plugin
       - run: python -m pytest -q

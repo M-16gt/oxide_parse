@@ -1,4 +1,5 @@
 //! The engine registry: the backend-erased [`Engine`] trait and name-based compilation.
+use crate::extensions::Registry;
 use crate::adaptive::{AdaptiveMiss, SampleTracker, Store};
 use crate::error::{Error, ErrorInfo, Result};
 use std::sync::Arc;
@@ -142,56 +143,64 @@ fn missing(name: &str, feature: &str) -> Error {
 }
 
 #[allow(unused_variables, unreachable_code)]
-fn scraper(ir: &Expr, store: Option<Arc<dyn Store>>) -> Result<Box<dyn Engine>> {
+fn scraper(ir: &Expr, store: Option<Arc<dyn Store>>, registry: Registry) -> Result<Box<dyn Engine>> {
     #[cfg(feature = "engine-scraper")]
     {
-        return Ok(Box::new(crate::engines::scraper::compile_with(ir, store)?));
+        use crate::engines::scraper::HtmlDom;
+        let plan = crate::Plan::compile_with_opts::<HtmlDom<'static>>(ir, store, "scraper", None, registry)?;
+        return Ok(Box::new(plan));
     }
     Err(missing("scraper", "engine-scraper"))
 }
 
 #[allow(unused_variables, unreachable_code)]
-fn lite(ir: &Expr, store: Option<Arc<dyn Store>>) -> Result<Box<dyn Engine>> {
+fn lite(ir: &Expr, store: Option<Arc<dyn Store>>, registry: Registry) -> Result<Box<dyn Engine>> {
     #[cfg(feature = "engine-lite")]
     {
-        return Ok(Box::new(crate::engines::lite::compile_with(ir, store)?));
+        use crate::engines::lite::LiteDom;
+        let plan = crate::Plan::compile_with_opts::<LiteDom<'static, 'static>>(ir, store, "lite", Some("lite"), registry)?;
+        return Ok(Box::new(plan));
     }
     Err(missing("lite", "engine-lite"))
 }
 
 #[allow(unused_variables, unreachable_code)]
-fn stream(ir: &Expr, _store: Option<Arc<dyn Store>>) -> Result<Box<dyn Engine>> {
+fn stream(ir: &Expr, _store: Option<Arc<dyn Store>>, registry: Registry) -> Result<Box<dyn Engine>> {
     #[cfg(feature = "engine-stream")]
     {
-        return Ok(Box::new(crate::engines::stream::StreamPlan::compile(ir)?));
+        return Ok(Box::new(crate::engines::stream::StreamPlan::with_registry(ir, registry)?));
     }
     Err(missing("stream", "engine-stream"))
 }
 
 #[allow(unused_variables, unreachable_code)]
-fn json(ir: &Expr, store: Option<Arc<dyn Store>>) -> Result<Box<dyn Engine>> {
+fn json(ir: &Expr, store: Option<Arc<dyn Store>>, registry: Registry) -> Result<Box<dyn Engine>> {
     #[cfg(feature = "engine-json")]
     {
-        return Ok(Box::new(crate::engines::json::compile_with(ir, store)?));
+        use crate::engines::json::JsonDom;
+        let plan = crate::Plan::compile_with_opts::<JsonDom<'static>>(ir, store, "json", None, registry)?;
+        return Ok(Box::new(plan));
     }
     Err(missing("json", "engine-json"))
 }
 
 #[allow(unused_variables, unreachable_code)]
-fn xml(ir: &Expr, store: Option<Arc<dyn Store>>) -> Result<Box<dyn Engine>> {
+fn xml(ir: &Expr, store: Option<Arc<dyn Store>>, registry: Registry) -> Result<Box<dyn Engine>> {
     #[cfg(feature = "engine-lite")]
     {
-        return Ok(Box::new(crate::engines::lite::compile_xml_with(ir, store)?));
+        use crate::engines::lite::LiteDom;
+        let plan = crate::Plan::compile_with_opts::<LiteDom<'static, 'static>>(ir, store, "xml", None, registry)?;
+        return Ok(Box::new(crate::engines::lite::XmlPlan(plan)));
     }
     Err(missing("xml", "engine-lite"))
 }
 
 /// `html`: the first HTML DOM engine that is compiled in (scraper, then lite).
 #[allow(unused_variables, unreachable_code)]
-fn html_opts(ir: &Expr, store: Option<Arc<dyn Store>>, strict: bool) -> Result<Box<dyn Engine>> {
+fn html_opts(ir: &Expr, store: Option<Arc<dyn Store>>, strict: bool, registry: Registry) -> Result<Box<dyn Engine>> {
     #[cfg(feature = "engine-scraper")]
     {
-        return match scraper(ir, store.clone()) {
+        return match scraper(ir, store.clone(), registry.clone()) {
             Ok(e) => Ok(e),
             // `:scope` and selectors handled only by `lite` (`:contains`, `:disabled`, `:enabled`, `:checked`,
             // `:any-link`, etc.) fall back to `lite` on `html` / `auto` unless `strict` is enabled
@@ -201,14 +210,14 @@ fn html_opts(ir: &Expr, store: Option<Arc<dyn Store>>, strict: bool) -> Result<B
                     && (e.to_string().contains(":scope")
                         || e.to_string().contains("UnsupportedPseudoClassOrElement")) =>
             {
-                lite(ir, store)
+                lite(ir, store, registry)
             }
             Err(e) => Err(e),
         };
     }
     #[cfg(all(not(feature = "engine-scraper"), feature = "engine-lite"))]
     {
-        return lite(ir, store);
+        return lite(ir, store, registry);
     }
     Err(missing("html", "engine-scraper or engine-lite"))
 }
@@ -274,6 +283,7 @@ struct AutoStreamEngine {
     stream: crate::engines::stream::StreamPlan,
     ir: Expr,
     store: Option<Arc<dyn Store>>,
+    registry: Registry,
     dom_fallback: std::sync::OnceLock<Box<dyn Engine>>,
     strict: bool,
 }
@@ -284,7 +294,7 @@ impl AutoStreamEngine {
         if let Some(eng) = self.dom_fallback.get() {
             return Ok(eng.as_ref());
         }
-        let compiled = html_opts(&self.ir, self.store.clone(), false)?;
+        let compiled = html_opts(&self.ir, self.store.clone(), false, self.registry.clone())?;
         Ok(self.dom_fallback.get_or_init(|| compiled).as_ref())
     }
 }
@@ -375,20 +385,29 @@ pub fn compile_with_options(
     store: Option<Arc<dyn Store>>,
     strict: bool,
 ) -> Result<Box<dyn Engine>> {
+    compile_with_extensions(ir, name, store, strict, None)
+}
+
+/// Compile with an explicit registry of trusted external functions.
+pub fn compile_with_extensions(
+    ir: &Expr, name: &str, store: Option<Arc<dyn Store>>, strict: bool,
+    registry: Option<Arc<dyn crate::ExtensionRegistry>>,
+) -> Result<Box<dyn Engine>> {
     match name {
-        "scraper" => scraper(ir, store),
-        "lite" => lite(ir, store),
-        "stream" => stream(ir, store),
-        "json" => json(ir, store),
-        "xml" => xml(ir, store),
-        "html" => html_opts(ir, store, strict),
+        "scraper" => scraper(ir, store, registry),
+        "lite" => lite(ir, store, registry),
+        "stream" => stream(ir, store, registry),
+        "json" => json(ir, store, registry),
+        "xml" => xml(ir, store, registry),
+        "html" => html_opts(ir, store, strict, registry),
         "auto" => {
             #[cfg(feature = "engine-stream")]
             {
-                match crate::engines::stream::StreamPlan::compile(ir) {
+                match crate::engines::stream::StreamPlan::with_registry(ir, registry.clone()) {
                     Ok(sp) => {
                         return Ok(Box::new(AutoStreamEngine {
                             stream: sp,
+                            registry,
                             ir: ir.clone(),
                             store,
                             dom_fallback: std::sync::OnceLock::new(),
@@ -400,7 +419,7 @@ pub fn compile_with_options(
                             return Err(e);
                         }
                         let reason = strip_compile_prefix(&e.to_string());
-                        let inner = html_opts(ir, store, false)?;
+                        let inner = html_opts(ir, store, false, registry)?;
                         return Ok(Box::new(FallbackEngine { inner, reason }));
                     }
                 }
@@ -410,7 +429,7 @@ pub fn compile_with_options(
                 if strict {
                     return Err(missing("stream", "engine-stream"));
                 }
-                html_opts(ir, store, false)
+                html_opts(ir, store, false, registry)
             }
         }
         other => Err(Error::Ir(format!(

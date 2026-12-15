@@ -1603,7 +1603,7 @@ wheels = [
 
 [[package]]
 name = "oxide-parse"
-version = "9.1.7.3"
+version = "9.1.8"
 source = { editable = "." }
 
 [package.optional-dependencies]

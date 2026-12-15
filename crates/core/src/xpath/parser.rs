@@ -101,6 +101,8 @@ impl XPathExpr {
 
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {
+    Semi,
+    IntDiv,
     Slash,
     DSlash,
     Dot,
@@ -136,6 +138,10 @@ fn is_name_char(c: char) -> bool {
 }
 
 fn lex(src: &str) -> Result<Vec<Tok>, String> {
+    lex_mode(src, false, false)
+}
+
+fn lex_mode(src: &str, formula: bool, calc: bool) -> Result<Vec<Tok>, String> {
     let chars: Vec<char> = src.chars().collect();
     let mut out = Vec::new();
     let mut i = 0;
@@ -144,6 +150,19 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
         let next = chars.get(i + 1).copied();
         match c {
             ' ' | '\t' | '\n' | '\r' => i += 1,
+            ';' if formula => { out.push(Tok::Semi); i += 1; }
+            '=' if formula && next == Some('=') => { out.push(Tok::Eq); i += 2; }
+            '%' if formula => { out.push(Tok::Name("mod".into())); i += 1; }
+            '/' if formula && next == Some('/') => { out.push(Tok::IntDiv); i += 2; }
+            '/' if formula => { out.push(Tok::Name("div".into())); i += 1; }
+            '$' if formula && next.is_some_and(is_name_start) => {
+                let start = i;
+                i += 2;
+                while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+                out.push(Tok::Name(chars[start..i].iter().collect()));
+            }
             '/' => {
                 if next == Some('/') {
                     out.push(Tok::DSlash);
@@ -158,7 +177,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                     out.push(Tok::DotDot);
                     i += 2;
                 } else if next.map_or(false, |n| n.is_ascii_digit()) {
-                    let (n, len) = lex_number(&chars[i..])?;
+                    let (n, len) = lex_number(&chars[i..], formula)?;
                     out.push(Tok::Number(n));
                     i += len;
                 } else {
@@ -256,7 +275,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                 i = j + 1;
             }
             d if d.is_ascii_digit() => {
-                let (n, len) = lex_number(&chars[i..])?;
+                let (n, len) = lex_number(&chars[i..], formula)?;
                 out.push(Tok::Number(n));
                 i += len;
             }
@@ -264,6 +283,10 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                 let mut j = i;
                 while j < chars.len() {
                     let cj = chars[j];
+                    if calc {
+                        if cj.is_alphanumeric() || cj == '_' { j += 1; continue; }
+                        break;
+                    }
                     if is_name_char(cj) {
                         j += 1;
                     } else if cj == ':' && chars.get(j + 1) == Some(&'*') {
@@ -284,7 +307,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
     Ok(out)
 }
 
-fn lex_number(chars: &[char]) -> Result<(f64, usize), String> {
+fn lex_number(chars: &[char], formula: bool) -> Result<(f64, usize), String> {
     let mut j = 0;
     while j < chars.len() && chars[j].is_ascii_digit() {
         j += 1;
@@ -294,6 +317,11 @@ fn lex_number(chars: &[char]) -> Result<(f64, usize), String> {
         while j < chars.len() && chars[j].is_ascii_digit() {
             j += 1;
         }
+    }
+    if formula && matches!(chars.get(j), Some('e' | 'E')) {
+        j += 1;
+        if matches!(chars.get(j), Some('+' | '-')) { j += 1; }
+        while chars.get(j).is_some_and(char::is_ascii_digit) { j += 1; }
     }
     let s: String = chars[..j].iter().collect();
     s.parse::<f64>().map(|n| (n, j)).map_err(|_| format!("bad number {s:?}"))
@@ -311,6 +339,7 @@ struct Parser {
     toks: Vec<Tok>,
     pos: usize,
     depth: usize,
+    formula: bool,
 }
 
 const NODE_TYPES: [&str; 4] = ["text", "node", "comment", "processing-instruction"];
@@ -452,6 +481,11 @@ impl Parser {
     fn parse_mul(&mut self) -> Result<Expr, String> {
         let mut l = self.parse_unary()?;
         loop {
+            if self.eat(&Tok::IntDiv) {
+                let r = self.parse_unary()?;
+                l = Expr::Func("idiv".into(), vec![l, r]);
+                continue;
+            }
             let op = if self.peek() == Some(&Tok::Star) {
                 BinOp::Mul
             } else if self.peek_name("div") {
@@ -469,6 +503,12 @@ impl Parser {
     }
 
     fn parse_unary(&mut self) -> Result<Expr, String> {
+        if self.formula && self.eat(&Tok::Plus) {
+            self.enter()?;
+            let e = self.parse_unary();
+            self.depth -= 1;
+            return e;
+        }
         if self.eat(&Tok::Minus) {
             self.enter()?;
             let e = self.parse_unary();
@@ -685,7 +725,7 @@ fn make_path(start: Start, steps: Vec<Step>) -> Result<Expr, String> {
 }
 
 pub fn parse(src: &str) -> Result<XPathExpr, String> {
-    parse_tokens(src, lex(src)?)
+    parse_tokens(src, lex(src)?, false)
 }
 
 pub(crate) fn algorithm_name(src: &str) -> Result<String, String> {
@@ -698,23 +738,56 @@ pub(crate) fn algorithm_name(src: &str) -> Result<String, String> {
     }
 }
 
-pub(super) fn parse_formula(src: &str) -> Result<XPathExpr, String> {
-    // Long left-associative chains are deep trees even without nested parentheses.
+/// Parse a sequence of assignments followed by the return expression.
+/// Limit each expression separately to bound the depth of left-associative trees.
+pub(super) fn parse_formula(src: &str, calc: bool) -> Result<(Vec<(String, Expr)>, Expr), String> {
     if src.len() > 4096 {
         return Err("formula exceeds 4096 bytes".into());
     }
-    let toks = lex(src)?;
-    if toks.len() > 128 {
-        return Err("formula exceeds 128 tokens".into());
+    let toks = lex_mode(src, true, calc)?;
+    if calc {
+        return parse_formula_body(&toks);
     }
-    parse_tokens(src, toks)
+    let [Tok::Name(name), Tok::LParen, body @ .., Tok::RParen] = toks.as_slice() else {
+        return Err("expected a single math:eval(...) call".into());
+    };
+    if name != "math:eval" {
+        return Err("expected math:eval".into());
+    }
+    parse_formula_body(body)
 }
 
-fn parse_tokens(src: &str, toks: Vec<Tok>) -> Result<XPathExpr, String> {
+fn parse_formula_body(body: &[Tok]) -> Result<(Vec<(String, Expr)>, Expr), String> {
+    let body = body.strip_suffix(&[Tok::Semi]).unwrap_or(body);
+    let mut parts = body.rsplit(|t| *t == Tok::Semi);
+    let parse = |tokens: &[Tok]| {
+        if tokens.len() > 125 {
+            return Err("formula expression exceeds 128 tokens including math:eval(...)".into());
+        }
+        parse_tokens("", tokens.to_vec(), true).map(|p| p.expr)
+    };
+    let result = parse(parts.next().unwrap_or_default())?;
+    let mut locals = Vec::new();
+    for part in parts.rev() {
+        let [Tok::Name(kw), Tok::Name(key), Tok::Eq, rhs @ ..] = part else {
+            return Err("expected let name = expression;".into());
+        };
+        if kw != "let" || !key.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            return Err("invalid let binding".into());
+        }
+        if locals.len() >= 32 {
+            return Err("formula exceeds 32 local bindings".into());
+        }
+        locals.push((key.clone(), parse(rhs)?));
+    }
+    Ok((locals, result))
+}
+
+fn parse_tokens(src: &str, toks: Vec<Tok>, formula: bool) -> Result<XPathExpr, String> {
     if toks.is_empty() {
         return Err("empty XPath".into());
     }
-    let mut p = Parser { toks, pos: 0, depth: 0 };
+    let mut p = Parser { toks, pos: 0, depth: 0, formula };
     let expr = p.parse_or()?;
     if p.pos != p.toks.len() {
         return Err(format!("unexpected trailing token {:?}", p.toks[p.pos]));

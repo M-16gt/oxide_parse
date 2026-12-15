@@ -16,7 +16,7 @@ from typing import Any, Callable
 
 IND = 4
 _RENAME = {"if": "if_", "not": "not_", "and": "and_", "or": "or_", "starts_with": "startswith", "ends_with": "endswith"}
-_STR_ARG = {"css", "xpath", "attr", "has_attr", "meta", "key", "at", "split", "join"}
+_STR_ARG = {"calc", "var", "css", "xpath", "attr", "has_attr", "meta", "key", "at", "split", "join"}
 # Operations without arguments (whitelisted because output is executable Python source)
 _UNIT_OPS = {
     "text", "own_texts", "doctype", "main_content", "html", "inner_html", "parent", "children", "root", "index", "first", "last", "one", "count", "exists",
@@ -56,6 +56,9 @@ class _Prefixes:
         self.shared: set[int] = set()
         self.names: dict[int, str] = {}
         self.used = {target, "T"}
+        self.functions: set[str] = set()
+        self.external = False
+        self.call_name = "call"
         self.serial: dict[str, int] = {}
         self.bindings: list[str] = []
         self.collect = True
@@ -138,7 +141,27 @@ def _render(e: dict, lvl: int, shared: _Prefixes | None) -> str:
         while i < len(val):
             op = val[i]
             i += 1
-            if op == "neg":
+            if isinstance(op, dict) and set(op) == {"call"}:
+                from .functions import _identifier
+
+                if i != 1:
+                    raise ValueError("call must start a pipeline")
+                name = op["call"]["fn"]
+                args = ", ".join(render(a, lvl) for a in op["call"]["args"])
+                if isinstance(name, str) and ":" in name:
+                    from .extensions import _name
+
+                    if shared is not None:
+                        shared.external = True
+                        shared.used.add(shared.call_name)
+                    symbol = shared.call_name if shared else "call"
+                    base = f"{symbol}({_name(name)!r}, {args})"
+                else:
+                    name = _identifier(name)
+                    if shared is not None and name not in shared.functions:
+                        raise ValueError(f"undefined portable function {name!r}")
+                    base = f"{name}({args})"
+            elif op == "neg":
                 base = f"(-{chain()})"
                 steps.clear()
             elif isinstance(op, dict) and len(op) == 1 and next(iter(op)) in _BINARY:
@@ -193,6 +216,9 @@ def _op(o: Any, lvl: int, render: Callable[[dict, int], str]) -> str:
         return f".{m}({arg!r})"
     if name in _EXPR_ARG:
         return f".{m}({render(arg, lvl)})"
+    if name == "let":
+        bindings = render({"object": arg["bindings"]}, lvl)
+        return f".let_({bindings}, {render(arg['body'], lvl)})"
     if name in ("min_by", "max_by"):
         unique = ", unique=True" if arg.get("unique") else ""
         return f".{name}({render(arg['key'], lvl)}{unique})"
@@ -332,12 +358,38 @@ def decompile(ir: dict, name: str = "schema") -> str:
     """
     if not name.isidentifier() or keyword.iskeyword(name):
         raise ValueError(f"target variable name must be a valid Python identifier, got {name!r}")
+    from .integrations import _unwrap
+
+    ir, plugins = _unwrap(ir)
+    header = "from oxide_parse import T"
     shared = _Prefixes(name)
+    if set(ir) == {"defs", "schema"}:
+        from .functions import _definitions
+
+        shared.functions.update(ir["defs"])
+        shared.used.update(shared.functions)
+        definitions = _definitions(ir["defs"])
+        imports = "import math\n" if "math." in definitions else ""
+        header = imports + "from oxide_parse import T, fn\n\n" + definitions
+        ir = ir["schema"]
+    while shared.call_name in shared.used:
+        shared.call_name += "_"
     body = _render(ir, 0, shared)
+    if shared.external:
+        symbol = "call" if shared.call_name == "call" else f"call as {shared.call_name}"
+        header = header.replace("from oxide_parse import T", f"from oxide_parse import T, {symbol}", 1)
     shared.finish()
     if shared.shared or any(len(line) > 88 for line in body.splitlines()):
         body = _render(ir, 0, shared)
     bindings = "\n".join(shared.bindings)
     if bindings:
         bindings += "\n\n"
-    return f"from oxide_parse import T\n\n{bindings}{name} = {body}\n"
+    if plugins:
+        symbol = "with_integrations"
+        while symbol in shared.used:
+            symbol += "_"
+        imported = symbol if symbol == "with_integrations" else f"with_integrations as {symbol}"
+        header = header.replace("from oxide_parse import T", f"from oxide_parse import T, {imported}", 1)
+        manifest = {item.name: item._spec() for item in plugins}
+        body = f"{symbol}({body}, {manifest!r})"
+    return f"{header}\n\n{bindings}{name} = {body}\n"

@@ -26,7 +26,10 @@ Examples:
 """
 from .crawl import CrawlPage, acrawl, canonicalize_url, crawl, guard_fetch, validate_fetch_url
 from .decompile import decompile
-from .expr import Expr, T, coalesce, follow, if_, paginate, to_ir
+from .expr import Expr, T, calc, coalesce, follow, if_, let_, paginate, to_ir, var
+from .functions import fn
+from .integrations import Integration, MissingIntegrationError, with_integrations
+from .extensions import call, load_plugin, register_plugin, udf, unregister
 from .formats import (
     FORMATS,
     FormatCodec,
@@ -93,6 +96,18 @@ __all__ = [
     "Expr",
     "to_ir",
     "if_",
+    "fn",
+    "Integration",
+    "MissingIntegrationError",
+    "with_integrations",
+    "call",
+    "udf",
+    "register_plugin",
+    "load_plugin",
+    "unregister",
+    "calc",
+    "let_",
+    "var",
     "coalesce",
     "follow",
     "paginate",
@@ -158,4 +173,4 @@ __all__ = [
     "DriftDetector",
     "mutate_html",
 ]
-__version__ = "9.1.7.3"
+__version__ = "9.1.8"

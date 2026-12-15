@@ -5,7 +5,7 @@
 mod parser;
 mod formula;
 
-pub(crate) use formula::Formula;
+pub(crate) use formula::{functions::Program, Formula};
 pub(crate) use parser::algorithm_name;
 
 pub use parser::{parse, XPathExpr};

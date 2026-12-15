@@ -30,6 +30,8 @@ pub mod url;
 pub mod xpath;
 
 mod algorithms;
+mod extensions;
+pub use extensions::{ExtensionFn, ExtensionRegistry};
 mod exec;
 mod jsjson;
 mod plan;
@@ -44,7 +46,7 @@ pub use markup::distill::{distill, distill_container, DistillOptions};
 
 pub use adaptive::{AdaptiveMiss, FileStore, MemoryStore, Store};
 pub use dom::{Dom, Walk};
-pub use engine::{available, compile, compile_with, compile_with_options, Detailed, Engine, EngineInfo};
+pub use engine::{available, compile, compile_with, compile_with_options, compile_with_extensions, Detailed, Engine, EngineInfo};
 pub use error::{Error, ErrorInfo, Result};
 pub use indexmap::IndexMap;
 pub use exec::{RepairRequest, Request, Session};

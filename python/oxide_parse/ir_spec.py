@@ -11,7 +11,11 @@ Examples:
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Dict, List, Tuple
+
+_GIT = re.compile(r"https://github\.com/([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9_][A-Za-z0-9_.-]*?)(?:\.git)?")
+_REV = re.compile(r"(?:[0-9a-fA-F]{40}|v?\d+(?:\.\d+){1,3}(?:[-+][A-Za-z0-9_.-]+)?)")
 
 # Field types: "str", "bool", "int", "uint", "posint", "float", "expr", "strlist", ("enum", (...)); trailing "?" allows null.
 # Unit operations are encoded as plain strings in "pipe": "text", "first", ...
@@ -20,7 +24,7 @@ UNIT_OPS: Tuple[str, ...] = (
     "len", "abs", "neg", "required", "non_empty", "strip", "lower", "upper", "int", "float", "bool", "parse_json", "not",
 )  # fmt: skip
 # `{"name": <value>}` operations with a single scalar argument
-STR_OPS: Tuple[str, ...] = ("css", "xpath", "key", "attr", "has_attr", "meta", "split", "join")
+STR_OPS: Tuple[str, ...] = ("css", "xpath", "calc", "var", "key", "attr", "has_attr", "meta", "split", "join")
 UINT_OPS: Tuple[str, ...] = ("at",)
 EXPR_OPS: Tuple[str, ...] = (
     "map", "flat_map", "filter", "default", "eq", "ne", "contains", "starts_with", "ends_with", "and", "or", "parse_html",
@@ -58,6 +62,8 @@ STRUCT_OPS: Dict[str, Dict[str, Tuple[Any, bool]]] = {
     "regex": {"pattern": ("str", True), "group": ("uint", False)},
     "regex_all": {"pattern": ("str", True), "group": ("uint", False)},
     "if": {"cond": ("expr", True), "then": ("expr", True), "otherwise": ("expr", True)},
+    "call": {"fn": ("str", True), "args": ("args", True)},
+    "let": {"bindings": ("bindings", True), "body": ("expr", True)},
     "min_by": {"key": ("expr", True), "unique": ("bool", False)},
     "max_by": {"key": ("expr", True), "unique": ("bool", False)},
     "unique": {"by": ("expr?", False), "keep": (("enum?", ("first", "last")), False)},
@@ -128,6 +134,20 @@ def _check_scalar(v: Any, t: Any, path: str, out: List[str]) -> None:
         return
     if base == "expr":
         _expr(v, path, out)
+    elif base == "args":
+        if not isinstance(v, list) or not 1 <= len(v) <= 32:
+            out.append(f"{path}: expected 1..32 function arguments")
+        else:
+            for i, arg in enumerate(v):
+                _expr(arg, f"{path}[{i}]", out)
+    elif base == "bindings":
+        if not isinstance(v, dict) or not 1 <= len(v) <= 64:
+            out.append(f"{path}: expected 1 to 64 bindings")
+        else:
+            for name, value in v.items():
+                if not isinstance(name, str) or not name.isascii() or not name.isidentifier():
+                    out.append(f"{path}: invalid binding name {name!r}")
+                _expr(value, f"{path}.{name}", out)
     elif base == "str":
         if not isinstance(v, str):
             out.append(f"{path}: expected a string, got {_kind(v)}")
@@ -167,6 +187,15 @@ def _op(op: Any, path: str, out: List[str]) -> None:
         return
     ((name, arg),) = op.items()
     here = f"{path}.{name}"
+    if name == "call" and isinstance(arg, dict):
+        fn = arg.get("fn")
+        if isinstance(fn, str) and ":" in fn:
+            from .extensions import _name
+
+            try:
+                _name(fn)
+            except ValueError as exc:
+                out.append(f"{here}.fn: {exc}")
     if name in UNIT_OPS:
         if arg is not None:
             out.append(f"{here}: takes no argument (write {name!r})")
@@ -221,6 +250,8 @@ def _expr(e: Any, path: str, out: List[str]) -> None:
             out.append(f"{path}.pipe: expected a list of operations, got {_kind(body)}")
             return
         for i, op in enumerate(body):
+            if i and isinstance(op, dict) and "call" in op:
+                out.append(f"{path}[{i}].call: call must start a pipeline")
             _op(op, f"{path}[{i}]", out)
     elif kind == "object":
         if not isinstance(body, dict):
@@ -259,6 +290,20 @@ def validate_structure(ir: Any) -> List[str]:
     """
     out: List[str] = []
     try:
+        from .integrations import _unwrap
+
+        try:
+            ir, _ = _unwrap(ir)
+        except (ValueError, TypeError) as exc:
+            return [f"$.integrations: {exc}"]
+        if isinstance(ir, dict) and set(ir) == {"defs", "schema"}:
+            from .functions import _definitions
+
+            try:
+                _definitions(ir["defs"])
+            except (ValueError, TypeError, OverflowError) as exc:
+                out.append(f"$.defs: {exc}")
+            ir = ir["schema"]
         _expr(ir, "$", out)
     except RecursionError:
         out.append("$: IR is nested too deeply or contains a cycle")
@@ -275,6 +320,14 @@ def _schema_of(t: Any) -> Dict[str, Any]:
         base = t[:-1] if optional else t
     if base == "expr":
         s: Dict[str, Any] = {"$ref": "#/$defs/expr"}
+    elif base == "args":
+        s = {"type": "array", "minItems": 1, "maxItems": 32, "items": {"$ref": "#/$defs/expr"}}
+    elif base == "bindings":
+        s = {
+            "type": "object", "minProperties": 1, "maxProperties": 64,
+            "propertyNames": {"pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
+            "additionalProperties": {"$ref": "#/$defs/expr"},
+        }
     elif base == "str":
         s = {"type": "string"}
     elif base == "bool":
@@ -350,11 +403,52 @@ def build_schema() -> Dict[str, Any]:
         "$id": "https://raw.githubusercontent.com/M-16gt/oxide_parse/main/python/oxide_parse/ir.schema.json",
         "title": "oxide_parse IR",
         "description": "An extraction schema as data: what `oxide_parse.to_ir(...)` produces and `compile(...)` accepts.",
-        "$ref": "#/$defs/expr",
+        "oneOf": [{"$ref": "#/$defs/expr"}, {"$ref": "#/$defs/program"}, {"$ref": "#/$defs/package"}],
         "$defs": {
+            "package": {
+                "type": "object", "required": ["oxide_ir", "integrations", "schema"], "additionalProperties": False,
+                "properties": {
+                    "oxide_ir": {"const": "1.0"},
+                    "schema": {"oneOf": [{"$ref": "#/$defs/expr"}, {"$ref": "#/$defs/program"}]},
+                    "integrations": {"type": "object", "minProperties": 1, "maxProperties": 64,
+                                     "propertyNames": {"pattern": "^[A-Za-z][A-Za-z0-9_]*$"},
+                                     "additionalProperties": {"$ref": "#/$defs/integration"}},
+                },
+            },
+            "integration": {
+                "type": "object", "required": ["git", "rev"], "additionalProperties": False,
+                "properties": {
+                    "git": {"type": "string", "pattern": "^" + _GIT.pattern + "$"},
+                    "rev": {"type": "string", "pattern": "^" + _REV.pattern + "$"},
+                    "sha256": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"},
+                },
+            },
+            "program": {
+                "type": "object", "required": ["defs", "schema"], "additionalProperties": False,
+                "properties": {
+                    "schema": {"$ref": "#/$defs/expr"},
+                    "defs": {"type": "object", "minProperties": 1, "maxProperties": 64,
+                             "additionalProperties": {"$ref": "#/$defs/function"}},
+                },
+            },
+            "function": {
+                "type": "object", "required": ["params", "body", "result"], "additionalProperties": False,
+                "properties": {
+                    "params": {"type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": True, "items": {"type": "string"}},
+                    "body": {"type": "array", "items": {"type": "array", "minItems": 2, "maxItems": 2, "prefixItems": [
+                        {"type": "array", "minItems": 1, "maxItems": 32, "items": {"type": "string"}}, {"$ref": "#/$defs/term"}]}},
+                    "result": {"$ref": "#/$defs/term"},
+                },
+            },
+            "term": {"oneOf": [{"type": "number"}, {"type": "string"},
+                     {"type": "array", "minItems": 2, "maxItems": 33, "prefixItems": [{"type": "string"}], "items": {"$ref": "#/$defs/term"}}]},
             "expr": {
                 "oneOf": [
-                    {"type": "object", "properties": {"pipe": {"type": "array", "items": {"$ref": "#/$defs/op"}}}, "required": ["pipe"], "additionalProperties": False},
+                    {"type": "object", "properties": {"pipe": {
+                        "type": "array",
+                        "prefixItems": [{"$ref": "#/$defs/op"}],
+                        "items": {"$ref": "#/$defs/op", "not": {"type": "object", "required": ["call"]}},
+                    }}, "required": ["pipe"], "additionalProperties": False},
                     {"type": "object", "properties": {"object": {"type": "object", "additionalProperties": {"$ref": "#/$defs/expr"}}}, "required": ["object"], "additionalProperties": False},
                     {"type": "object", "properties": {"list": {"type": "array", "items": {"$ref": "#/$defs/expr"}}}, "required": ["list"], "additionalProperties": False},
                     {"type": "object", "properties": {"lit": {}}, "required": ["lit"], "additionalProperties": False},

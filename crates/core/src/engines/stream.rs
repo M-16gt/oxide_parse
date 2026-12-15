@@ -238,7 +238,10 @@ fn is_value_expr(e: &CExpr) -> bool {
 /// including `map` / `filter` / `if` / ... whose nested expressions are value-only too.
 fn is_value_op(op: &COp) -> bool {
     match op {
-        COp::Formula(_)
+        COp::Call { args, .. } | COp::External { args, .. } => args.iter().all(is_value_expr),
+        COp::Let { bindings, body } => bindings.iter().all(is_value_expr) && is_value_expr(body),
+        COp::Var(_)
+        | COp::Formula(_)
         | COp::Algorithm(_)
         | COp::Strip
         | COp::Lower
@@ -313,7 +316,11 @@ fn check_sel(sels: &[Selector], i: usize) -> std::result::Result<(), String> {
 }
 
 fn check_tail(name: &str, rest: &[COp]) -> std::result::Result<(), String> {
-    if rest.iter().all(is_value_op) {
+    // run_tail has the captured value, but no enclosing DOM node. Nested
+    // collection operations and let bindings establish their own contexts.
+    if crate::exec::ops_use_ctx(rest) {
+        Err(format!("field `{name}`: expression after capture reads the outer DOM context"))
+    } else if rest.iter().all(is_value_op) {
         Ok(())
     } else {
         Err(format!("field `{name}`: an operation after the capture needs the DOM"))
@@ -333,6 +340,24 @@ fn analyze_field(name: &str, e: &CExpr, in_item: bool, sels: &[Selector]) -> std
         CExpr::Pipe(ops) => ops,
         _ => return Err(format!("field `{name}`: nested objects/lists need the DOM")),
     };
+    // A call over one capture and literal parameters needs no DOM.
+    // Replace the first operand with the value bound by the tail's Let.
+    if let [first @ (COp::Call { .. } | COp::External { .. }), rest @ ..] = ops.as_slice() {
+        let mut call = first.clone();
+        if let COp::Call { args, .. } | COp::External { args, .. } = &mut call {
+            if let [input, constants @ ..] = args.as_mut_slice() {
+                if constants.iter().all(|arg| matches!(arg, CExpr::Lit(_))) {
+                    let mut field = analyze_field(name, input, in_item, sels)?;
+                    check_tail(name, rest)?;
+                    *input = CExpr::Pipe(Vec::new());
+                    field.tail.push(COp::Let { bindings: Vec::new(), body: CExpr::Pipe(vec![call]) });
+                    field.tail.extend_from_slice(rest);
+                    field.fast_tail = FastTail::Generic;
+                    return Ok(field);
+                }
+            }
+        }
+    }
     if matches!(ops.first(), Some(COp::Meta(_))) {
         check_tail(name, ops)?;
         return Ok(Field {
@@ -705,7 +730,11 @@ pub(crate) enum StreamOutcome {
 impl StreamPlan {
     /// Compile `ir`. Fails (with a reason) if the schema is not streamable.
     pub fn compile(ir: &Expr) -> Result<StreamPlan> {
-        let base = lite::compile_for_stream(ir)?;
+        Self::with_registry(ir, None)
+    }
+
+    pub(crate) fn with_registry(ir: &Expr, registry: crate::extensions::Registry) -> Result<StreamPlan> {
+        let base = lite::compile_for_stream(ir, registry)?;
         let prog = analyze(&base)
             .map_err(|why| Error::Compile { path: "$".to_string(), msg: format!("schema cannot be streamed: {why}") })?;
         let mut tails = Plan::empty();

@@ -43,12 +43,24 @@ pub enum OnError {
 /// assert!(ir.to_json().contains("h1"));
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Expr {
     Pipe(Vec<Op>),
     Object(IndexMap<String, Expr>),
     List(Vec<Expr>),
     Lit(serde_json::Value),
+    #[serde(untagged)]
+    Program { defs: IndexMap<String, FunctionDef>, schema: Box<Expr> },
+}
+
+/// Closed numeric function. The body consists of ordered assignments to single
+/// names or tuples of names. Expression arrays are data, never executable source.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FunctionDef {
+    pub params: Vec<String>,
+    pub body: Vec<(Vec<String>, serde_json::Value)>,
+    pub result: serde_json::Value,
 }
 
 /// Specification for `parse_html`: plain schema or schema + fragment context.
@@ -87,6 +99,10 @@ pub enum Op {
     // navigation
     Css(String),
     Xpath(String),
+    Calc(String),
+    Call { #[serde(rename = "fn")] name: String, args: Vec<Expr> },
+    Let { bindings: IndexMap<String, Expr>, body: Box<Expr> },
+    Var(String),
     Parent,
     Children,
     Root,
@@ -452,9 +468,59 @@ pub enum Op {
     },
 }
 
+// The registry belongs to the host. Source metadata is never used for
+// resolving code in the Rust core.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Package {
+    oxide_ir: String,
+    integrations: IndexMap<String, IntegrationSpec>,
+    schema: Expr,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IntegrationSpec {
+    git: String,
+    rev: String,
+    #[serde(default)]
+    sha256: Option<String>,
+}
+
+impl Package {
+    fn into_expr(self) -> Result<Expr> {
+        if self.oxide_ir != "1.0" {
+            return Err(Error::Ir("expected oxide_ir version 1.0".into()));
+        }
+        if !(1..=64).contains(&self.integrations.len()) {
+            return Err(Error::Ir("expected 1..64 integrations".into()));
+        }
+        for (name, spec) in self.integrations {
+            if !crate::extensions::qualified(&format!("{name}:entry"))
+                || spec.git.is_empty()
+                || spec.rev.is_empty()
+                || spec.sha256.as_ref().is_some_and(|s| {
+                    s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+            {
+                return Err(Error::Ir(format!("invalid integration {name:?}")));
+            }
+        }
+        Ok(self.schema)
+    }
+}
+
 impl Expr {
+    /// Parse bare IR or unwrap an oxide_ir 1.0 package. Only the executable
+    /// schema is retained. The host still supplies any external functions.
     pub fn from_json(s: &str) -> Result<Expr> {
-        serde_json::from_str(s).map_err(|e| Error::Ir(e.to_string()))
+        match serde_json::from_str(s) {
+            Ok(expr) => Ok(expr),
+            Err(original) => match serde_json::from_str::<Package>(s) {
+                Ok(package) => package.into_expr(),
+                Err(_) => Err(Error::Ir(original.to_string())),
+            },
+        }
     }
     pub fn try_to_json(&self) -> Result<String> {
         serde_json::to_string(self).map_err(|e| Error::Ir(e.to_string()))
@@ -470,11 +536,20 @@ impl Expr {
     }
     #[cfg(feature = "yaml")]
     pub fn from_yaml(s: &str) -> Result<Expr> {
-        serde_yaml::from_str(s).map_err(|e| Error::Ir(e.to_string()))
+        match serde_yaml::from_str(s) {
+            Ok(expr) => Ok(expr),
+            Err(original) => match serde_yaml::from_str::<Package>(s) {
+                Ok(package) => package.into_expr(),
+                Err(_) => Err(Error::Ir(original.to_string())),
+            },
+        }
     }
     #[cfg(feature = "yaml")]
     pub fn try_to_yaml(&self) -> Result<String> {
-        serde_yaml::to_string(self).map_err(|e| Error::Ir(e.to_string()))
+        // Use the shared IR mapping representation. YAML enum tags such
+        // as !pipe cannot be read by the untagged Program variant.
+        let ir = serde_json::to_value(self).map_err(|e| Error::Ir(e.to_string()))?;
+        serde_yaml::to_string(&ir).map_err(|e| Error::Ir(e.to_string()))
     }
     #[cfg(feature = "yaml")]
     pub fn to_yaml(&self) -> String {

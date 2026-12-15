@@ -33,8 +33,8 @@ gh auth login
 
 ```powershell
 git push origin main
-git tag v9.1.7.3
-git push origin v9.1.7.3
+git tag v9.1.8
+git push origin v9.1.8
 ```
 
 Публикация запускается после успешного прохождения всех сборок под платформы и тестовых заданий.

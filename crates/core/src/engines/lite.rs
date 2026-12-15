@@ -859,13 +859,13 @@ pub fn compile(ir: &Expr) -> Result<Plan<Selector>> {
 
 /// Like [`compile`] with a custom fingerprint store for `adaptive` selectors.
 pub fn compile_with(ir: &Expr, store: Option<std::sync::Arc<dyn crate::adaptive::Store>>) -> Result<Plan<Selector>> {
-    Plan::compile_with_opts::<LiteDom<'static, 'static>>(ir, store, "lite", Some("lite"))
+    Plan::compile_with_opts::<LiteDom<'static, 'static>>(ir, store, "lite", Some("lite"), None)
 }
 
 /// Compile for `StreamPlan` analysis without pinning nested `parse_html` sub-plans to `lite`.
 #[cfg(feature = "engine-stream")]
-pub(crate) fn compile_for_stream(ir: &Expr) -> Result<Plan<Selector>> {
-    Plan::compile_with_opts::<LiteDom<'static, 'static>>(ir, None, "lite", None)
+pub(crate) fn compile_for_stream(ir: &Expr, registry: crate::extensions::Registry) -> Result<Plan<Selector>> {
+    Plan::compile_with_opts::<LiteDom<'static, 'static>>(ir, None, "lite", None, registry)
 }
 
 impl Engine for Plan<Selector> {
@@ -971,7 +971,7 @@ impl Engine for Plan<Selector> {
 }
 
 /// Compiled extraction plan that parses source text with the native zero-copy XML parser.
-pub struct XmlPlan(Plan<Selector>);
+pub struct XmlPlan(pub(crate) Plan<Selector>);
 
 /// Compile an IR expression for the `xml` engine.
 pub fn compile_xml_with(

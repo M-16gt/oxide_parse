@@ -101,7 +101,101 @@ Use `.` for the current value and a bare name for a record field. Convert text w
 - Numbers use `f64`. Operators are `+`, `-`, `*`, `div`, `mod`. Space subtraction as `a - b` because `a-b` is a field name.
 - Functions include `abs`, `sqrt`, `pow(x, y)`, `round`, `floor` and `ceiling`. List functions take a field or `.`. Use `sum`, `min`, `max`, `mean`, `stddev` (population) or `count` (all items).
 - Missing inputs, nonnumeric operands, division by zero and nonfinite results yield `None`. Use `.default()` or `.required()` as usual. For empty lists only `sum` and `count` return zero.
-- The full expression is limited to 4096 bytes and 128 tokens. Invalid syntax and unknown functions fail at compile time.
+- The complete `math:eval(...)` call is limited to 4096 bytes. Each expression may use up to 125 tokens plus the three wrapper tokens. Up to 32 local assignments are allowed.
+
+### Portable formulas and outer values
+
+`T.let_(bindings, body)` evaluates named values once per invocation in insertion order. Use `T.var("target")` in the DSL or `$target` in a formula. The body and bindings start from the same input. The nearest binding wins in nested scopes. A binding stores a value, so read an attribute or text before binding a DOM node. Keep the bindings in order when saving a schema.
+
+```python
+schema = T.let_(
+    {"target": T["budget"]},
+    T["offers"].min_by(T.calc("let d = price - $target; d * d"), unique=True)["id"],
+)
+data = {"budget": 10, "offers": [{"id": "A", "price": 4}, {"id": "B", "price": 11}]}
+assert compile(schema, backend="json").extract(data) == "B"
+```
+
+`T.calc(src)` and `T.xpath("math:eval(...)")` use the same Rust evaluator. Use `.` for the input, a bare name for a numeric field or local. In `calc`, `a-b` means subtraction. It accepts `+1.5e-3`, an optional trailing `;` and short-circuit `and` and `or`. In `math:eval`, an unspaced hyphen remains part of a field name. Comparisons return 1 or 0. Only the chosen branch of `if(test, yes, no)` runs. Invalid numeric results return `None`.
+
+- Integer operations include `parse_int(text, base)` for bases 2–36, `shl`, `shr`, `bitand`, `bitor`, `bitxor`, `idiv` (floor division) and `mod` (remainder). Base 16 accepts `#` and `0x` prefixes. Keep integers within 53 bits.
+- Math includes `cbrt`, `hypot`, `ln`, `exp`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `clamp` and two-argument `min` and `max`.
+- In `stream`, use these operations on captured values. For DOM selections inside `let_`, use `auto`, `lite` or `scraper`. Bind inside the child schema for `follow` or `paginate`. The example `examples/09_portable_oklab.py` saves a color-matching plan that runs without the author's Python helper.
+
+### Portable numeric functions
+
+Define the function in a `.py` file so `@fn` can read its source. Ordinary arguments run the Python function. Passing a DSL expression stores the function in the schema and runs it in Rust.
+
+```text
+from oxide_parse import T, compile, fn
+
+@fn
+def distance(price, budget):
+    d = price - budget
+    return d * d
+
+key = distance(T["price"], T.root()["budget"])
+plan = compile(T["offers"].min_by(key)["id"], backend="json")
+assert plan.extract({"budget": 9, "offers": [{"id": "A", "price": 8}]}) == "A"
+```
+
+Equivalently, use `T["price"].pipe(distance, T.root()["budget"])`. Supported constructs include positional parameters, assignments, tuple unpacking, arithmetic, comparisons, conditional expressions, `int(x, 16)`, selected `math` functions and calls to other `@fn` functions. Loops, recursion and arbitrary Python calls are forbidden. During extraction numbers use `f64`, invalid results give `None` and tuples become lists. Pure computations over root values and constants can be reused within a document. See `plan.explain()`.
+
+### External functions
+
+For calculations outside the `@fn` subset, register a synchronous function in your application. The schema stores its name and arguments. Register it again before loading the schema in another process. Pass only JSON-compatible values. In a threaded batch the function must support concurrent calls.
+
+```python
+from oxide_parse import T, compile, udf, unregister
+
+@udf("shop:normalize")
+def normalize(value, separator):
+    return separator.join(value.casefold().split())
+
+try:
+    schema = T.css("b").map(T.text().call("shop:normalize", "-"))
+    plan = compile({"items": schema}, backend="stream")
+    assert plan.extract("<b>Red  Apple</b>") == {"items": ["red-apple"]}
+finally:
+    unregister("shop:normalize")
+```
+
+Writing `normalize(T.text(), "-")` produces the same schema. Unknown names fail compilation. Handle exceptions with `map(..., on_error=...)`. Use a single capture and constant parameters in `stream`. For independent DOM selections choose `auto` or a DOM backend. See `examples/native_plugin` for a native accelerator. Calling `load_plugin("demo")` explicitly imports an installed `oxide_parse.plugins` entry point. Native functions take precedence at compilation. `unregister("demo:scale", native_only=True)` restores a registered Python fallback for new plans. Compiled plans keep their original function. Register trusted code only. Any loaded schema can invoke registered functions. Faulty native code can crash the process.
+
+### Sharing a schema with dependencies
+
+`Integration` describes a plugin source. Using `pipe(plugin.call(...))` adds it to the manifest automatically. You can also pass `integrations=[plugin]` to `compile`. The example uses a local function to run offline.
+
+```python
+from oxide_parse import Integration, Plan, T, compile, udf, unregister
+
+shop = Integration("shop", git="https://github.com/example/shop.git", rev="v1.0")
+
+@udf("shop:scale")
+def scale(value, factor):
+    return value * factor
+
+try:
+    schema = {"price": T.css("b").text().int().pipe(shop.call("scale", 3))}
+    plan = compile(schema, backend="auto")
+    restored = Plan.loads(plan.to_json(), backend="auto")
+    assert restored.extract("<b>7</b>") == {"price": 21}
+finally:
+    unregister("shop:scale")
+```
+
+`example/shop` is a placeholder. Declarative `.py` schemas may use `Integration(...)` and `shop.call(...)`. For a locally installed `oxide_parse.plugins` entry point, the application must first call `load_plugin("shop")`. The schema cannot call `load_plugin`. Both `validate_ir` and `oxide-parse validate` compile with placeholders for declared functions. They never load plugins or confirm availability.
+
+`Plan.load` uses registered functions and ready entries in the trusted local cache. A missing plugin raises `MissingIntegrationError`. Default loading uses no network. Before allowing installation, review the code and list trusted GitHub owners in `OXIDE_PARSE_TRUSTED_ORGS`, separated by commas. Installation and reuse from cache require the `sha256` of the ZIP at `codeload.github.com/<owner>/<repo>/zip/<rev>`. Supply a release tag or a full commit hash. For a full commit, also list the independently verified archive digest in `OXIDE_PARSE_TRUSTED_SHA256` (comma-separated). A digest from the schema alone cannot authenticate its author.
+
+Call `Plan.load("schema.json", auto_install=True)` or use the CLI. The `plugins sync` command builds and imports dependencies without extracting data. Plugins execute with the current user's privileges. Do not enable installation for unreviewed schemas.
+
+```sh
+oxide-parse plugins sync schema.json
+oxide-parse run schema.json page.html --install-integrations
+```
+
+The default cache is `~/.cache/oxide_parse/plugins`. Override it with `OXIDE_PARSE_PLUGIN_CACHE`. Each version loads separately. Use relative imports inside cached packages. The `uv` or `pip` installer does not download third-party dependencies. Prepare build tools, Python dependencies and the local Cargo dependencies first. An entry point can export an ABI v1 capsule, a function, a mapping of functions or a module containing `@udf` functions. For example, both `shop = "shop_plugin"` and `shop = "shop_plugin:scale"` expose `shop:scale` and `shop:offset` when both are declared with `@udf` in that module. Both functions remain available on repeated loads. Each new plan rechecks trust for cached plugins. A missing input skips the call and lets `.default(...)` apply. Builds use `--no-build-isolation`. Install the PEP 517 backend declared in `pyproject.toml` in the target environment first, for example `setuptools`, `hatchling` or `maturin`.
 
 ### Choose an item by a numeric key
 

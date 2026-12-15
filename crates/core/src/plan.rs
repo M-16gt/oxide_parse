@@ -77,6 +77,10 @@ pub(crate) enum COp {
     Select(usize),
     XPath(usize),
     Formula(Box<xpath::Formula>),
+    External { name: String, func: Arc<dyn crate::ExtensionFn>, args: Vec<CExpr> },
+    Call { program: Box<xpath::Program>, args: Vec<CExpr>, id: usize },
+    Let { bindings: Vec<CExpr>, body: CExpr },
+    Var(usize),
     Algorithm(&'static Algorithm),
     // Optional (slot, prefix length) for lazy reuse between sibling expressions.
     SelectFirst(usize, Option<(usize, usize)>),
@@ -339,7 +343,7 @@ impl<S> Plan<S> {
         store: Option<Arc<dyn Store>>,
         backend_name: &'static str,
     ) -> Result<Self> {
-        Self::compile_with_opts::<D>(ir, store, backend_name, None)
+        Self::compile_with_opts::<D>(ir, store, backend_name, None, None)
     }
 
     pub(crate) fn compile_with_opts<D: Dom<Sel = S>>(
@@ -347,6 +351,7 @@ impl<S> Plan<S> {
         store: Option<Arc<dyn Store>>,
         backend_name: &'static str,
         sub_html_backend: Option<&'static str>,
+        registry: crate::extensions::Registry,
     ) -> Result<Self> {
         let mut c = Compiler::<D> {
             sels: Vec::new(),
@@ -355,6 +360,10 @@ impl<S> Plan<S> {
             seen: HashMap::new(),
             shared_slots: 0,
             root_slots: 0,
+            scope: Vec::new(),
+            defs: indexmap::IndexMap::new(),
+            calls: 0,
+            registry,
             subs: Vec::new(),
             html_subs: Vec::new(),
             foreign_specs: Vec::new(),
@@ -441,6 +450,11 @@ impl<S> Plan<S> {
             COp::Adaptive { sel, key, mode, .. } => format!("adaptive[css {:?} key={key:?} mode={mode:?}]", self.sel_src[*sel]),
             COp::Repeated { min_items, similarity, .. } => format!("repeated(min_items={min_items}, similarity={similarity})"),
             COp::XPath(i) => format!("xpath[{:?}]", self.xpaths[*i].source()),
+            COp::Let { bindings, .. } => format!("let({} bindings)", bindings.len()),
+            COp::Var(slot) => format!("var(slot={slot})"),
+            COp::External { name, .. } => format!("extension({name})"),
+            COp::Call { program, .. } => format!("call({})", program.name),
+            COp::Formula(formula) if formula.calc => format!("calc({:?})", formula.source),
             COp::Formula(formula) => format!("xpath[{:?}]", formula.source),
             COp::Algorithm(algorithm) => format!("rust:call('{}')", algorithm.name),
             COp::SelectFirst(i, _) => self.sel_label("select_first", *i),
@@ -556,6 +570,9 @@ impl<S> Plan<S> {
     fn nested<'a>(op: &'a COp) -> Vec<(&'static str, &'a CExpr)> {
         match op {
             COp::Map(e) | COp::FlatMap(e) => vec![("body", e)],
+            COp::Call { args, .. } | COp::External { args, .. } => args.iter().map(|e| ("arg", e)).collect(),
+            COp::Let { bindings, body } => bindings.iter().map(|e| ("binding", e))
+                .chain(std::iter::once(("body", body))).collect(),
             COp::Arithmetic(_, rhs) => vec![("rhs", rhs)],
             COp::Extreme { key, .. } => vec![("key", key)],
             COp::Filter(e) => vec![("predicate", e)],
@@ -616,6 +633,10 @@ struct Compiler<D: Dom> {
     seen: HashMap<String, usize>,
     shared_slots: usize,
     root_slots: usize,
+    scope: Vec<String>,
+    defs: indexmap::IndexMap<String, crate::ir::FunctionDef>,
+    calls: usize,
+    registry: crate::extensions::Registry,
     subs: Vec<CExpr>,
     html_subs: Vec<Arc<dyn crate::engine::Engine>>,
     foreign_specs: Vec<ForeignSpec>,
@@ -628,6 +649,7 @@ struct Compiler<D: Dom> {
 
 fn has_subqueries_or_adaptive(e: &Expr) -> bool {
     match e {
+        Expr::Program { schema, .. } => has_subqueries_or_adaptive(schema),
         Expr::Lit(_) => false,
         Expr::List(es) => es.iter().any(has_subqueries_or_adaptive),
         Expr::Object(m) => m.values().any(has_subqueries_or_adaptive),
@@ -655,6 +677,9 @@ fn has_subqueries_or_adaptive(e: &Expr) -> bool {
             | Op::EndsWith(b)
             | Op::And(b)
             | Op::Or(b) => has_subqueries_or_adaptive(b),
+            Op::Call { args, .. } => args.iter().any(has_subqueries_or_adaptive),
+            Op::Let { bindings, body } => bindings.values().any(has_subqueries_or_adaptive)
+                || has_subqueries_or_adaptive(body),
             Op::ParseHtml(spec) => has_subqueries_or_adaptive(spec.schema()),
             Op::MapOpts { body, .. } => has_subqueries_or_adaptive(body),
             Op::ResolveUrl { base: Some(b), .. } => has_subqueries_or_adaptive(b),
@@ -753,8 +778,25 @@ impl<D: Dom> Compiler<D> {
         }
     }
 
+    fn child_engine(&self, input: &Expr, target: &str) -> Result<Box<dyn crate::engine::Engine>> {
+        if self.defs.is_empty() {
+            return crate::engine::compile_with_extensions(input, target, None, false, self.registry.clone());
+        }
+        let child = Expr::Program { defs: self.defs.clone(), schema: Box::new(input.clone()) };
+        crate::engine::compile_with_extensions(&child, target, None, false, self.registry.clone())
+    }
+
     fn expr(&mut self, e: &Expr) -> Result<CExpr> {
         Ok(match e {
+            Expr::Program { defs, schema } => {
+                if !self.defs.is_empty() || defs.is_empty() || defs.len() > 64 {
+                    return Err(self.err("expected 1..64 non-nested function definitions"));
+                }
+                self.defs = defs.clone();
+                let result = self.expr(schema);
+                self.defs.clear();
+                return result;
+            }
             Expr::Lit(j) => CExpr::Lit(Value::from_json(j.clone())),
             Expr::List(es) => {
                 let mut out = Vec::with_capacity(es.len());
@@ -779,6 +821,13 @@ impl<D: Dom> Compiler<D> {
             Expr::Pipe(ops) => {
                 let mut out = Vec::with_capacity(ops.len());
                 for (idx, op) in ops.iter().enumerate() {
+                    if idx > 0 && matches!(op, Op::Call { .. }) {
+                        return Err(self.err(format!("step {idx}: call must start a pipeline")));
+                    }
+                    // Follow and pagination resume in a new Eval after this frame is gone.
+                    if !self.scope.is_empty() && matches!(op, Op::Follow { .. } | Op::Paginate { .. }) {
+                        return Err(self.err("let cannot span follow or paginate; bind inside the child schema"));
+                    }
                     let mut cop = self.op(op)?;
                     if let (Op::Adaptive { list: None, .. }, COp::Adaptive { multi, .. }) = (op, &mut cop) {
                         *multi = ops[idx + 1..].iter().any(|next_op| match next_op {
@@ -810,7 +859,7 @@ impl<D: Dom> Compiler<D> {
                         | COp::One | COp::First | COp::Last | COp::At(_) | COp::Key(_)
                         | COp::Style { .. } | COp::Text | COp::TextOpts { .. } | COp::Attr(_)
                         | COp::HasAttr(_) | COp::Len | COp::Count | COp::Exists | COp::Strip
-                        | COp::Int | COp::Float | COp::Abs | COp::Neg
+                        | COp::Int | COp::Float | COp::Abs | COp::Neg | COp::Regex(..)
                     )).count();
                     if len > 1 {
                         out[0] = COp::Root(Some((self.root_slots, len)));
@@ -828,6 +877,62 @@ impl<D: Dom> Compiler<D> {
         };
         Ok(match op {
             Op::Css(s) => COp::Select(self.selector(s)?),
+            Op::Var(name) => {
+                let slot = self.scope.iter().rposition(|n| n == name)
+                    .ok_or_else(|| self.err(format!("unbound variable {name:?}")))?;
+                COp::Var(slot)
+            }
+            Op::Let { bindings, body } => {
+                let base = self.scope.len();
+                if bindings.is_empty() || base + bindings.len() > 64 {
+                    return Err(self.err("let requires bindings and allows at most 64 active variables"));
+                }
+                let mut values = Vec::with_capacity(bindings.len());
+                for (name, expr) in bindings {
+                    if name.is_empty() || !name.chars().enumerate().all(|(i, c)| {
+                        c == '_' || c.is_ascii_alphabetic() || (i != 0 && c.is_ascii_digit())
+                    }) {
+                        return Err(self.err(format!("invalid binding name {name:?}")));
+                    }
+                    values.push(self.nested(&format!("let.bindings.{name}"), expr)?);
+                    self.scope.push(name.clone());
+                }
+                let body = self.nested("let.body", body)?;
+                self.scope.truncate(base);
+                COp::Let { bindings: values, body }
+            }
+            Op::Call { name, args } => {
+                let args = args.iter().enumerate().map(|(i, a)| self.nested(&format!("call.args[{i}]"), a))
+                    .collect::<Result<Vec<_>>>()?;
+                if name.contains(':') {
+                    if !crate::extensions::qualified(name) || !(1..=32).contains(&args.len()) {
+                        return Err(self.err(format!("invalid extension name or argument count: {name}")));
+                    }
+                    let func = self.registry.as_ref().and_then(|r| r.resolve(name))
+                        .ok_or_else(|| self.err(format!("unregistered extension {name}")))?;
+                    return Ok(COp::External { name: name.clone(), func, args });
+                }
+                // Only proven document reads and literals may outlive a record.
+                // In particular, index, lexical variables and callbacks are not invariant.
+                let fixed = args.iter().map(|a| match a {
+                    CExpr::Lit(_) => true,
+                    CExpr::Pipe(ops) => matches!(ops.first(), Some(COp::Root(Some((_, n)))) if *n == ops.len()),
+                    _ => false,
+                }).collect::<Vec<_>>();
+                let program = xpath::Program::compile(&self.defs, name, &fixed)
+                    .map_err(|e| self.err(format!("call {name}: {e}")))?;
+                if program.hoisted() > 0 {
+                    self.notes.push(format!("hoisted {} invariant instructions in {name}", program.hoisted()));
+                }
+                let id = self.calls;
+                self.calls += 1;
+                COp::Call { program: Box::new(program), args, id }
+            }
+            Op::Calc(src) => {
+                let formula = xpath::Formula::compile(src, &self.scope, true)
+                    .map_err(|message| self.err(format!("calc: {message}")))?;
+                COp::Formula(Box::new(formula))
+            }
             Op::Xpath(s) if is_call(s, "rust:call") => {
                 let algorithm = xpath::algorithm_name(s)
                     .and_then(|name| Algorithm::resolve(&name))
@@ -835,7 +940,7 @@ impl<D: Dom> Compiler<D> {
                 COp::Algorithm(algorithm)
             }
             Op::Xpath(s) if is_call(s, "math:eval") => {
-                let formula = xpath::Formula::compile(s).map_err(|message| self.err(format!("math:eval: {message}")))?;
+                let formula = xpath::Formula::compile(s, &self.scope, false).map_err(|message| self.err(format!("math:eval: {message}")))?;
                 COp::Formula(Box::new(formula))
             }
             Op::Xpath(s) => COp::XPath(self.xpath(s)?),
@@ -955,7 +1060,7 @@ impl<D: Dom> Compiler<D> {
                     None if fragment.is_some() => "html",
                     None => "auto",
                 };
-                let eng = crate::engine::compile(sub, target)
+                let eng = self.child_engine(sub, target)
                     .map_err(|e| self.err(format!("parse_html: {e}")))?;
                 self.html_subs.push(Arc::from(eng));
                 COp::ParseHtml {
@@ -1214,7 +1319,7 @@ impl<D: Dom> Compiler<D> {
                     _ => None,
                 };
                 if let Some(target) = switches {
-                    let eng = crate::engine::compile(schema, target)
+                    let eng = self.child_engine(schema, target)
                         .map_err(|e| self.err(format!("follow(format={target}): {e}")))?;
                     self.foreign_specs.push(ForeignSpec {
                         engine: Arc::from(eng),

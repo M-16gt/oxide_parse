@@ -28,6 +28,7 @@ from typing import Any, Callable, Dict, Iterable, List, Literal, Optional, Seque
 from .decompile import decompile
 from .expr import to_ir
 from .formats import FORMATS
+from .integrations import Integration, _pack, _resolve, _unwrap
 
 Backend = Union[Literal["html", "auto", "stream", "lite", "scraper", "json", "xml"], str]
 
@@ -1201,12 +1202,31 @@ def ir_schema() -> Dict[str, Any]:
     return json.loads(pathlib.Path(__file__).with_name("ir.schema.json").read_text(encoding="utf-8"))
 
 
+def _validation_plan(ir: dict, backend: Backend, *, engine_strict: bool = False) -> "Plan":
+    """Compile without discovery or imports. Never execute the resulting plan."""
+    from .extensions import _references, _snapshot
+
+    body, items = _unwrap(ir)
+    extensions = _snapshot(body) or {}
+    if items:
+        declared = {item.name for item in items}
+        for name in _references(body):
+            if name.partition(":")[0] in declared:
+                extensions.setdefault(name, _validation_stub)
+    return Plan(ir, backend, engine_strict=engine_strict, _ir=True, _extensions=extensions)
+
+
+def _validation_stub(*args: Any) -> None:
+    raise RuntimeError("validation-only extension cannot be executed")
+
+
 def validate_ir(ir: Any, backend: Backend = "auto", *, engine_strict: bool = False) -> List[str]:
     """Validate a schema or IR without stopping on the first error, returning every issue with its path.
 
     Accepts a raw IR dict, a JSON string, or a DSL schema containing `T` expressions. Checks structural rules in Python
     and, when the native extension is loaded, compiles against `backend` to catch invalid CSS/XPath or unsupported ops.
-    Never raises.
+    Declared plugins are checked with placeholders. This never downloads, imports or executes them
+    and does not certify their availability. Never raises.
 
     Args:
         ir: Schema (`dict`, `list`, `Expr`), IR dict, or IR JSON string.
@@ -1225,9 +1245,10 @@ def validate_ir(ir: Any, backend: Backend = "auto", *, engine_strict: bool = Fal
     """
     from . import ir_spec
     from .expr import Expr, to_ir
+    from .integrations import _Packaged
 
     def contains_expr(value: Any) -> bool:
-        if isinstance(value, Expr):
+        if isinstance(value, (Expr, _Packaged)):
             return True
         if isinstance(value, dict):
             return any(contains_expr(item) for item in value.values())
@@ -1254,7 +1275,7 @@ def validate_ir(ir: Any, backend: Backend = "auto", *, engine_strict: bool = Fal
     except Exception:
         return []  # No native module available: structural check is complete.
     try:
-        Plan(value, backend, engine_strict=engine_strict, _ir=True)
+        _validation_plan(value, backend, engine_strict=engine_strict)
     except Exception as e:
         return [f"$: {e}"]
     return []
@@ -1364,6 +1385,9 @@ class Plan:
         adaptive_state: Optional[str] = None,
         engine_strict: bool = False,
         warn_fallback: bool = False,
+        integrations: Optional[Iterable[Integration]] = None,
+        auto_install: bool = False,
+        _extensions: Optional[Dict[str, Any]] = None,
         _ir: bool = False,
     ):
         """Compile `schema` into an immutable extraction plan.
@@ -1377,6 +1401,8 @@ class Plan:
                 back to a slower DOM engine at compile time or runtime.
             warn_fallback: When `True` and `backend="auto"` falls back to a DOM engine at compile time, emit an
                 `OxideParseFallbackWarning` explaining why.
+            integrations: Trusted integration declarations to include in the schema.
+            auto_install: Explicitly allow installing missing, pinned GitHub plugins.
             _ir: Internal flag indicating `schema` is already IR (prefer `Plan.from_ir()`).
 
         Examples:
@@ -1386,12 +1412,16 @@ class Plan:
             'stream'
         """
         _need_core()
-        self._ir = schema if _ir else to_ir(schema)
+        ir = schema if _ir else to_ir(schema)
+        self._ir = _pack(ir, integrations) if integrations is not None else ir
+        body, self.integrations = _unwrap(self._ir)
         self._backend = backend
         self._engine_strict = bool(engine_strict)
         store = None if adaptive_store is None else os.fspath(adaptive_store)
         self._adaptive_store = store
-        self._core = _core.Plan(json.dumps(self._ir), backend, store, adaptive_state, self._engine_strict)
+        encoded = json.dumps(body)
+        self._extensions = _resolve(body, self.integrations, auto_install) if _extensions is None else _extensions
+        self._core = _core.Plan(encoded, backend, store, adaptive_state, self._engine_strict, self._extensions or None)
         if warn_fallback and self._core.fallback_reason is not None:
             warnings.warn(
                 f"backend='auto' fell back to DOM engine {self.engine!r}: {self._core.fallback_reason}",
@@ -2146,7 +2176,7 @@ class Plan:
         if unknown:
             raise KeyError(f"no adaptive selector with key(s): {sorted(unknown)}")
         state = self.export_adaptive_store() if self._adaptive_store is None else None
-        plan = Plan(ir, self._backend, adaptive_store=self._adaptive_store, adaptive_state=state, engine_strict=self._engine_strict, _ir=True)
+        plan = Plan(ir, self._backend, adaptive_store=self._adaptive_store, adaptive_state=state, engine_strict=self._engine_strict, _ir=True, _extensions=self._extensions)
         plan._core.forget_adaptive_keys(list(mapping))
         plan._import_sample_state(self._export_sample_state())
         return plan
@@ -2259,6 +2289,7 @@ class Plan:
                 adaptive_state=state,
                 engine_strict=self._engine_strict,
                 _ir=True,
+                _extensions=self._extensions,
             )
             copy._import_sample_state(sample_state)
             return copy
