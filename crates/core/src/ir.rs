@@ -104,6 +104,28 @@ pub enum Op {
     Last,
     /// Single item of a node set, list, or single child of one node; yields null when empty or when 2+ items match.
     One,
+    /// Length of a string, collection or object. Missing input stays null.
+    Len,
+    Neg,
+    Abs,
+    Add(Box<Expr>),
+    Sub(Box<Expr>),
+    Mul(Box<Expr>),
+    Div(Box<Expr>),
+    Pow(Box<Expr>),
+    Rsub(Box<Expr>),
+    Rdiv(Box<Expr>),
+    Rpow(Box<Expr>),
+    MinBy {
+        key: Box<Expr>,
+        #[serde(default)]
+        unique: bool,
+    },
+    MaxBy {
+        key: Box<Expr>,
+        #[serde(default)]
+        unique: bool,
+    },
     // extraction
     Attr(String),
     /// `true` if the element has the attribute at all (also valueless ones: `<button disabled>`).

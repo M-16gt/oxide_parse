@@ -29,6 +29,7 @@ pub mod value;
 pub mod url;
 pub mod xpath;
 
+mod algorithms;
 mod exec;
 mod jsjson;
 mod plan;

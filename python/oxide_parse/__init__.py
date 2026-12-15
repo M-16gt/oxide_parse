@@ -158,4 +158,4 @@ __all__ = [
     "DriftDetector",
     "mutate_html",
 ]
-__version__ = "9.1.7.2"
+__version__ = "9.1.7.3"

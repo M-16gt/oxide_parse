@@ -253,6 +253,25 @@ def test_docs_and_llms_are_english_only():
     assert not hits, f"non-English Cyrillic text found in docs: {hits}"
 
 
+@pytest.mark.parametrize("directory", ["docs", "docs/ru"])
+def test_ir_reference_covers_operation_tables(directory):
+    from oxide_parse import ir_spec
+
+    text = (ROOT / directory / "reference" / "ir_spec.md").read_text(encoding="utf-8")
+    units, scalars, expressions, structs = text.split("### ")[1:5]
+    for name in ir_spec.UNIT_OPS:
+        assert f'`"{name}"`' in units
+    for name in (*ir_spec.STR_OPS, *ir_spec.UINT_OPS):
+        assert f"| `{name}` |" in scalars
+    for name in (*ir_spec.EXPR_OPS, *ir_spec.EXPRLIST_OPS):
+        assert f"`{name}`" in expressions
+    rows = dict(re.findall(r"^\| `(\w+)` \| (.*) \|$", structs, re.MULTILINE))
+    for name, fields in ir_spec.STRUCT_OPS.items():
+        assert name in rows
+        documented = dict(re.findall(r"`(\w+)([?*]):", rows[name]))
+        assert documented == {key: "*" if required else "?" for key, (_, required) in fields.items()}, name
+
+
 def test_ru_docs_mirror_and_structural_parity():
     docs_root = ROOT / "docs"
     ru_root = docs_root / "ru"

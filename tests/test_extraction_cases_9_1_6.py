@@ -722,7 +722,7 @@ def test_script_js_call_whitespace_base64_one_and_lite_parse_html_inheritance():
     assert compile(T.one(), backend="json").extract([42]) == 42
     assert compile(T.one(), backend="json").extract([]) is None
     assert compile(T.one(), backend="json").extract([1, 2]) is None
-    assert "T.css('li').one().text()" in decompile(to_ir(T.css("li").one().text()))
+    assert "T.css_one('li').text()" in decompile(to_ir(T.css("li").one().text()))
 
     # Compact JWT segments must still reject ASCII whitespace
     with pytest.raises(OxideParseError):

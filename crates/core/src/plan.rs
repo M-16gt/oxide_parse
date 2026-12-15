@@ -1,6 +1,7 @@
 //! IR -> compiled plan. Selectors and regexes are compiled once (and de-duplicated),
 //! then a small peephole optimiser rewrites pipelines.
 use crate::adaptive::{self, Store};
+use crate::algorithms::Algorithm;
 use crate::dom::Dom;
 use crate::error::{fmt_path, Error, Result};
 use crate::ir::{Expr, OnError, Op};
@@ -44,10 +45,39 @@ impl FetchOnError {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Arithmetic {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Pow,
+    Rsub,
+    Rdiv,
+    Rpow,
+}
+
+impl Arithmetic {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Add => "add",
+            Self::Sub => "sub",
+            Self::Mul => "mul",
+            Self::Div => "div",
+            Self::Pow => "pow",
+            Self::Rsub => "rsub",
+            Self::Rdiv => "rdiv",
+            Self::Rpow => "rpow",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum COp {
     Select(usize),
     XPath(usize),
+    Formula(Box<xpath::Formula>),
+    Algorithm(&'static Algorithm),
     // Optional (slot, prefix length) for lazy reuse between sibling expressions.
     SelectFirst(usize, Option<(usize, usize)>),
     SelectExists(usize),
@@ -69,13 +99,19 @@ pub(crate) enum COp {
     },
     Parent,
     Children,
-    Root,
+    /// Optional document-local slot and length of the context-independent prefix.
+    Root(Option<(usize, usize)>),
     Key(String),
     At(usize),
     Slice { start: Option<i64>, stop: Option<i64> },
     First,
     Last,
     One,
+    Len,
+    Neg,
+    Abs,
+    Arithmetic(Arithmetic, CExpr),
+    Extreme { key: CExpr, max: bool, unique: bool },
     Attr(String),
     HasAttr(String),
     Text,
@@ -318,6 +354,7 @@ impl<S> Plan<S> {
             xpaths: Vec::new(),
             seen: HashMap::new(),
             shared_slots: 0,
+            root_slots: 0,
             subs: Vec::new(),
             html_subs: Vec::new(),
             foreign_specs: Vec::new(),
@@ -404,17 +441,26 @@ impl<S> Plan<S> {
             COp::Adaptive { sel, key, mode, .. } => format!("adaptive[css {:?} key={key:?} mode={mode:?}]", self.sel_src[*sel]),
             COp::Repeated { min_items, similarity, .. } => format!("repeated(min_items={min_items}, similarity={similarity})"),
             COp::XPath(i) => format!("xpath[{:?}]", self.xpaths[*i].source()),
+            COp::Formula(formula) => format!("xpath[{:?}]", formula.source),
+            COp::Algorithm(algorithm) => format!("rust:call('{}')", algorithm.name),
             COp::SelectFirst(i, _) => self.sel_label("select_first", *i),
             COp::SelectExists(i) => self.sel_label("select_exists", *i),
             COp::Parent => "parent".into(),
             COp::Children => "children".into(),
-            COp::Root => "root".into(),
+            COp::Root(_) => "root".into(),
             COp::Key(k) => format!("key({k:?})"),
             COp::At(i) => format!("at({i})"),
             COp::Slice { start, stop } => format!("slice({start:?}, {stop:?})"),
             COp::First => "first".into(),
             COp::Last => "last".into(),
             COp::One => "one".into(),
+            COp::Len => "len".into(),
+            COp::Neg => "neg".into(),
+            COp::Abs => "abs".into(),
+            COp::Arithmetic(op, _) => op.name().into(),
+            COp::Extreme { max, unique, .. } => {
+                format!("{}(unique={unique})", if *max { "max_by" } else { "min_by" })
+            }
             COp::Attr(a) => format!("attr({a:?})"),
             COp::HasAttr(a) => format!("has_attr({a:?})"),
             COp::TextOpts { sep, strip, without, br, deep } => {
@@ -510,6 +556,8 @@ impl<S> Plan<S> {
     fn nested<'a>(op: &'a COp) -> Vec<(&'static str, &'a CExpr)> {
         match op {
             COp::Map(e) | COp::FlatMap(e) => vec![("body", e)],
+            COp::Arithmetic(_, rhs) => vec![("rhs", rhs)],
+            COp::Extreme { key, .. } => vec![("key", key)],
             COp::Filter(e) => vec![("predicate", e)],
             COp::Unique { by: Some(e), .. } => vec![("by", e)],
             COp::Default(e) => vec![("fallback", e)],
@@ -567,6 +615,7 @@ struct Compiler<D: Dom> {
     xpaths: Vec<XPathExpr>,
     seen: HashMap<String, usize>,
     shared_slots: usize,
+    root_slots: usize,
     subs: Vec<CExpr>,
     html_subs: Vec<Arc<dyn crate::engine::Engine>>,
     foreign_specs: Vec<ForeignSpec>,
@@ -587,6 +636,16 @@ fn has_subqueries_or_adaptive(e: &Expr) -> bool {
             Op::Map(b)
             | Op::FlatMap(b)
             | Op::Filter(b)
+            | Op::MinBy { key: b, .. }
+            | Op::MaxBy { key: b, .. }
+            | Op::Add(b)
+            | Op::Sub(b)
+            | Op::Mul(b)
+            | Op::Div(b)
+            | Op::Pow(b)
+            | Op::Rsub(b)
+            | Op::Rdiv(b)
+            | Op::Rpow(b)
             | Op::Unique { by: Some(b), .. }
             | Op::Default(b)
             | Op::Eq(b)
@@ -729,6 +788,9 @@ impl<D: Dom> Compiler<D> {
                             | Op::Filter(_)
                             | Op::Unique { .. }
                             | Op::Slice { .. }
+                            | Op::MinBy { .. }
+                            | Op::MaxBy { .. }
+                            | Op::Len
                             | Op::Count
                             | Op::Last
                             | Op::One => true,
@@ -739,14 +801,43 @@ impl<D: Dom> Compiler<D> {
                     out.push(cop);
                 }
                 let out = self.peephole(out);
-                CExpr::Pipe(self.fuse_follow_tail(out))
+                let mut out = self.fuse_follow_tail(out);
+                // Cache only proven pure reads. A following arithmetic operand, index,
+                // fallback or callback may depend on the current item.
+                if matches!(out.first(), Some(COp::Root(_))) {
+                    let len = 1 + out.iter().skip(1).take_while(|op| matches!(op,
+                        COp::Select(_) | COp::SelectFirst(..) | COp::SelectExists(_) | COp::XPath(_)
+                        | COp::One | COp::First | COp::Last | COp::At(_) | COp::Key(_)
+                        | COp::Style { .. } | COp::Text | COp::TextOpts { .. } | COp::Attr(_)
+                        | COp::HasAttr(_) | COp::Len | COp::Count | COp::Exists | COp::Strip
+                        | COp::Int | COp::Float | COp::Abs | COp::Neg
+                    )).count();
+                    if len > 1 {
+                        out[0] = COp::Root(Some((self.root_slots, len)));
+                        self.root_slots += 1;
+                    }
+                }
+                CExpr::Pipe(out)
             }
         })
     }
 
     fn op(&mut self, op: &Op) -> Result<COp> {
+        let is_call = |s: &str, name: &str| {
+            s.trim_start().strip_prefix(name).is_some_and(|rest| rest.trim_start().starts_with('('))
+        };
         Ok(match op {
             Op::Css(s) => COp::Select(self.selector(s)?),
+            Op::Xpath(s) if is_call(s, "rust:call") => {
+                let algorithm = xpath::algorithm_name(s)
+                    .and_then(|name| Algorithm::resolve(&name))
+                    .map_err(|message| self.err(format!("rust:call: {message}")))?;
+                COp::Algorithm(algorithm)
+            }
+            Op::Xpath(s) if is_call(s, "math:eval") => {
+                let formula = xpath::Formula::compile(s).map_err(|message| self.err(format!("math:eval: {message}")))?;
+                COp::Formula(Box::new(formula))
+            }
             Op::Xpath(s) => COp::XPath(self.xpath(s)?),
             Op::Adaptive { css, key, threshold, list, mode, role, sample_rate } => {
                 if !D::XPATH {
@@ -789,13 +880,32 @@ impl<D: Dom> Compiler<D> {
             }
             Op::Parent => COp::Parent,
             Op::Children => COp::Children,
-            Op::Root => COp::Root,
+            Op::Root => COp::Root(None),
             Op::Key(k) => COp::Key(k.clone()),
             Op::At(i) => COp::At(*i),
             Op::Slice { start, stop } => COp::Slice { start: *start, stop: *stop },
             Op::First => COp::First,
             Op::Last => COp::Last,
             Op::One => COp::One,
+            Op::Len => COp::Len,
+            Op::Neg => COp::Neg,
+            Op::Abs => COp::Abs,
+            Op::Add(e) => COp::Arithmetic(Arithmetic::Add, self.nested("add", e)?),
+            Op::Sub(e) => COp::Arithmetic(Arithmetic::Sub, self.nested("sub", e)?),
+            Op::Mul(e) => COp::Arithmetic(Arithmetic::Mul, self.nested("mul", e)?),
+            Op::Div(e) => COp::Arithmetic(Arithmetic::Div, self.nested("div", e)?),
+            Op::Pow(e) => COp::Arithmetic(Arithmetic::Pow, self.nested("pow", e)?),
+            Op::Rsub(e) => COp::Arithmetic(Arithmetic::Rsub, self.nested("rsub", e)?),
+            Op::Rdiv(e) => COp::Arithmetic(Arithmetic::Rdiv, self.nested("rdiv", e)?),
+            Op::Rpow(e) => COp::Arithmetic(Arithmetic::Rpow, self.nested("rpow", e)?),
+            Op::MinBy { key, unique } | Op::MaxBy { key, unique } => {
+                let max = matches!(op, Op::MaxBy { .. });
+                COp::Extreme {
+                    key: self.nested(if max { "max_by.key" } else { "min_by.key" }, key)?,
+                    max,
+                    unique: *unique,
+                }
+            }
             Op::Attr(a) => COp::Attr(a.clone()),
             Op::HasAttr(a) => COp::HasAttr(a.clone()),
             Op::TextOpts { sep, strip, without, br, deep } => {

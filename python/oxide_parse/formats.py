@@ -330,6 +330,8 @@ def _eval_py_ast(
                 raise _unsafe_py_error(filename, node, "unary `+` expects a number")
             return +operand
         if isinstance(node.op, ast.USub):
+            if isinstance(operand, expr_cls):
+                return -operand
             if isinstance(operand, bool) or not isinstance(operand, (int, float)):
                 raise _unsafe_py_error(filename, node, "unary `-` expects a number")
             return -operand
@@ -340,6 +342,18 @@ def _eval_py_ast(
     if isinstance(node, ast.BinOp):
         left = _eval_py_ast(node.left, env, safe_symbols, expr_cls, safe_callables, filename, state, depth + 1)
         right = _eval_py_ast(node.right, env, safe_symbols, expr_cls, safe_callables, filename, state, depth + 1)
+        # Build a DSL operation only. Never evaluate literal arithmetic (e.g. a huge power).
+        if isinstance(left, expr_cls) or isinstance(right, expr_cls):
+            if isinstance(node.op, ast.Add):
+                return left + right
+            if isinstance(node.op, ast.Sub):
+                return left - right
+            if isinstance(node.op, ast.Mult):
+                return left * right
+            if isinstance(node.op, ast.Div):
+                return left / right
+            if isinstance(node.op, ast.Pow):
+                return left ** right
         if isinstance(node.op, ast.BitAnd):
             if not isinstance(left, expr_cls):
                 raise _unsafe_py_error(filename, node, "`&` requires an Expr on the left")

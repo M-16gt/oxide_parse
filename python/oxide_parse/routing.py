@@ -809,7 +809,7 @@ class TemplateRouter:
         validation_samples: Optional[Sequence[str]] = None,
         use_classifier: bool = True,
     ) -> RouteDecision:
-        from .resilience import classify_document, evaluate_contract
+        from .resilience import _invalid_holdout, classify_document, evaluate_contract
 
         if gate is not None:
             return RouteDecision(
@@ -821,7 +821,7 @@ class TemplateRouter:
 
         if use_classifier:
             pcls = classify_document(html)
-            if pcls.kind in ("auth_wall", "challenge_stub", "incomplete_shell"):
+            if not pcls.is_valid_sample:
                 return RouteDecision(
                     status=pcls.kind,
                     data=None,
@@ -1127,6 +1127,13 @@ class TemplateRouter:
             active_plan = iso_plan
 
             if det.misses and (repair is not None or repair_batch is not None):
+                if use_classifier and validation_samples:
+                    rejection = _invalid_holdout(validation_samples)
+                    if rejection:
+                        return RouteDecision(
+                            status="invalid", data=None, accepted=False, matched_signals=tuple(signals), reasons=(rejection,),
+                        )
+
                 # Local-only plans already have their preview in det.
                 if has_sources:
                     partial, _ = _normalize_record(
@@ -1269,7 +1276,7 @@ class TemplateRouter:
             from .resilience import classify_document
 
             page_class = classify_document(html)
-            if page_class.kind in ("challenge_stub", "auth_wall", "incomplete_shell", "empty_results"):
+            if not page_class.allow_fingerprint_update:
                 return CatalogRouteResult([], (), 0, 0, page_status=page_class.kind)
 
         frag_meta = {"fragment": fragment} if fragment else None

@@ -68,16 +68,26 @@ fn clip(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
-fn classes_of(attrs: &[(String, String)]) -> Vec<String> {
+fn classes_of(attrs: &[(String, String)]) -> impl Iterator<Item = &str> {
     attrs
         .iter()
         .find(|(k, _)| k == "class")
-        .map(|(_, v)| v.split_whitespace().map(str::to_string).collect())
-        .unwrap_or_default()
+        .into_iter()
+        .flat_map(|(_, v)| v.split_whitespace())
 }
 
 fn tag_of<D: Dom>(dom: &D, n: &D::Node) -> String {
     dom.name(n).map(|c| c.to_ascii_lowercase()).unwrap_or_default()
+}
+
+fn fingerprint_text<D: Dom>(dom: &D, node: &D::Node) -> String {
+    dom.with_text(node, |text| {
+        text.split_whitespace()
+            .enumerate()
+            .flat_map(|(i, word)| (i != 0).then_some(' ').into_iter().chain(word.chars()))
+            .take(200)
+            .collect()
+    })
 }
 
 /// Describe `n`. `with_text = false` skips the (potentially large) text: used for the cheap first pass.
@@ -85,11 +95,13 @@ pub fn fingerprint<D: Dom>(dom: &D, n: &D::Node, with_text: bool) -> Fingerprint
     let mut attrs: Vec<(String, String)> = Vec::new();
     dom.attrs(n, &mut attrs);
     attrs.sort();
-    for a in attrs.iter_mut() {
-        a.1 = clip(&a.1, 120);
+    for (_, value) in &mut attrs {
+        if let Some((end, _)) = value.char_indices().nth(120) {
+            value.truncate(end);
+        }
     }
 
-    let text = if with_text { clip(&dom.text(n).split_whitespace().collect::<Vec<_>>().join(" "), 200) } else { String::new() };
+    let text = if with_text { fingerprint_text(dom, n) } else { String::new() };
 
     let mut path: Vec<String> = Vec::new();
     let mut cur = dom.parent(n);
@@ -103,7 +115,7 @@ pub fn fingerprint<D: Dom>(dom: &D, n: &D::Node, with_text: bool) -> Fingerprint
         let mut pa: Vec<(String, String)> = Vec::new();
         dom.attrs(&p, &mut pa);
         let id = pa.iter().find(|(k, _)| k == "id").map(|(_, v)| clip(v, 60));
-        ParentFp { tag: tag_of(dom, &p), classes: classes_of(&pa), id }
+        ParentFp { tag: tag_of(dom, &p), classes: classes_of(&pa).map(str::to_owned).collect(), id }
     });
 
     let prev = dom.prev_sibling(n).map(|s| tag_of(dom, &s));
@@ -124,19 +136,37 @@ fn jaccard<T: Eq + std::hash::Hash>(a: &HashSet<T>, b: &HashSet<T>) -> f64 {
     if a.is_empty() && b.is_empty() {
         return 1.0;
     }
-    let inter = a.intersection(b).count() as f64;
-    let union = a.union(b).count() as f64;
-    inter / union
+    let inter = a.intersection(b).count();
+    inter as f64 / (a.len() + b.len() - inter) as f64
+}
+
+fn set_score<T: Eq + std::hash::Hash>(a: &[T], b: &[T]) -> f64 {
+    if a == b {
+        return 1.0;
+    }
+    if a.is_empty() || b.is_empty() || (a.len() == 1 && b.len() == 1) {
+        return 0.0;
+    }
+    jaccard(&a.iter().collect(), &b.iter().collect())
 }
 
 fn lcs(a: &[String], b: &[String]) -> usize {
-    let mut dp = vec![vec![0usize; b.len() + 1]; a.len() + 1];
-    for i in 1..=a.len() {
-        for j in 1..=b.len() {
-            dp[i][j] = if a[i - 1] == b[j - 1] { dp[i - 1][j - 1] + 1 } else { dp[i - 1][j].max(dp[i][j - 1]) };
+    // DOM paths usually share most of their ancestors. Only compare the differing tails.
+    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let (a, b) = if a.len() < b.len() { (b, a) } else { (a, b) };
+    if prefix == b.len() {
+        return prefix;
+    }
+    let mut row = vec![0usize; b.len() - prefix + 1];
+    for x in &a[prefix..] {
+        let mut diagonal = 0;
+        for (j, y) in b[prefix..].iter().enumerate() {
+            let above = row[j + 1];
+            row[j + 1] = if x == y { diagonal + 1 } else { above.max(row[j]) };
+            diagonal = above;
         }
     }
-    dp[a.len()][b.len()]
+    prefix + row[b.len() - prefix]
 }
 
 const W_TAG: f64 = 0.15;
@@ -148,11 +178,12 @@ const W_SIBLINGS: f64 = 0.05;
 const W_CHILDREN: f64 = 0.10;
 
 fn attrs_score(a: &Fingerprint, b: &Fingerprint) -> f64 {
-    let pa: HashSet<String> = a.attrs.iter().map(|(k, v)| format!("{k}={v}")).collect();
-    let pb: HashSet<String> = b.attrs.iter().map(|(k, v)| format!("{k}={v}")).collect();
-    let pairs = jaccard(&pa, &pb);
-    let ca: HashSet<String> = classes_of(&a.attrs).into_iter().collect();
-    let cb: HashSet<String> = classes_of(&b.attrs).into_iter().collect();
+    if a.attrs == b.attrs {
+        return 1.0;
+    }
+    let pairs = set_score(&a.attrs, &b.attrs);
+    let ca: HashSet<&str> = classes_of(&a.attrs).collect();
+    let cb: HashSet<&str> = classes_of(&b.attrs).collect();
     if ca.is_empty() && cb.is_empty() {
         pairs
     } else {
@@ -161,6 +192,12 @@ fn attrs_score(a: &Fingerprint, b: &Fingerprint) -> f64 {
 }
 
 fn text_score(a: &Fingerprint, b: &Fingerprint) -> f64 {
+    if a.text == b.text {
+        return 1.0;
+    }
+    if !a.text.contains(char::is_whitespace) && !b.text.contains(char::is_whitespace) {
+        return 0.0;
+    }
     let wa: HashSet<&str> = a.text.split_whitespace().collect();
     let wb: HashSet<&str> = b.text.split_whitespace().collect();
     if wa.is_empty() && wb.is_empty() {
@@ -185,10 +222,8 @@ fn parent_score(a: &Fingerprint, b: &Fingerprint) -> f64 {
     match (&a.parent, &b.parent) {
         (None, None) => 1.0,
         (Some(x), Some(y)) => {
-            let cx: HashSet<&String> = x.classes.iter().collect();
-            let cy: HashSet<&String> = y.classes.iter().collect();
             let tag_m = (x.tag == y.tag) as u8 as f64;
-            let cls_m = jaccard(&cx, &cy);
+            let cls_m = set_score(&x.classes, &y.classes);
             if x.id.is_some() || y.id.is_some() {
                 let id_m = (x.id == y.id) as u8 as f64;
                 0.4 * tag_m + 0.35 * cls_m + 0.25 * id_m
@@ -261,35 +296,43 @@ fn siblings_score(a: &Fingerprint, b: &Fingerprint) -> f64 {
 }
 
 fn children_score(a: &Fingerprint, b: &Fingerprint) -> f64 {
-    let ca: HashSet<&String> = a.children.iter().collect();
-    let cb: HashSet<&String> = b.children.iter().collect();
-    jaccard(&ca, &cb)
+    set_score(&a.children, &b.children)
 }
 
-/// Everything except the text, rescaled to 0..1 (used to rank many candidates cheaply).
+/// Reuse the same structural comparison for pruning and final scoring. Preserve the
+/// addition order of `similarity` so exact thresholds keep their previous meaning.
+struct Structure {
+    tag_attrs: f64,
+    path: f64,
+    parent: f64,
+    siblings: f64,
+    children: f64,
+}
+
+impl Structure {
+    fn compare(a: &Fingerprint, b: &Fingerprint) -> Self {
+        Self {
+            tag_attrs: W_TAG * (a.tag == b.tag) as u8 as f64 + W_ATTRS * attrs_score(a, b),
+            path: W_PATH * path_score(a, b),
+            parent: W_PARENT * parent_score(a, b),
+            siblings: W_SIBLINGS * siblings_score(a, b),
+            children: W_CHILDREN * children_score(a, b),
+        }
+    }
+
+    fn with_text(&self, text: f64) -> f64 {
+        self.tag_attrs + W_TEXT * text + self.path + self.parent + self.siblings + self.children
+    }
+}
+
+/// Everything except the text, rescaled to 0..1.
 fn light_similarity(a: &Fingerprint, b: &Fingerprint) -> f64 {
-    let sum = W_TAG * (a.tag == b.tag) as u8 as f64
-        + W_ATTRS * attrs_score(a, b)
-        + W_PATH * path_score(a, b)
-        + W_PARENT * parent_score(a, b)
-        + W_SIBLINGS * siblings_score(a, b)
-        + W_CHILDREN * children_score(a, b);
-    sum / (1.0 - W_TEXT)
-}
-
-fn light_best(fps: &[&Fingerprint], cand: &Fingerprint) -> f64 {
-    fps.iter().map(|r| light_similarity(r, cand)).fold(0.0, f64::max)
+    Structure::compare(a, b).with_text(0.0) / (1.0 - W_TEXT)
 }
 
 /// Weighted similarity in 0..=1 (1 = identical description).
 pub fn similarity(a: &Fingerprint, b: &Fingerprint) -> f64 {
-    W_TAG * (a.tag == b.tag) as u8 as f64
-        + W_ATTRS * attrs_score(a, b)
-        + W_TEXT * text_score(a, b)
-        + W_PATH * path_score(a, b)
-        + W_PARENT * parent_score(a, b)
-        + W_SIBLINGS * siblings_score(a, b)
-        + W_CHILDREN * children_score(a, b)
+    Structure::compare(a, b).with_text(text_score(a, b))
 }
 
 /// Store key of the last healed fingerprint of `key` (the baseline stays under `key`).
@@ -301,47 +344,95 @@ pub fn healed_key(key: &str) -> String {
 /// baseline) below any of `roots`. `all_sel` must be a compiled `*` selector.
 /// Returns the node and its fresh fingerprint if the best score reaches `threshold`.
 pub fn relocate<D: Dom>(dom: &D, roots: &[D::Node], all_sel: &D::Sel, fps: &[&Fingerprint], threshold: f64) -> Option<(D::Node, Fingerprint)> {
-    let mut cands: Vec<D::Node> = Vec::new();
-    for r in roots {
-        dom.select(r, all_sel, false, &mut cands);
+    best_candidate(dom, roots, all_sel, fps, threshold, None, |_, _| true)
+}
+
+/// Rank every candidate that can still win, retaining only the winner and the strongest
+/// different text. An arbitrary top-k structural cutoff loses late matches and hides rivals.
+fn best_candidate<D: Dom>(
+    dom: &D,
+    roots: &[D::Node],
+    all_sel: &D::Sel,
+    fps: &[&Fingerprint],
+    threshold: f64,
+    min_margin: Option<f64>,
+    eligible: impl Fn(&D::Node, &Fingerprint) -> bool,
+) -> Option<(D::Node, Fingerprint)> {
+    let mut candidates = Vec::new();
+    for root in roots {
+        dom.select(root, all_sel, false, &mut candidates);
     }
-    let mut seen: HashSet<usize> = HashSet::new();
-    cands.retain(|n| seen.insert(dom.node_key(n)));
-    // an element rarely changes its tag: prefer same-tag candidates, fall back to everything
-    let same: Vec<D::Node> = cands.iter().filter(|n| fps.iter().any(|f| tag_of(dom, n) == f.tag)).cloned().collect();
-    let pool = if same.is_empty() { cands } else { same };
-
-    let mut ranked: Vec<(f64, D::Node)> = pool.into_iter().map(|n| (light_best(fps, &fingerprint(dom, &n, false)), n)).collect();
-    ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    let keep_n = if ranked.len() <= 8 {
-        ranked.len()
-    } else {
-        let cutoff = ranked[7].0;
-        let mut end = 8usize;
-        while end < ranked.len() && end < 64 && ranked[end].0 + 1e-6 >= cutoff {
-            end += 1;
+    // In missing mode, keep the original tag preference unless a replacement has
+    // actual matching content. Empty attributes and an old position alone are weak evidence.
+    let prefer_tag = min_margin.is_none() && candidates.iter().any(|n| {
+        dom.name(n).is_some_and(|tag| fps.iter().any(|r| tag.eq_ignore_ascii_case(&r.tag)))
+    });
+    let mut structures = Vec::with_capacity(fps.len());
+    let mut seen = HashSet::new();
+    let mut best: Option<(f64, D::Node, Fingerprint)> = None;
+    let mut rival = f64::NEG_INFINITY;
+    let rival_floor = threshold * 0.85;
+    for node in candidates {
+        if roots.len() > 1 && !seen.insert(dom.node_key(&node)) {
+            continue;
         }
-        end
-    };
-    ranked.truncate(keep_n);
-
-    let mut best: Option<(f64, f64, D::Node, Fingerprint)> = None;
-    for (_, n) in ranked {
-        let f = fingerprint(dom, &n, true);
-        let s = fps.iter().map(|r| similarity(r, &f)).fold(0.0, f64::max);
-        let tb = sample_tiebreak(fps, &f);
-        let better = match &best {
-            None => true,
-            Some((bs, bt, _, _)) => s > *bs + 1e-6 || ((s - *bs).abs() <= 1e-6 && tb > *bt + 1e-6),
+        let mut fp = fingerprint(dom, &node, false);
+        let winning_score = best.as_ref().map_or(threshold, |b| b.0.max(threshold));
+        let floor = match min_margin {
+            Some(margin) => (winning_score - margin).max(rival_floor),
+            None => winning_score - 1e-6,
         };
-        if better {
-            best = Some((s, tb, n, f));
+        // Changing the tag costs W_TAG, but a strong text and attribute match can still win.
+        structures.clear();
+        structures.extend(fps.iter().map(|r| Structure::compare(r, &fp)));
+        if !structures.iter().any(|s| s.with_text(1.0) >= floor) || !eligible(&node, &fp) {
+            continue;
         }
+        fp.text = fingerprint_text(dom, &node);
+        if prefer_tag && !fps.iter().any(|r| {
+            r.tag == fp.tag
+                || (!fp.text.is_empty() && r.text == fp.text)
+                || r.attrs.iter().any(|attr| !attr.1.is_empty() && fp.attrs.binary_search(attr).is_ok())
+        }) {
+            continue;
+        }
+        let score = structures.iter().zip(fps).map(|(s, r)| {
+            let ts = if min_margin.is_some() { verified_text_score(r, &fp) } else { text_score(r, &fp) };
+            s.with_text(ts)
+        }).fold(0.0, f64::max);
+        if min_margin.is_none() && score < threshold {
+            continue;
+        }
+        if let Some((current_score, _, current)) = &best {
+            let different = fp.text != current.text;
+            let tied = if min_margin.is_some() {
+                score == *current_score
+            } else {
+                (score - *current_score).abs() <= 1e-6
+            };
+            let better = if tied {
+                different && sample_tiebreak(fps, &fp) > sample_tiebreak(fps, current)
+            } else {
+                score > *current_score
+            };
+            if !better {
+                if different {
+                    rival = rival.max(score);
+                }
+                continue;
+            }
+            if different {
+                rival = *current_score;
+            }
+        }
+        best = Some((score, node, fp));
     }
-    match best {
-        Some((s, _, n, f)) if s >= threshold => Some((n, f)),
-        _ => None,
+
+    let (score, node, fp) = best?;
+    if score < threshold || min_margin.is_some_and(|margin| rival >= rival_floor && score - rival < margin) {
+        return None;
     }
+    Some((node, fp))
 }
 
 /// Relocation of a *list* of records (`adaptive` before `map`/`filter`/`count`/etc.): finds the best match plus
@@ -847,6 +938,10 @@ pub fn inspect_price_container<D: Dom>(
 
 /// Similarity variant used by Adaptive v3 verification/relocation: numeric price edits keep structure+shape weight.
 pub fn verified_similarity(a: &Fingerprint, b: &Fingerprint) -> f64 {
+    Structure::compare(a, b).with_text(verified_text_score(a, b))
+}
+
+fn verified_text_score(a: &Fingerprint, b: &Fingerprint) -> f64 {
     let mut ts = text_score(a, b);
     if ts == 0.0 && !a.text.is_empty() && !b.text.is_empty() {
         let sa = value_shape(&a.text);
@@ -854,13 +949,7 @@ pub fn verified_similarity(a: &Fingerprint, b: &Fingerprint) -> f64 {
             ts = 0.65;
         }
     }
-    W_TAG * (a.tag == b.tag) as u8 as f64
-        + W_ATTRS * attrs_score(a, b)
-        + W_TEXT * ts
-        + W_PATH * path_score(a, b)
-        + W_PARENT * parent_score(a, b)
-        + W_SIBLINGS * siblings_score(a, b)
-        + W_CHILDREN * children_score(a, b)
+    ts
 }
 
 pub fn verified_similarity_best(fps: &[&Fingerprint], cand: &Fingerprint) -> f64 {
@@ -885,22 +974,15 @@ pub fn relocate_verified<D: Dom>(
 ) -> Option<(D::Node, Fingerprint)> {
     let root_keys: HashSet<usize> = roots.iter().map(|r| dom.node_key(r)).collect();
     let base_is_leaf = fps.first().map_or(false, |b| b.children.is_empty());
-    let mut cands: Vec<D::Node> = Vec::new();
-    for r in roots {
-        dom.select(r, all_sel, false, &mut cands);
-    }
-    let mut seen: HashSet<usize> = HashSet::new();
-    let mut kids_tmp: Vec<D::Node> = Vec::new();
-    cands.retain(|n| {
-        let nk = dom.node_key(n);
-        if !seen.insert(nk) || excluded_keys.contains(&nk) {
+    best_candidate(dom, roots, all_sel, fps, threshold, Some(min_margin), |n, fp| {
+        if excluded_keys.contains(&dom.node_key(n)) || (base_is_leaf && fp.children.len() >= 2) {
             return false;
         }
         if reject_struck && node_is_non_current_price(dom, n, &root_keys, price_role) {
             return false;
         }
         if price_role {
-            if !dom.text(n).chars().any(|c| c.is_ascii_digit()) {
+            if !dom.with_text(n, |text| text.bytes().any(|c| c.is_ascii_digit())) {
                 return false;
             }
             match inspect_price_container(dom, n, all_sel, reject_struck) {
@@ -908,53 +990,8 @@ pub fn relocate_verified<D: Dom>(
                 PriceContainerCheck::Clean | PriceContainerCheck::FilterSubtrees(_) => {}
             }
         }
-        if base_is_leaf {
-            kids_tmp.clear();
-            dom.children(n, &mut kids_tmp);
-            if kids_tmp.len() >= 2 {
-                return false;
-            }
-        }
         true
-    });
-    if cands.is_empty() {
-        return None;
-    }
-
-    let mut ranked: Vec<(f64, D::Node)> = cands
-        .into_iter()
-        .map(|n| (light_best(fps, &fingerprint(dom, &n, false)), n))
-        .collect();
-    ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    ranked.truncate(64);
-
-    let mut scored: Vec<(f64, f64, D::Node, Fingerprint)> = Vec::with_capacity(ranked.len());
-    for (_, n) in ranked {
-        let f = fingerprint(dom, &n, true);
-        let s = verified_similarity_best(fps, &f);
-        let tb = sample_tiebreak(fps, &f);
-        scored.push((s, tb, n, f));
-    }
-    scored.sort_by(|a, b| {
-        b.0.partial_cmp(&a.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
-    });
-
-    let (best_s, _best_tb, best_n, best_f) = scored.first()?.clone();
-    if best_s < threshold {
-        return None;
-    }
-    let rival_floor = threshold * 0.85;
-    for (rs, _rtb, _rn, rf) in scored.iter().skip(1) {
-        if *rs < rival_floor {
-            break;
-        }
-        if rf.text != best_f.text && (best_s - *rs) < min_margin {
-            return None;
-        }
-    }
-    Some((best_n, best_f))
+    })
 }
 
 fn is_chrome_container(tag: &str) -> bool {

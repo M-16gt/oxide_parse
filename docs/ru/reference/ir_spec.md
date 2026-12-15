@@ -22,10 +22,13 @@ IR — это промежуточное представление схемы �
 Сериализуются внутри `"pipe"` как обычные строки:
 
 - Навигация: `"parent"`, `"children"`, `"root"`, `"first"`, `"last"`, `"one"`.
-- Извлечение: `"text"`, `"html"`, `"inner_html"`, `"index"`.
-- Коллекции и null: `"count"`, `"exists"`, `"required"`, `"non_empty"`.
+- Извлечение: `"text"`, `"own_texts"`, `"doctype"`, `"main_content"`, `"html"`, `"inner_html"`, `"index"`.
+- Коллекции и null: `"count"`, `"len"`, `"exists"`, `"required"`, `"non_empty"`.
 - Строки: `"strip"`, `"lower"`, `"upper"`.
 - Преобразования и логика: `"int"`, `"float"`, `"bool"`, `"parse_json"`, `"not"`.
+- `"abs"` и `"neg"` вычисляют модуль числа и меняют его знак соответственно.
+
+`"len"` считает символы Unicode, элементы списка или ключи объекта. Для `null` операция сохраняет `null`, а `"count"` возвращает ноль. Сокращение DSL `T.css_one("h1")` записывается как `{"pipe": [{"css": "h1"}, "one"]}` и возвращает `null`, если число совпадений отличается от одного.
 
 ### Скалярные операции с одним аргументом
 
@@ -50,10 +53,14 @@ IR — это промежуточное представление схемы �
 Сериализуются как `{"<name>": <Expr>}` (или `{"coalesce": [<Expr>, ...]}`):
 
 - `map`, `flat_map`, `filter`
-- `default`
+- `default`, `parse_html`
 - `eq`, `ne`, `contains`, `starts_with`, `ends_with`
 - `and`, `or`
 - `coalesce` (`list[Expr]`)
+- `add`, `sub`, `mul`, `div`, `pow`
+- `rsub`, `rdiv`, `rpow`
+
+Выражение операнда вычисляется в том же контексте, что и цепочка. Для текущего значения `x` операция `{"sub": {"lit": 2}}` вычисляет `x - 2`, а `{"rsub": {"lit": 2}}` вычисляет `2 - x`. Для деления и возведения в степень порядок меняется так же. Арифметика сохраняет `null` и возвращает целочисленный ноль при любом знаке нуля. XPath сохраняет знак нуля.
 
 ### Структурированные операции (`STRUCT_OPS`)
 
@@ -62,22 +69,32 @@ IR — это промежуточное представление схемы �
 | Операция | Поля (`*` = обязательное) |
 |---|---|
 | `slice` | `start?: int \| null`, `stop?: int \| null` |
-| `text_opts` | `sep?: str`, `strip?: bool`, `without?: str \| null`, `br?: str \| null` |
+| `text_opts` | `sep?: str`, `strip?: bool`, `without?: str \| null`, `br?: str \| null`, `deep?: bool \| null` |
+| `comments` | `deep?: bool \| null` |
+| `table` | `mode?: "records" \| "grid" \| "split" \| null`, `strip?: bool \| null`, `header_sep?: str \| null` |
 | `markdown` | `without?: str \| null` |
 | `distill` | `keep?: uint \| null`, `max_text?: uint \| null`, `max_chars?: uint \| null` |
-| `adaptive` | `css*: str`, `key*: str`, `threshold?: float \| null`, `mode?: "missing" \| "verify" \| "sampled" \| "strict"`, `role?: str \| null`, `sample_rate?: float \| null` |
-| `repeated` | `min_items?: posint`, `similarity?: float` |
+| `adaptive` | `css*: str`, `key*: str`, `threshold?: float \| null`, `list?: bool \| null`, `mode?: "missing" \| "verify" \| "sampled" \| "strict" \| null`, `role?: str \| null`, `sample_rate?: posint \| null` |
+| `repeated` | `min_items?: posint \| null`, `similarity?: float \| null` |
 | `map_opts` | `body*: Expr`, `on_error?: "raise" \| "null" \| "skip"` |
 | `resolve_url` | `base?: Expr \| null`, `schemes?: list[str] \| null` |
 | `js_json` | `var?: str \| null` |
 | `sections` | `header*: str`, `items?: str \| null` |
 | `group_by` | `header*: str`, `items?: str \| null` |
-| `json_ld` | `schema_type?: str \| null` |
+| `json_ld` | `schema_type?: str \| null`, `resolve_refs?: bool \| null` |
+| `microdata` | `schema_type?: str \| null` |
+| `next_flight` | `key?: str \| null` |
 | `meta_tags` | `prefixes?: list[str]`, `values?: "auto" \| "first" \| "list" \| null` |
 | `replace` | `from*: str`, `to*: str` |
 | `regex` | `pattern*: str`, `group?: uint` |
 | `regex_all` | `pattern*: str`, `group?: uint` |
 | `if` | `cond*: Expr`, `then*: Expr`, `otherwise*: Expr` |
+| `min_by` | `key*: Expr`, `unique?: bool` |
+| `max_by` | `key*: Expr`, `unique?: bool` |
+| `unique` | `by?: Expr \| null`, `keep?: "first" \| "last" \| null` |
+| `parse_srcset` | `pick?: "max" \| "min" \| null`, `min_width?: posint \| null`, `min_density?: float \| null` |
+| `price` | `decimal?: str \| null`, `currency?: str \| null` |
+| `link_header` | `rel?: str \| null` |
 | `parse_html` | `<Expr>` или `schema*: Expr`, `fragment?: str \| null` |
 | `visibility` | `mode?: "static" \| "browser" \| null` |
 | `visible` | `mode?: "static" \| "browser" \| null`, `include_unknown?: bool \| null` |
@@ -89,8 +106,10 @@ IR — это промежуточное представление схемы �
 | `url_decode` | `mode?: "url" \| "form" \| null`, `encoding?: str \| null`, `max_bytes?: posint \| null` |
 | `hex_decode` | `encoding?: str \| null`, `max_bytes?: posint \| null` |
 | `decode_jwt_unverified` | `max_bytes?: posint \| null` |
-| `follow` | `request*: Expr`, `meta?: Expr \| null`, `schema*: Expr`, `format?: "html" \| "json" \| "xml" \| null`, `on_error?: "raise" \| "null"` |
-| `paginate` | `items*: Expr`, `next*: Expr`, `meta?: Expr \| null`, `max_pages?: posint \| null`, `max_items?: posint \| null`, `unique_by?: Expr \| null`, `keep?: "first" \| "last"`, `on_error?: "raise" \| "stop" \| "null"` |
+| `follow` | `request*: Expr`, `meta?: Expr \| null`, `schema*: Expr`, `format?: "html" \| "json" \| "xml" \| null`, `on_error?: "raise" \| "null" \| null` |
+| `paginate` | `items*: Expr`, `next*: Expr`, `meta?: Expr \| null`, `max_pages?: posint \| null`, `max_items?: posint \| null`, `unique_by?: Expr \| null`, `keep?: "first" \| "last" \| null`, `on_error?: "raise" \| "stop" \| "null" \| null` |
+
+`min_by` и `max_by` вычисляют числовой ключ `key` один раз для каждого элемента и возвращают исходный элемент с минимальной или максимальной оценкой. Они пропускают ключи со значением `null` и возвращают `null`, если оценок не осталось. По умолчанию выбирается первый элемент с лучшей оценкой. При `unique: true` совпадение лучших оценок даёт `null`.
 
 ## Валидация IR
 

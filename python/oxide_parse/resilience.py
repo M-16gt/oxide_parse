@@ -20,8 +20,9 @@ from __future__ import annotations
 import ast
 from dataclasses import asdict, dataclass, field, fields as dataclass_fields
 import hashlib
-from html import escape as _html_escape
+from html import escape as _html_escape, unescape as _html_unescape
 from html.parser import HTMLParser
+from itertools import islice
 import json
 import os
 import pathlib
@@ -32,7 +33,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Literal, 
 from urllib.parse import urlsplit
 
 from .migrate import _is_populated_value, _validate_ir_for_crawl4ai
-from .plan import Detailed, OxideParseError, Plan, _FetchReplay, compile as _compile_plan, validate_ir
+from .plan import Detailed, OxideParseError, Plan, _FetchReplay, compile as _compile_plan, decode_html, validate_ir
 
 if TYPE_CHECKING:
     from .routing import (
@@ -611,14 +612,58 @@ class PageClassification:
     signals: Tuple[str, ...]
 
 
-_TAG_STRIP_RE = re.compile(r"<(?:script|style|noscript)[^>]*>.*?</(?:script|style|noscript)>", re.I | re.S)
-_ALL_TAGS_RE = re.compile(r"<[^>]+>")
+_HIDDEN_START_RE = re.compile(r"<!--|<(script|style|noscript)(?=[\s/>])[^<>]*>")
+_HIDDEN_END_RE: Dict[Optional[str], re.Pattern] = {
+    tag: re.compile(rf"</{tag}\s*>") for tag in ("script", "style", "noscript")
+}
+_HIDDEN_END_RE[None] = re.compile("-->")
+_ALL_TAGS_RE = re.compile(r"<[^<>]+>")
+_EMPTY_MOUNT_RE = re.compile(
+    r"""<([a-z][\w-]*)(?=\s)[^<>]*\sid\s*=\s*["']?(?:root|app|__next)(?=["'\s>])[^<>]*>\s*</\1\s*>"""
+)
+_EMPTY_RESULTS_RE = re.compile(r"\b(?:no results found|nothing found|0 results|ничего не найдено|нет товаров|0 товаров)\b")
+_WIDGET_RE = re.compile(
+    r"""<[\w-]+(?=\s)[^<>]*\s(?:class|id)\s*=\s*["']?(?:[^"'<>]*?\s)?"""
+    r"""(?:g-recaptcha|h-captcha|cf-turnstile|cf-browser-verification)(?=["'\s/>])"""
+)
+_GATE_PROMPTS = (
+    "checking your browser", "verify you are human to continue", "verify that you are human to continue",
+    "complete the captcha", "проверка браузера", "подтвердите, что вы человек", "подтвердите, что вы не робот",
+)
 
 
-def _visible_text(html: str) -> str:
-    cleaned = _TAG_STRIP_RE.sub(" ", html)
-    cleaned = _ALL_TAGS_RE.sub(" ", cleaned)
-    return " ".join(cleaned.split())
+def _visible_markup(low: str) -> str:
+    """Skip raw script/style bodies and comments, including a truncated final block."""
+    parts = []
+    pos = 0
+    while start := _HIDDEN_START_RE.search(low, pos):
+        parts.append(low[pos:start.start()])
+        end = _HIDDEN_END_RE[start[1]].search(low, start.end())
+        if end is None:
+            return " ".join(parts)
+        pos = end.end()
+    if not parts:
+        return low
+    parts.append(low[pos:])
+    return " ".join(parts)
+
+
+def _is_challenge(markup: str, visible: str, has_catalog: bool) -> bool:
+    # A long page can retain the old catalogue below a challenge. Require both
+    # a prominent prompt and an actual widget before blocking that snapshot.
+    short = len(visible) < 350
+    lead = visible[:350]
+    prompted = any(marker in lead for marker in _GATE_PROMPTS)
+    if short and not has_catalog and (prompted or "enable javascript" in lead or "включите javascript" in lead):
+        return True
+    prompted = prompted or "verify you are human" in lead
+    if not short and not prompted:
+        return False
+    if not any(token in markup for token in ("captcha", "cf-turnstile", "cf-browser-verification")):
+        return False
+    if not _WIDGET_RE.search(markup):
+        return False
+    return prompted or (not has_catalog and "data-sku" not in markup)
 
 
 def classify_document(html: str, *, expected_template: Optional[str] = None) -> PageClassification:
@@ -630,10 +675,15 @@ def classify_document(html: str, *, expected_template: Optional[str] = None) -> 
         'incomplete_shell'
     """
     del expected_template
-    low = html.lower()
-    vis = _visible_text(html)
-    vis_low = vis.lower()
-    signals: List[str] = []
+    return _classify_lowercase(decode_html(html).lower())
+
+
+def _classify_lowercase(low: str) -> PageClassification:
+    markup = _visible_markup(low)
+    visible = _ALL_TAGS_RE.sub(" ", markup)
+    if "&" in visible:
+        visible = _html_unescape(visible).lower()
+    vis_low = " ".join(visible.split())
 
     is_mobile = (
         'class="mobile' in low
@@ -644,48 +694,36 @@ def classify_document(html: str, *, expected_template: Optional[str] = None) -> 
     )
     layout_kind: Literal["desktop", "mobile"] = "mobile" if is_mobile else "desktop"
 
-    has_catalog_density = low.count("<article") >= 2 or "application/ld+json" in low or 'itemprop="price"' in low
-
-    # 1. Challenge / bot-block stub (requires short gate text + no catalog density so articles about CAPTCHA stay content)
-    challenge_markers = (
-        "enable javascript",
-        "checking your browser",
-        "проверка браузера",
-        "включите javascript",
-        "подтвердите, что вы человек",
-        "cf-browser-verification",
-        "g-recaptcha",
+    article_count = markup.count("<article")
+    has_catalog_density = (
+        article_count >= 2 or "application/ld+json" in low
+        or ("itemprop" in markup and bool(re.search(r"""\sitemprop\s*=\s*["']?price(?=["'\s/>])""", markup)))
     )
-    if (
-        (any(m in vis_low for m in challenge_markers[:5]) or "cf-browser-verification" in low or "g-recaptcha" in low)
-        and len(vis) < 350
-        and not has_catalog_density
-    ):
-        signals.append("bot_challenge_marker")
-        return PageClassification("challenge_stub", False, False, layout_kind, "Bot challenge or JS gate detected", tuple(signals))
+
+    if _is_challenge(markup, vis_low, has_catalog_density):
+        return PageClassification("challenge_stub", False, False, layout_kind, "Bot challenge or JS gate detected", ("bot_challenge_marker",))
 
     # 2. Auth wall / login page
-    has_pw = bool(re.search(r'<input[^>]+type=["\']?password', low))
-    has_login_words = any(tok in vis_low for tok in ("sign in", "log in", "войти", "авторизац", "enter password"))
-    if has_pw or (has_login_words and len(vis) < 350 and not has_catalog_density):
-        signals.append("auth_form" if has_pw else "login_prompt")
-        return PageClassification("auth_wall", False, False, layout_kind, "Login or authentication wall detected", tuple(signals))
+    has_pw = "password" in markup and bool(re.search(r"""<input\b[^<>]*\stype\s*=\s*["']?password(?=["'\s/>])""", markup))
+    if has_pw or (len(vis_low) < 350 and not has_catalog_density and any(
+        tok in vis_low for tok in ("sign in", "log in", "войти", "авторизац", "enter password")
+    )):
+        signal = "auth_form" if has_pw else "login_prompt"
+        return PageClassification("auth_wall", False, False, layout_kind, "Login or authentication wall detected", (signal,))
 
     # 3. Incomplete SPA shell / loading container
-    has_spa_mount = bool(re.search(r'<div[^>]+id=["\']?(?:root|app|__next)["\']?[^>]*>\s*</div>', low))
-    has_loading_msg = any(tok in vis_low for tok in ("loading", "загрузка", "please wait"))
-    if (has_spa_mount and len(vis) < 160) or (has_loading_msg and len(vis) < 160 and not has_catalog_density):
-        signals.append("spa_empty_mount" if has_spa_mount else "loading_stub")
-        return PageClassification("incomplete_shell", False, False, layout_kind, "Incomplete client shell or loading stub", tuple(signals))
+    if len(vis_low) < 160:
+        has_spa_mount = "id" in markup and bool(_EMPTY_MOUNT_RE.search(markup))
+        has_loading_msg = any(tok in vis_low for tok in ("loading", "загрузка", "please wait"))
+        if has_spa_mount or (has_loading_msg and not has_catalog_density):
+            signal = "spa_empty_mount" if has_spa_mount else "loading_stub"
+            return PageClassification("incomplete_shell", False, False, layout_kind, "Incomplete client shell or loading stub", (signal,))
 
     # 4. Legitimate empty search / category results
-    empty_markers = ("no results found", "nothing found", "0 results", "ничего не найдено", "нет товаров", "0 товаров")
-    if any(m in vis_low for m in empty_markers) and low.count("<article") == 0:
-        signals.append("empty_results_banner")
-        return PageClassification("empty_results", True, False, layout_kind, "Legitimate empty search/listing results", tuple(signals))
+    if not article_count and _EMPTY_RESULTS_RE.search(vis_low):
+        return PageClassification("empty_results", True, False, layout_kind, "Legitimate empty search/listing results", ("empty_results_banner",))
 
-    signals.append("content_ok")
-    return PageClassification("content", True, True, layout_kind, "Regular content document", tuple(signals))
+    return PageClassification("content", True, True, layout_kind, "Regular content document", ("content_ok",))
 
 
 def template_fingerprint(html: str, *, url: Optional[str] = None) -> Dict[str, Any]:
@@ -697,11 +735,11 @@ def template_fingerprint(html: str, *, url: Optional[str] = None) -> Dict[str, A
         >>> fp["layout_kind"], fp["has_json_ld"]
         ('mobile', True)
     """
-    cls = classify_document(html)
-    low = html.lower()
+    low = decode_html(html).lower()
+    cls = _classify_lowercase(low)
     route = urlsplit(url).path if url else ""
-    tokens = re.findall(r"<([a-z][a-z0-9-]*)", low)[:40]
-    digest = hashlib.sha256((f"{cls.layout_kind}:{'/'.join(tokens[:20])}").encode("utf-8")).hexdigest()[:16]
+    tokens = [m[1] for m in islice(re.finditer(r"<([a-z][a-z0-9-]*)", low), 20)]
+    digest = hashlib.sha256((f"{cls.layout_kind}:{'/'.join(tokens)}").encode("utf-8")).hexdigest()[:16]
     return {
         "route": route,
         "layout_kind": cls.layout_kind,
@@ -810,6 +848,15 @@ class GenerationResult:
     holdout_reports: Tuple[Dict[str, Any], ...]
 
 
+def _invalid_holdout(samples: Sequence[Any]) -> Optional[str]:
+    for index, sample in enumerate(samples):
+        if isinstance(sample, (str, bytes, bytearray)):
+            page = classify_document(decode_html(sample))
+            if not page.is_valid_sample:
+                return f"holdout sample {index} rejected by classifier ({page.kind})"
+    return None
+
+
 def generate_schema(
     samples: Sequence[str],
     *,
@@ -848,13 +895,14 @@ def generate_schema(
     from .prompts import build_crawl4ai_schema_prompt
 
     usable_train = [s for s in samples if classify_document(s).is_valid_sample]
-    if not usable_train:
+    rejection = _invalid_holdout(validation_samples) if usable_train else "no valid content training samples after page classification"
+    if rejection:
         return GenerationResult(
             accepted=False,
             ir=None,
             attempts=0,
             candidates_evaluated=0,
-            reasons=("no valid content training samples after page classification",),
+            reasons=(rejection,),
             train_reports=(),
             holdout_reports=(),
         )
@@ -1229,8 +1277,13 @@ class SmartPlan:
             >>> bool(det.errors)
             True
         """
-        if self.protect_fingerprints and isinstance(source, str):
-            pcls = classify_document(source)
+        pcls = classify_document(source) if self.protect_fingerprints and isinstance(source, (str, bytes, bytearray)) else None
+        return self._extract_classified(source, pcls, meta=meta, fetch=fetch)
+
+    def _extract_classified(
+        self, source: str, pcls: Optional[PageClassification], *, meta: Optional[dict], fetch: Optional[Callable[..., Any]]
+    ) -> Detailed:
+        if self.protect_fingerprints and pcls is not None:
             if not pcls.is_valid_sample:
                 msg = f"blocked {pcls.kind}: {pcls.reason}"
                 err = [{"path": "$", "kind": "blocked", "message": msg}]
@@ -1254,7 +1307,7 @@ class SmartPlan:
                 fetch=fetch,
                 contract=self.contract,
                 validation_samples=self.validation_samples or None,
-                protect_fingerprints=False,
+                protect_fingerprints=self.protect_fingerprints and bool(self.validation_samples),
                 on_reject=on_reject,
                 dedup_fetch=self.dedup_fetch,
             )
@@ -1339,10 +1392,14 @@ class SmartPlan:
             >>> rep.classification.kind, rep.diagnostic_data["lang"], rep.allow_training
             ('incomplete_shell', 'ru', False)
         """
+        return self._diagnose_classified(source, classify_document(source), schema=schema, meta=meta)
+
+    def _diagnose_classified(
+        self, source: str, pcls: PageClassification, *, schema: Any, meta: Optional[dict]
+    ) -> DiagnosticReport:
         from .expr import T as _T, to_ir as _to_ir
         from .routing import _contains_network_ops, _looks_like_ir
 
-        pcls = classify_document(source)
         target_schema = schema if schema is not None else self.diagnostic_schema
         if target_schema is None:
             target_schema = {
@@ -1397,8 +1454,8 @@ class SmartPlan:
         pcls = classify_document(source)
         try:
             if mode == "diagnose":
-                return self.diagnose(source, meta=meta)
-            det = self.extract_detailed(source, meta=meta, fetch=fetch)
+                return self._diagnose_classified(source, pcls, schema=None, meta=meta)
+            det = self._extract_classified(source, pcls, meta=meta, fetch=fetch)
         except ContractViolationError as exc:
             errs = tuple(exc.detailed.errors) if exc.detailed is not None else ({"path": "$", "kind": "violation", "message": str(exc)},)
             return DiagnosticReport(

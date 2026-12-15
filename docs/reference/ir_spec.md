@@ -22,10 +22,13 @@ Every `Expr` node is a JSON object with exactly one of these four keys:
 Serialized inside `"pipe"` as plain strings:
 
 - Navigation: `"parent"`, `"children"`, `"root"`, `"first"`, `"last"`, `"one"`.
-- Extraction: `"text"`, `"html"`, `"inner_html"`, `"index"`.
-- Collections & nulls: `"count"`, `"exists"`, `"required"`, `"non_empty"`.
+- Extraction: `"text"`, `"own_texts"`, `"doctype"`, `"main_content"`, `"html"`, `"inner_html"`, `"index"`.
+- Collections & nulls: `"count"`, `"len"`, `"exists"`, `"required"`, `"non_empty"`.
 - Strings: `"strip"`, `"lower"`, `"upper"`.
 - Conversions & logic: `"int"`, `"float"`, `"bool"`, `"parse_json"`, `"not"`.
+- `"abs"` and `"neg"` compute the absolute value and unary minus.
+
+`"len"` counts Unicode characters, list items or object keys. It preserves `null`, whereas `"count"` returns zero for `null`. The DSL shorthand `T.css_one("h1")` emits `{"pipe": [{"css": "h1"}, "one"]}` and returns `null` unless exactly one element matches.
 
 ### Single-Argument Scalar Operations
 
@@ -50,10 +53,14 @@ Serialized as `{"<name>": arg}`:
 Serialized as `{"<name>": <Expr>}` (or `{"coalesce": [<Expr>, ...]}`):
 
 - `map`, `flat_map`, `filter`
-- `default`
+- `default`, `parse_html`
 - `eq`, `ne`, `contains`, `starts_with`, `ends_with`
 - `and`, `or`
 - `coalesce` (`list[Expr]`)
+- `add`, `sub`, `mul`, `div`, `pow`
+- `rsub`, `rdiv`, `rpow`
+
+The operand expression runs in the same context as the pipeline. For a current value `x`, `{"sub": {"lit": 2}}` computes `x - 2` and `{"rsub": {"lit": 2}}` computes `2 - x`. The same reversal applies to division and exponentiation. Arithmetic propagates `null` and returns integer zero for either sign of zero. XPath preserves signed zero.
 
 ### Structured Operations (`STRUCT_OPS`)
 
@@ -62,22 +69,32 @@ Serialized as `{"<name>": {field: value, ...}}`:
 | Op | Fields (`*` = required) |
 |---|---|
 | `slice` | `start?: int \| null`, `stop?: int \| null` |
-| `text_opts` | `sep?: str`, `strip?: bool`, `without?: str \| null`, `br?: str \| null` |
+| `text_opts` | `sep?: str`, `strip?: bool`, `without?: str \| null`, `br?: str \| null`, `deep?: bool \| null` |
+| `comments` | `deep?: bool \| null` |
+| `table` | `mode?: "records" \| "grid" \| "split" \| null`, `strip?: bool \| null`, `header_sep?: str \| null` |
 | `markdown` | `without?: str \| null` |
 | `distill` | `keep?: uint \| null`, `max_text?: uint \| null`, `max_chars?: uint \| null` |
-| `adaptive` | `css*: str`, `key*: str`, `threshold?: float \| null`, `mode?: "missing" \| "verify" \| "sampled" \| "strict"`, `role?: str \| null`, `sample_rate?: float \| null` |
-| `repeated` | `min_items?: posint`, `similarity?: float` |
+| `adaptive` | `css*: str`, `key*: str`, `threshold?: float \| null`, `list?: bool \| null`, `mode?: "missing" \| "verify" \| "sampled" \| "strict" \| null`, `role?: str \| null`, `sample_rate?: posint \| null` |
+| `repeated` | `min_items?: posint \| null`, `similarity?: float \| null` |
 | `map_opts` | `body*: Expr`, `on_error?: "raise" \| "null" \| "skip"` |
 | `resolve_url` | `base?: Expr \| null`, `schemes?: list[str] \| null` |
 | `js_json` | `var?: str \| null` |
 | `sections` | `header*: str`, `items?: str \| null` |
 | `group_by` | `header*: str`, `items?: str \| null` |
-| `json_ld` | `schema_type?: str \| null` |
+| `json_ld` | `schema_type?: str \| null`, `resolve_refs?: bool \| null` |
+| `microdata` | `schema_type?: str \| null` |
+| `next_flight` | `key?: str \| null` |
 | `meta_tags` | `prefixes?: list[str]`, `values?: "auto" \| "first" \| "list" \| null` |
 | `replace` | `from*: str`, `to*: str` |
 | `regex` | `pattern*: str`, `group?: uint` |
 | `regex_all` | `pattern*: str`, `group?: uint` |
 | `if` | `cond*: Expr`, `then*: Expr`, `otherwise*: Expr` |
+| `min_by` | `key*: Expr`, `unique?: bool` |
+| `max_by` | `key*: Expr`, `unique?: bool` |
+| `unique` | `by?: Expr \| null`, `keep?: "first" \| "last" \| null` |
+| `parse_srcset` | `pick?: "max" \| "min" \| null`, `min_width?: posint \| null`, `min_density?: float \| null` |
+| `price` | `decimal?: str \| null`, `currency?: str \| null` |
+| `link_header` | `rel?: str \| null` |
 | `parse_html` | `<Expr>` or `schema*: Expr`, `fragment?: str \| null` |
 | `visibility` | `mode?: "static" \| "browser" \| null` |
 | `visible` | `mode?: "static" \| "browser" \| null`, `include_unknown?: bool \| null` |
@@ -89,8 +106,10 @@ Serialized as `{"<name>": {field: value, ...}}`:
 | `url_decode` | `mode?: "url" \| "form" \| null`, `encoding?: str \| null`, `max_bytes?: posint \| null` |
 | `hex_decode` | `encoding?: str \| null`, `max_bytes?: posint \| null` |
 | `decode_jwt_unverified` | `max_bytes?: posint \| null` |
-| `follow` | `request*: Expr`, `meta?: Expr \| null`, `schema*: Expr`, `format?: "html" \| "json" \| "xml" \| null`, `on_error?: "raise" \| "null"` |
-| `paginate` | `items*: Expr`, `next*: Expr`, `meta?: Expr \| null`, `max_pages?: posint \| null`, `max_items?: posint \| null`, `unique_by?: Expr \| null`, `keep?: "first" \| "last"`, `on_error?: "raise" \| "stop" \| "null"` |
+| `follow` | `request*: Expr`, `meta?: Expr \| null`, `schema*: Expr`, `format?: "html" \| "json" \| "xml" \| null`, `on_error?: "raise" \| "null" \| null` |
+| `paginate` | `items*: Expr`, `next*: Expr`, `meta?: Expr \| null`, `max_pages?: posint \| null`, `max_items?: posint \| null`, `unique_by?: Expr \| null`, `keep?: "first" \| "last" \| null`, `on_error?: "raise" \| "stop" \| "null" \| null` |
+
+`min_by` and `max_by` evaluate the numeric `key` once per item and return the original item with the lowest or highest score. They skip `null` keys and return `null` if no score remains. By default the first best item wins. With `unique: true`, a tie for the best score yields `null`.
 
 ## IR Validation
 

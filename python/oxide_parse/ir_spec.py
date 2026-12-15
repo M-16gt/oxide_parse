@@ -17,12 +17,15 @@ from typing import Any, Dict, List, Tuple
 # Unit operations are encoded as plain strings in "pipe": "text", "first", ...
 UNIT_OPS: Tuple[str, ...] = (
     "parent", "children", "root", "first", "last", "one", "text", "own_texts", "doctype", "main_content", "html", "inner_html", "index", "count", "exists",
-    "required", "non_empty", "strip", "lower", "upper", "int", "float", "bool", "parse_json", "not",
+    "len", "abs", "neg", "required", "non_empty", "strip", "lower", "upper", "int", "float", "bool", "parse_json", "not",
 )  # fmt: skip
 # `{"name": <value>}` operations with a single scalar argument
 STR_OPS: Tuple[str, ...] = ("css", "xpath", "key", "attr", "has_attr", "meta", "split", "join")
 UINT_OPS: Tuple[str, ...] = ("at",)
-EXPR_OPS: Tuple[str, ...] = ("map", "flat_map", "filter", "default", "eq", "ne", "contains", "starts_with", "ends_with", "and", "or", "parse_html")
+EXPR_OPS: Tuple[str, ...] = (
+    "map", "flat_map", "filter", "default", "eq", "ne", "contains", "starts_with", "ends_with", "and", "or", "parse_html",
+    "add", "sub", "mul", "div", "pow", "rsub", "rdiv", "rpow",
+)
 EXPRLIST_OPS: Tuple[str, ...] = ("coalesce",)
 # `{"name": {field: value, ...}}`: field -> (type, required)
 STRUCT_OPS: Dict[str, Dict[str, Tuple[Any, bool]]] = {
@@ -55,6 +58,8 @@ STRUCT_OPS: Dict[str, Dict[str, Tuple[Any, bool]]] = {
     "regex": {"pattern": ("str", True), "group": ("uint", False)},
     "regex_all": {"pattern": ("str", True), "group": ("uint", False)},
     "if": {"cond": ("expr", True), "then": ("expr", True), "otherwise": ("expr", True)},
+    "min_by": {"key": ("expr", True), "unique": ("bool", False)},
+    "max_by": {"key": ("expr", True), "unique": ("bool", False)},
     "unique": {"by": ("expr?", False), "keep": (("enum?", ("first", "last")), False)},
     "parse_srcset": {"pick": (("enum?", ("max", "min")), False), "min_width": ("posint?", False), "min_density": ("float?", False)},
     "price": {"decimal": ("str?", False), "currency": ("str?", False)},

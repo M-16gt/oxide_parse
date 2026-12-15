@@ -5,7 +5,7 @@ use crate::adaptive::{self, AdaptiveMiss};
 use crate::dom::{Dom, Walk};
 use crate::error::{fmt_path, Error, ErrorInfo, Result};
 use crate::ir::{AdaptiveMode, OnError};
-use crate::plan::{CExpr, COp, JsonSeg, Plan};
+use crate::plan::{Arithmetic, CExpr, COp, JsonSeg, Plan};
 use crate::value::Value;
 use crate::xpath::{self, XValue};
 use indexmap::IndexMap;
@@ -1373,6 +1373,7 @@ impl<S: Send + Sync> Plan<S> {
                 misses: Vec::new(),
                 prefetch: None,
                 json_cache: None,
+                root_reads: Vec::new(),
                 shared_reads: Vec::new(),
                 joined_text: None,
                 json_nodes: HashMap::new(),
@@ -1477,6 +1478,7 @@ impl<S: Send + Sync> Plan<S> {
             misses: Vec::new(),
             prefetch: None,
             json_cache: json_cache.take(),
+            root_reads: Vec::new(),
             shared_reads: Vec::new(),
             joined_text: None,
             json_nodes: HashMap::new(),
@@ -1517,6 +1519,15 @@ fn num_value(n: f64) -> Value {
         Value::Int(n as i64)
     } else {
         Value::Float(n)
+    }
+}
+
+// DSL arithmetic returns integer zero for either sign. XPath needs signed zero.
+fn arithmetic_value(n: f64) -> Value {
+    if n == 0.0 {
+        Value::Int(0)
+    } else {
+        num_value(n)
     }
 }
 
@@ -1773,6 +1784,7 @@ struct Eval<'a, D: Dom> {
     json_cache: Option<(String, Rc<serde_json::Value>)>,
     // Direct-mapped cache scoped to this document. A collision only evicts a value.
     shared_reads: Vec<Option<(usize, usize, Val<D::Node>)>>,
+    root_reads: Vec<Option<Val<D::Node>>>,
     // A single document-local entry. Never retain a string per card.
     joined_text: Option<((usize, usize, &'a str), String)>,
     /// parsed JSON per `node_key` (an `Eval` lives for one document, so keys never clash): a second field reading the
@@ -1996,7 +2008,7 @@ fn expr_uses_ctx(e: &CExpr) -> bool {
         CExpr::Object(fs) => fs.iter().any(|(_, x)| expr_uses_ctx(x)),
         CExpr::List(xs) => xs.iter().any(expr_uses_ctx),
         CExpr::Pipe(ops) => {
-            let starts_ctx = !matches!(ops.first(), Some(COp::Root | COp::Meta(_) | COp::Index));
+            let starts_ctx = !matches!(ops.first(), Some(COp::Root(_) | COp::Meta(_) | COp::Index));
             starts_ctx || ops_use_ctx(ops)
         }
     }
@@ -2005,6 +2017,7 @@ fn expr_uses_ctx(e: &CExpr) -> bool {
 fn ops_use_ctx(ops: &[COp]) -> bool {
     ops.iter().any(|op| match op {
         COp::Default(e)
+        | COp::Arithmetic(_, e)
         | COp::Eq(e)
         | COp::Ne(e)
         | COp::Contains(e)
@@ -2440,6 +2453,46 @@ impl<'a, D: Dom> Eval<'a, D> {
         }
     }
 
+    fn numeric_operand(&self, op: &str, value: Value) -> Result<Option<f64>> {
+        match value {
+            Value::Null => Ok(None),
+            Value::Int(n) => Ok(Some(n as f64)),
+            Value::Float(n) if n.is_finite() => Ok(Some(n)),
+            _ => self.err(op, "expected a finite number or null"),
+        }
+    }
+
+    fn extreme(
+        &mut self,
+        items: impl Iterator<Item = Val<Nd<D>>>,
+        key: &'a CExpr,
+        max: bool,
+        unique: bool,
+    ) -> Result<Val<Nd<D>>> {
+        let op = if max { "max_by" } else { "min_by" };
+        let mut best: Option<(f64, Val<Nd<D>>)> = None;
+        let mut tied = false;
+        for (i, item) in items.enumerate() {
+            self.path.push(PathSeg::Idx(i));
+            let value = self.sub_value(key, &item, Some(i))?;
+            let score = self.numeric_operand(op, value)?;
+            self.path.pop();
+            let Some(score) = score else { continue };
+            if let Some((prev, _)) = &best {
+                if score == *prev {
+                    tied = true;
+                    continue;
+                }
+                if (score > *prev) != max {
+                    continue;
+                }
+            }
+            best = Some((score, item));
+            tied = false;
+        }
+        Ok(if unique && tied { null() } else { best.map_or_else(null, |(_, item)| item) })
+    }
+
     fn filter_items(&mut self, pred: &'a CExpr, items: Items<Nd<D>>) -> Result<Val<Nd<D>>> {
         let dom = self.dom;
         let mut keep = |i, item: &Val<Nd<D>>| -> Result<bool> {
@@ -2570,6 +2623,20 @@ impl<'a, D: Dom> Eval<'a, D> {
     }
 
     fn eval_pipe(&mut self, ops: &'a [COp], ctx: &Val<Nd<D>>, idx: Option<usize>) -> Result<Val<Nd<D>>> {
+        if let Some(COp::Root(Some((slot, len)))) = ops.first() {
+            let (prefix, tail) = ops.split_at(*len);
+            let v = if let Some(Some(value)) = self.root_reads.get(*slot) {
+                value.clone()
+            } else {
+                let value = self.run_ops(&prefix[1..], Val::Node(self.root.clone()), ctx, idx)?;
+                if self.root_reads.len() <= *slot {
+                    self.root_reads.resize_with(*slot + 1, || None);
+                }
+                self.root_reads[*slot] = Some(value.clone());
+                value
+            };
+            return self.run_ops(tail, v, ctx, idx);
+        }
         const SLOTS: usize = 16;
         if let (Val::Node(root), Some(COp::SelectFirst(_, Some((id, len))))) = (ctx, ops.first()) {
             if !self.dom.node_is_null(root) {
@@ -2602,6 +2669,13 @@ impl<'a, D: Dom> Eval<'a, D> {
     }
 
     fn pipe_start(&mut self, ops: &'a [COp], ctx: &Val<Nd<D>>) -> (Val<Nd<D>>, usize) {
+        // In a second map over extracted records, borrow the record instead of cloning it.
+        if let (Val::V(value), Some(COp::Algorithm(algorithm))) = (ctx, ops.first()) {
+            return (Val::V(algorithm.evaluate(value)), 1);
+        }
+        if let (Val::V(value), Some(COp::Formula(formula))) = (ctx, ops.first()) {
+            return (Val::V(formula.evaluate(value)), 1);
+        }
         // Reading one field of a materialised record need not clone its siblings.
         if let (Val::V(Value::Map(m)), Some(COp::Key(k))) = (ctx, ops.first()) {
             return (Val::V(m.get(k.as_str()).cloned().unwrap_or(Value::Null)), 1);
@@ -2947,6 +3021,11 @@ impl<'a, D: Dom> Eval<'a, D> {
                 Some(v) => Val::Nodes(v),
                 None => null(),
             },
+            COp::Algorithm(algorithm) => Val::V(algorithm.evaluate(&self.finalize(cur))),
+            COp::Formula(formula) => Val::V(match cur {
+                Val::Node(n) => formula.evaluate_node(self.dom, &n),
+                other => formula.evaluate(&self.finalize(other)),
+            }),
             COp::XPath(i) => {
                 let xp = &self.plan.xpaths[*i];
                 let ctxs: Vec<Nd<D>> = match &cur {
@@ -4078,7 +4157,7 @@ impl<'a, D: Dom> Eval<'a, D> {
                     return self.err("children", format!("expected a node, got {}", kind(other)))
                 }
             },
-            COp::Root => Val::Node(self.root.clone()),
+            COp::Root(_) => Val::Node(self.root.clone()),
             // `cur` is owned here: move the child out instead of deep-cloning the whole subtree at every step
             // (`parse_json()["props"]["pageProps"]["products"]` used to clone the document three times)
             COp::Key(k) => match cur {
@@ -4244,6 +4323,19 @@ impl<'a, D: Dom> Eval<'a, D> {
             COp::Index => idx
                 .map(|i| Val::V(Value::Int(i as i64)))
                 .unwrap_or_else(null),
+            COp::Len => {
+                let n = match cur {
+                    Val::Nodes(nodes) => nodes.len(),
+                    other => match self.finalize(other) {
+                        Value::Null => return Ok(null()),
+                        Value::List(items) => items.len(),
+                        Value::Map(fields) => fields.len(),
+                        Value::Str(text) => text.chars().count(),
+                        _ => return self.err("len", "expected a string, list or object"),
+                    },
+                };
+                Val::V(Value::Int(n as i64))
+            }
             COp::Count => {
                 let n = match &cur {
                     Val::Nodes(ns) => ns.len(),
@@ -4289,6 +4381,14 @@ impl<'a, D: Dom> Eval<'a, D> {
                     Val::V(Value::List(out))
                 } else {
                     Val::V(Value::List(mapped))
+                }
+            }
+            COp::Extreme { key, max, unique } => {
+                let name = if *max { "max_by" } else { "min_by" };
+                match self.items(name, cur)? {
+                    None => null(),
+                    Some(Items::Nodes(ns)) => self.extreme(ns.into_iter().map(Val::Node), key, *max, *unique)?,
+                    Some(Items::Values(vs)) => self.extreme(vs.into_iter().map(Val::V), key, *max, *unique)?,
                 }
             }
             COp::Filter(pred) => match self.items("filter", cur)? {
@@ -4428,6 +4528,32 @@ impl<'a, D: Dom> Eval<'a, D> {
                     None => null(),
                 },
             },
+            COp::Neg | COp::Abs => {
+                let neg = matches!(op, COp::Neg);
+                let name = if neg { "neg" } else { "abs" };
+                let Some(n) = self.numeric_operand(name, self.finalize(cur))? else { return Ok(null()) };
+                Val::V(arithmetic_value(if neg { -n } else { n.abs() }))
+            }
+            COp::Arithmetic(operator, rhs) => {
+                let name = operator.name();
+                let Some(a) = self.numeric_operand(name, self.finalize(cur))? else { return Ok(null()) };
+                let right = self.sub_value(rhs, ctx, idx)?;
+                let Some(b) = self.numeric_operand(name, right)? else { return Ok(null()) };
+                let result = match operator {
+                    Arithmetic::Add => a + b,
+                    Arithmetic::Sub => a - b,
+                    Arithmetic::Mul => a * b,
+                    Arithmetic::Div => a / b,
+                    Arithmetic::Pow => a.powf(b),
+                    Arithmetic::Rsub => b - a,
+                    Arithmetic::Rdiv => b / a,
+                    Arithmetic::Rpow => b.powf(a),
+                };
+                if !result.is_finite() {
+                    return self.err(name, "non-finite result (division by zero, invalid power or overflow)");
+                }
+                Val::V(arithmetic_value(result))
+            }
             COp::Eq(rhs) | COp::Ne(rhs) => {
                 let l = self.finalize(cur);
                 let eq = match rhs {

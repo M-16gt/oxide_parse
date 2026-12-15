@@ -103,6 +103,8 @@ def test_prompts_list_every_operation_and_every_source():
 
     text = prompts.generate_prompt()
     assert "schema = ..." in text and "group_by" in text and "T.json_ld" in text
+    for hint in (".css_one(", ".len()", ".min_by(", ".max_by(", ".abs()", "**", "unique=True"):
+        assert hint in text and hint in prompts.migrate_prompt("scrapy")
     for op in ir_spec.all_op_names():
         assert op in text, op
     for src in prompts.sources():

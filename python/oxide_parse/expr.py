@@ -71,6 +71,16 @@ class Expr:
         return expr_to_code({"pipe": self._steps()})
 
     # -- navigation --------------------------------------------------------
+    def css_one(self, selector: str) -> "Expr":
+        """Select exactly one matching element, or return null for zero or multiple matches.
+
+        Examples:
+            >>> from oxide_parse import T, compile
+            >>> compile(T.css_one("h1").text(), backend="lite").extract("<h1>Shop</h1>")
+            'Shop'
+        """
+        return self.css(selector).one()
+
     def css(
         self,
         selector: str,
@@ -144,13 +154,17 @@ class Expr:
         return self._then({"adaptive": spec})
 
     def xpath(self, selector: str) -> "Expr":
-        """Match nodes or evaluate an XPath 1.0 expression against the current context (DOM engines only).
+        """Evaluate XPath on DOM nodes or a compiled calculation on extracted values.
 
         Element paths return node sets; terminal `/text()` or `/@attr` steps return lists of strings; scalar XPath
         functions (`count(...)`, `string(...)`) return numbers, strings, or booleans.
+        On all engines, `math:eval(price * qty)` reads numeric record fields and
+        `math:eval(sum(.))` totals a numeric list. Invalid arithmetic returns None.
+        `rust:call('weighted_stats_v1')` applies a named Rust algorithm to the
+        current value. The saved plan references an algorithm compiled into the extension.
 
         Args:
-            selector: XPath 1.0 expression string.
+            selector: XPath 1.0 expression, math:eval formula or rust:call with a literal name.
 
         Returns:
             New `Expr` with XPath results.
@@ -259,6 +273,54 @@ class Expr:
             'B'
         """
         return self._then("last")
+
+    def len(self) -> "Expr":
+        """Count characters, items or keys while preserving null.
+
+        Examples:
+            >>> from oxide_parse import T, compile
+            >>> compile(T["name"].len(), backend="json").extract({"name": "Book"})
+            4
+        """
+        return self._then("len")
+
+    def abs(self) -> "Expr":
+        """Return the absolute value of a number, preserving null.
+
+        Examples:
+            >>> from oxide_parse import T, compile
+            >>> compile((T["price"] - 10).abs(), backend="json").extract({"price": 7})
+            3
+        """
+        return self._then("abs")
+
+    def _extreme(self, op: str, key: Any, unique: builtins.bool) -> "Expr":
+        if not isinstance(unique, builtins.bool):
+            raise TypeError("unique must be a boolean")
+        spec: dict[str, Any] = {"key": to_ir(key)}
+        if unique:
+            spec["unique"] = True
+        return self._then({op: spec})
+
+    def min_by(self, key: Any, *, unique: builtins.bool = False) -> "Expr":
+        """Keep the first item with the smallest non-null numeric key, or null on a tie if unique.
+
+        Examples:
+            >>> from oxide_parse import T, compile
+            >>> compile(T.min_by(T["n"]), backend="json").extract([{"n": 4}, {"n": 1}])
+            {'n': 1}
+        """
+        return self._extreme("min_by", key, unique)
+
+    def max_by(self, key: Any, *, unique: builtins.bool = False) -> "Expr":
+        """Keep the first item with the largest non-null numeric key, or null on a tie if unique.
+
+        Examples:
+            >>> from oxide_parse import T, compile
+            >>> compile(T.max_by(T, unique=True), backend="json").extract([5, 5, 2]) is None
+            True
+        """
+        return self._extreme("max_by", key, unique)
 
     def one(self) -> "Expr":
         """Select the unique node or item when the collection has length 1; return `None` when empty or ambiguous (`len != 1`).
@@ -2089,6 +2151,37 @@ class Expr:
         return self._then({"paginate": spec})
 
     # -- operators (sugar) -------------------------------------------------
+    def __add__(self, other: Any) -> "Expr":
+        return self._then({"add": to_ir(other)})
+
+    def __sub__(self, other: Any) -> "Expr":
+        return self._then({"sub": to_ir(other)})
+
+    def __mul__(self, other: Any) -> "Expr":
+        return self._then({"mul": to_ir(other)})
+
+    def __truediv__(self, other: Any) -> "Expr":
+        return self._then({"div": to_ir(other)})
+
+    def __pow__(self, other: Any) -> "Expr":
+        return self._then({"pow": to_ir(other)})
+
+    def __rsub__(self, other: Any) -> "Expr":
+        return self._then({"rsub": to_ir(other)})
+
+    def __rtruediv__(self, other: Any) -> "Expr":
+        return self._then({"rdiv": to_ir(other)})
+
+    def __rpow__(self, other: Any) -> "Expr":
+        return self._then({"rpow": to_ir(other)})
+
+    __radd__ = __add__
+    __rmul__ = __mul__
+    __abs__ = abs
+
+    def __neg__(self) -> "Expr":
+        return self._then("neg")
+
     def __eq__(self, other: Any) -> "Expr":  # type: ignore[override]
         return self.eq(other)
 

@@ -802,6 +802,49 @@ def _need_core():
         raise ImportError("oxide_parse native extension is not built; run `maturin develop --release`")
 
 
+_JSONL_BATCH_ROWS = 8192
+_JSONL_BATCH_CHARS = 1024 * 1024
+_JSONL_LINE_BREAK = re.compile(r"\r\n|[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]")
+
+
+def _jsonl_text_lines(text: str) -> Iterable[str]:
+    """Keep splitlines() semantics without allocating a second copy of every row at once."""
+    start = 0
+    # Search only around each chunk boundary. Consume CRLF as a single line break.
+    while match := _JSONL_LINE_BREAK.search(text, start + _JSONL_BATCH_CHARS):
+        yield from text[start:match.end()].splitlines()
+        start = match.end()
+    yield from text[start:].splitlines()
+
+
+def _jsonl_batches(
+    lines: Iterable[Union[str, bytes, bytearray]], encoding: str, validate_first: bool
+) -> Iterable[Tuple[List[str], List[int]]]:
+    """Bound the rows retained for Rayon, including streams with very wide records."""
+    payloads: List[str] = []
+    line_numbers: List[int] = []
+    chars = 0
+    for line_no, raw in enumerate(lines, 1):
+        text = raw.decode(encoding, errors="replace") if isinstance(raw, (bytes, bytearray)) else raw
+        payload = text.lstrip("\ufeff").strip()
+        if not payload:
+            continue
+        if validate_first:
+            # An input iterator may have side effects. Stop before reading past a syntax error.
+            try:
+                json.loads(payload)
+            except ValueError as exc:
+                raise OxideParseError(f"jsonl line {line_no}: {exc}") from exc
+        payloads.append(payload)
+        line_numbers.append(line_no)
+        chars += len(payload)
+        if len(payloads) >= _JSONL_BATCH_ROWS or chars >= _JSONL_BATCH_CHARS:
+            yield payloads, line_numbers
+            payloads, line_numbers, chars = [], [], 0
+    if payloads:
+        yield payloads, line_numbers
+
+
 @dataclass(frozen=True)
 class Detailed:
     """Extraction result bundled with quarantined record errors, unresolved adaptive misses, and repairs.
@@ -2226,10 +2269,10 @@ class Plan:
                 dst_plan.import_adaptive_store(new_json)
             dst_plan._import_sample_state(src_plan._export_sample_state())
 
-        if protect_fingerprints and isinstance(source, str):
+        if protect_fingerprints and self._backend != "json" and isinstance(source, (str, bytes, bytearray)):
             from .resilience import classify_document
 
-            pcls = classify_document(source)
+            pcls = classify_document(decode_html(source))
             if not pcls.is_valid_sample:
                 return RepairResult(
                     None,
@@ -2262,7 +2305,7 @@ class Plan:
                 return RepairResult(det.data, self.with_selectors(det.repairs), True, det.errors, det.misses)
             return RepairResult(det.data, self, False, det.errors, det.misses)
 
-        from .resilience import ContractViolationError, DataContract, evaluate_contract
+        from .resilience import ContractViolationError, DataContract, _invalid_holdout, evaluate_contract
 
         dc = DataContract.from_dict(contract) if isinstance(contract, dict) else contract
         source_replay = _FetchReplay(fetch, dedup=dedup_fetch)
@@ -2287,6 +2330,17 @@ class Plan:
                     return RepairResult(out_val, self, False, errs, pre_det.misses)
             _promote_state(pre_plan, self, base_state)
             return RepairResult(pre_det.data, self, False, pre_det.errors, pre_det.misses)
+
+        if protect_fingerprints and self._backend != "json" and validation_samples:
+            rejection = _invalid_holdout(validation_samples)
+            if rejection:
+                self._import_sample_state(pre_plan._export_sample_state())
+                message = f"repair rejected: {rejection}"
+                errors = [*pre_det.errors, {"path": "$", "message": message}]
+                data = None if on_reject == "null" else pre_det.data
+                if on_reject == "raise":
+                    raise ContractViolationError(message, detailed=Detailed(data, errors, pre_det.misses, {}))
+                return RepairResult(data, self, False, errors, pre_det.misses)
 
         iso_det = (
             _iso_copy(self._ir, base_state, base_sample_state)
@@ -2513,52 +2567,41 @@ class Plan:
         lines: Iterable[Union[str, bytes, bytearray]]
         eff_enc = "utf-8-sig" if encoding.lower() in ("utf-8", "utf8") else encoding
         if isinstance(source, (bytes, bytearray)):
-            lines = bytes(source).decode(eff_enc, errors="replace").splitlines()
+            lines = _jsonl_text_lines(source.decode(eff_enc, errors="replace"))
         elif isinstance(source, str):
-            lines = source.lstrip("\ufeff").splitlines()
+            lines = _jsonl_text_lines(source)
         else:
             lines = source
 
-        parsed_rows: List[Tuple[int, int, str]] = []
-        failures: List[Dict[str, Any]] = []
-        bad_slots: set = set()
+        validate_first = errors == "raise" and not isinstance(source, (str, bytes, bytearray))
         results: List[Any] = []
-        rec_idx = 0
-        for line_no, raw in enumerate(lines, 1):
-            text = bytes(raw).decode(eff_enc, errors="replace") if isinstance(raw, (bytes, bytearray)) else raw
-            stripped = text.lstrip("\ufeff").strip()
-            if not stripped:
-                continue
-            try:
-                json.loads(stripped)
-            except ValueError as exc:
+        failures: List[Dict[str, Any]] = []
+        first_error: Optional[str] = None
+        for payloads, line_numbers in _jsonl_batches(lines, eff_enc, validate_first):
+            offset = len(results)
+            batch, failed = self.extract_batch(payloads, errors="collect")
+            results.extend(batch)
+            for failure in failed:
+                index = failure["index"]
+                line_no = line_numbers[index]
+                message = failure["message"]
+                # Rust parses each document. Only reparse failed rows for Python's
+                # syntax diagnostics, which take precedence over extraction errors.
+                if not validate_first:
+                    try:
+                        json.loads(payloads[index])
+                    except ValueError as exc:
+                        if errors == "raise":
+                            raise OxideParseError(f"jsonl line {line_no}: {exc}") from exc
+                        message = str(exc)
                 if errors == "raise":
-                    raise OxideParseError(f"jsonl line {line_no}: {exc}") from exc
-                bad_slots.add(rec_idx)
-                failures.append({"index": rec_idx, "line": line_no, "message": str(exc)})
-                results.append(None)
-                rec_idx += 1
-                continue
-            parsed_rows.append((rec_idx, line_no, stripped))
-            results.append(None)
-            rec_idx += 1
-
-        if parsed_rows:
-            batch_in = [payload for _, _, payload in parsed_rows]
-            batch_out, batch_fail = self.extract_batch(batch_in, errors="collect")
-            for k, (slot, _line_no, _) in enumerate(parsed_rows):
-                results[slot] = batch_out[k]
-            for f in batch_fail:
-                slot, line_no, _ = parsed_rows[f["index"]]
-                msg = f["message"]
-                if errors == "raise":
-                    raise OxideParseError(f"jsonl line {line_no}: {msg}")
-                failures.append({"index": slot, "line": line_no, "message": msg})
-
-        if errors == "raise":
-            return results
-        failures.sort(key=lambda item: item["index"])
-        return results, failures
+                    if first_error is None:
+                        first_error = f"jsonl line {line_no}: {message}"
+                else:
+                    failures.append({"index": offset + index, "line": line_no, "message": message})
+        if first_error is not None:
+            raise OxideParseError(first_error)
+        return (results, failures) if errors == "collect" else results
 
     @overload
     def extract_csv(self, source: Union[str, bytes, bytearray, Iterable[str]], *, delimiter: str = ",", quotechar: str = '"', fieldnames: Optional[Sequence[str]] = None, errors: Literal["raise"] = "raise", encoding: str = "utf-8") -> List[Any]: ...

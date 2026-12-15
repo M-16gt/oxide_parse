@@ -38,6 +38,7 @@ the current node (the document at the top level, the record inside `.map(...)`).
 
 SELECT
   T.css("a.item")            all matches (CSS)         T.xpath("//h1")           XPath 1.0
+  T.css_one("h1")           exactly one match, otherwise None (same as .css("h1").one())
   .first()  .last()  .one()  [n]  [a:b]  .rest()       position / slice (rest = all but the first)
   .parent()  .children()  .root()
   .css(...)  chained: searches below the current nodes; `:scope > li` is the current element itself
@@ -46,6 +47,12 @@ EXTRACT
   .text(" ", strip=True, without=".ad, script", br="\\n")   joined text pieces, skipped subtrees, <br> as newline
   .table("records" | "grid" | "split")  .main_content().markdown(without=".ad")  .distill(max_chars=8000)
   T.json_ld("Product", resolve_refs=True)  T.microdata("Product")  T.next_flight("key")  T.meta_tags()
+  .len() counts characters, items or keys and preserves None. .count() returns 0 for None.
+NUMERIC KEYS
+  Convert text first. Use +, -, *, /, **, unary minus and .abs() on numbers. Missing operands propagate None.
+  T.css(".offer").min_by((T.attr("data-price").float() - 20) ** 2, unique=True).attr("id")
+  T["rows"].max_by(T["score"]) returns the original item. Both methods skip None keys and return None
+  if no score exists. Ties keep the first item unless unique=True, which returns None for a tied best score.
 CLEAN AND CONVERT
   .strip() .lower() .upper() .replace("a", "b") .regex(r"(\\d+)", 1) .regex_all(...) .split(",") .join(", ")
   .int() .float() .price() .parse_srcset("max") .bool() .parse_json()["a"]["b"]  .parse_html({...})  .js_json()  .url()

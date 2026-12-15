@@ -112,6 +112,15 @@
           "const": "exists"
         },
         {
+          "const": "len"
+        },
+        {
+          "const": "abs"
+        },
+        {
+          "const": "neg"
+        },
+        {
           "const": "required"
         },
         {
@@ -417,6 +426,102 @@
           },
           "required": [
             "parse_html"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "add": {
+              "$ref": "#/$defs/expr"
+            }
+          },
+          "required": [
+            "add"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "sub": {
+              "$ref": "#/$defs/expr"
+            }
+          },
+          "required": [
+            "sub"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "mul": {
+              "$ref": "#/$defs/expr"
+            }
+          },
+          "required": [
+            "mul"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "div": {
+              "$ref": "#/$defs/expr"
+            }
+          },
+          "required": [
+            "div"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "pow": {
+              "$ref": "#/$defs/expr"
+            }
+          },
+          "required": [
+            "pow"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "rsub": {
+              "$ref": "#/$defs/expr"
+            }
+          },
+          "required": [
+            "rsub"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "rdiv": {
+              "$ref": "#/$defs/expr"
+            }
+          },
+          "required": [
+            "rdiv"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "rpow": {
+              "$ref": "#/$defs/expr"
+            }
+          },
+          "required": [
+            "rpow"
           ],
           "additionalProperties": false
         },
@@ -1159,6 +1264,54 @@
           },
           "required": [
             "if"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "min_by": {
+              "type": "object",
+              "properties": {
+                "key": {
+                  "$ref": "#/$defs/expr"
+                },
+                "unique": {
+                  "type": "boolean"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "key"
+              ]
+            }
+          },
+          "required": [
+            "min_by"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "max_by": {
+              "type": "object",
+              "properties": {
+                "key": {
+                  "$ref": "#/$defs/expr"
+                },
+                "unique": {
+                  "type": "boolean"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "key"
+              ]
+            }
+          },
+          "required": [
+            "max_by"
           ],
           "additionalProperties": false
         },

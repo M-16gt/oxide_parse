@@ -238,7 +238,9 @@ fn is_value_expr(e: &CExpr) -> bool {
 /// including `map` / `filter` / `if` / ... whose nested expressions are value-only too.
 fn is_value_op(op: &COp) -> bool {
     match op {
-        COp::Strip
+        COp::Formula(_)
+        | COp::Algorithm(_)
+        | COp::Strip
         | COp::Lower
         | COp::Upper
         | COp::Replace(..)
@@ -257,6 +259,9 @@ fn is_value_op(op: &COp) -> bool {
         | COp::First
         | COp::Last
         | COp::One
+        | COp::Len
+        | COp::Neg
+        | COp::Abs
         | COp::At(_)
         | COp::Slice { .. }
         | COp::Key(_)
@@ -282,6 +287,8 @@ fn is_value_op(op: &COp) -> bool {
         COp::Map(e)
         | COp::FlatMap(e)
         | COp::Filter(e)
+        | COp::Extreme { key: e, .. }
+        | COp::Arithmetic(_, e)
         | COp::Unique { by: Some(e), .. }
         | COp::Default(e)
         | COp::Eq(e)

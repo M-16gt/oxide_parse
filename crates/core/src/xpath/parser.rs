@@ -685,7 +685,32 @@ fn make_path(start: Start, steps: Vec<Step>) -> Result<Expr, String> {
 }
 
 pub fn parse(src: &str) -> Result<XPathExpr, String> {
+    parse_tokens(src, lex(src)?)
+}
+
+pub(crate) fn algorithm_name(src: &str) -> Result<String, String> {
+    if src.len() > 4096 {
+        return Err("call exceeds 4096 bytes".into());
+    }
+    match lex(src)?.as_slice() {
+        [Tok::Name(f), Tok::LParen, Tok::Literal(name), Tok::RParen] if f == "rust:call" => Ok(name.clone()),
+        _ => Err("expected rust:call('algorithm_name')".into()),
+    }
+}
+
+pub(super) fn parse_formula(src: &str) -> Result<XPathExpr, String> {
+    // Long left-associative chains are deep trees even without nested parentheses.
+    if src.len() > 4096 {
+        return Err("formula exceeds 4096 bytes".into());
+    }
     let toks = lex(src)?;
+    if toks.len() > 128 {
+        return Err("formula exceeds 128 tokens".into());
+    }
+    parse_tokens(src, toks)
+}
+
+fn parse_tokens(src: &str, toks: Vec<Tok>) -> Result<XPathExpr, String> {
     if toks.is_empty() {
         return Err("empty XPath".into());
     }

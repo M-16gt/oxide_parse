@@ -3,6 +3,10 @@
 //! Results are typed like in parsel: element paths give `Nodes`, `@attr` / `text()` / `comment()` / `namespace::*`
 //! paths give `Strings`, functions give `Num` / `Str` / `Bool`.
 mod parser;
+mod formula;
+
+pub(crate) use formula::Formula;
+pub(crate) use parser::algorithm_name;
 
 pub use parser::{parse, XPathExpr};
 

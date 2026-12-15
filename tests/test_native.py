@@ -39,6 +39,64 @@ def test_json_backend_and_roundtrip():
     assert Plan.from_json(plan.to_json(), "json").extract('{"users":[{"name":"z"}]}') == {"n": ["z"]}
 
 
+def test_jsonl_stream_flushes_batches_and_preserves_error_locations(monkeypatch):
+    plan = compile(T["id"].int(), backend="json")
+    batches = []
+    extract_batch = plan.extract_batch
+
+    def recording_batch(sources, **kwargs):
+        batches.append(len(sources))
+        return extract_batch(sources, **kwargs)
+
+    monkeypatch.setattr(plan, "extract_batch", recording_batch)
+
+    def records():
+        yield b'\xef\xbb\xbf{"id":"bad","data":"' + b"x" * (1024 * 1024) + b'"}\n'
+        assert batches == [1], "flush a wide record before requesting the next line"
+        yield b"\n"
+        for i in range(10_000):
+            yield '{"id":%d}\n' % i
+        assert len(batches) > 1, "flush small records before reaching EOF"
+        yield "  \n"
+        yield b"{invalid\n"
+        yield '{"id": "bad"}\n'
+        yield b'{"id": 0,"data":"\xff"}\n'
+
+    rows, failures = plan.extract_jsonl(records(), errors="collect")
+    assert rows == [None, *range(10_000), None, None, 0]
+    assert [(f["index"], f["line"]) for f in failures] == [(0, 1), (10001, 10004), (10002, 10005)]
+    assert "Expecting property name" in failures[1]["message"]
+    assert max(batches) < len(rows)
+
+
+def test_jsonl_malformed_input_still_takes_precedence_over_extraction_errors():
+    plan = compile(T["id"].int(), backend="json")
+    lines = ['{"id":"bad"}', *(['{"id":0}'] * 10_000), "", "{invalid"]
+
+    def stream():
+        yield from lines
+        pytest.fail("read past malformed record in raise mode")
+
+    for source in ("\n".join(lines), stream()):
+        with pytest.raises(OxideParseError, match="jsonl line 10003: Expecting property name") as exc:
+            plan.extract_jsonl(source)
+        assert isinstance(exc.value.__cause__, ValueError)
+
+    with pytest.raises(OxideParseError, match="jsonl line 2: extraction error"):
+        plan.extract_jsonl('\n{"id":"bad"}')
+
+
+@pytest.mark.parametrize("chunk_chars", [8, 9])  # boundary on CR or LF
+def test_jsonl_splitlines_across_chunks(monkeypatch, chunk_chars):
+    monkeypatch.setattr("oxide_parse.plan._JSONL_BATCH_CHARS", chunk_chars)
+    plan = compile(T["id"].int(), backend="json")
+    text = '{"id":1}\r\n{bad\r{"id":2}\u2028\n{"id":"bad"}\x85{"id":3}'
+    for source in (text, text.encode("utf-16"), bytearray(text, "utf-16")):
+        rows, failures = plan.extract_jsonl(source, errors="collect", encoding="utf-16")
+        assert rows == [1, None, 2, None, 3]
+        assert [(f["index"], f["line"]) for f in failures] == [(1, 2), (3, 5)]
+
+
 def test_errors_have_paths():
     plan = compile({"items": T.css(".p").map({"p": T.css("b").text().float()})})
     with pytest.raises(Exception, match=r"\$\.items\[0\]\.p"):

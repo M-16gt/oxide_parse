@@ -84,6 +84,69 @@ print(compile(schema, backend="auto").extract(html))
 
 `.int()` and `.float()` handle currency symbols and localized separators out of the box: `"$1,299.50"` -> `1299.5`, `"19,99 €"` -> `19.99`, `"12 990 ₽"` -> `12990`, `"1.299,50"` -> `1299.5`. A single comma followed by three digits (`1,299`) is treated as a thousands separator unless the integer part is `0` or longer than three digits, and `"Model-3"` does not read `-3`. If no number appears in the text, conversion raises an extraction error rather than returning `None`.
 
+## Calculations on extracted values
+
+Use `math:eval(...)` inside `xpath()` to calculate a discounted total. Rust compiles the formula once per plan. It works on extracted values in all engines, including JSON and stream. The saved plan uses the existing XPath string format.
+
+```python
+html = '<li data-qty="3">$10</li><li data-qty="2">$5</li>'
+rows = T.css("li").map({"price": T.text().float(), "qty": T.attr("data-qty").int()})
+amounts = rows.map(T.xpath("math:eval(price * qty * 0.8)"))
+plan = compile({"total": amounts.xpath("math:eval(sum(.))")}, backend="stream")
+print(plan.extract(html))  # {'total': 32.0}
+```
+
+Use `.` for the current value and a bare name for a record field. Convert text with `.int()` or `.float()` first.
+
+- Numbers use `f64`. Operators are `+`, `-`, `*`, `div`, `mod`. Space subtraction as `a - b` because `a-b` is a field name.
+- Functions include `abs`, `sqrt`, `pow(x, y)`, `round`, `floor` and `ceiling`. List functions take a field or `.`. Use `sum`, `min`, `max`, `mean`, `stddev` (population) or `count` (all items).
+- Missing inputs, nonnumeric operands, division by zero and nonfinite results yield `None`. Use `.default()` or `.required()` as usual. For empty lists only `sum` and `count` return zero.
+- The full expression is limited to 4096 bytes and 128 tokens. Invalid syntax and unknown functions fail at compile time.
+
+### Choose an item by a numeric key
+
+`min_by(key)` and `max_by(key)` return the original item in one pass. Skip null keys and keep the first best match. With `unique=True`, a tie for the winning score returns `None`. An empty collection or all-null keys also give `None`.
+
+```python
+html = '<h1>12</h1><li data-price="8">A</li><li data-price="13">B</li>'
+target = T.root().css_one("h1").text().int()
+distance = (target - T.attr("data-price").int()) ** 2
+nearest = T.css("li").min_by(distance, unique=True).text()
+assert compile(nearest, backend="lite").extract(html) == "B"
+```
+
+`css_one(s)` means `css(s).one()` and requires exactly one match. Pure reads like the target above are cached per document. The candidate price is evaluated for each item. On `stream`, apply `min_by` or `max_by` to records already extracted with `map`.
+
+`.len()` counts Unicode characters, list items or object keys. Missing values stay `None` through `.len()`, `+`, `-`, `*`, `/`, `**`, unary minus and `.abs()`. Numeric keys and arithmetic use finite `f64` values. Convert text first. Invalid types and nonfinite arithmetic results raise an extraction error with the field path.
+
+## Custom Rust algorithms
+
+`rust:call('name')` passes the current value to a Rust function. The built-in `weighted_stats_v1` takes a list of records with numeric `value` and nonnegative `weight`. It returns the weighted mean, population standard deviation and total weight as `mean`, `stddev` and `weight`. An invalid record or zero total weight yields `None`.
+
+```python
+from oxide_parse import Plan, T, compile
+
+stats = T["rows"].xpath("rust:call('weighted_stats_v1')")
+plan = compile({"average": stats["mean"]}, backend="json")
+saved = plan.dumps("json")
+restored = Plan.loads(saved, "json", backend="json")
+data = {"rows": [{"value": 1, "weight": 1}, {"value": 3, "weight": 3}]}
+assert restored.extract(data) == {"average": 2.5}
+```
+
+To add your own algorithm, create a dedicated directory of trusted Rust files. Each top-level `.rs` file defines one `pub(super) fn run(input: &crate::Value) -> crate::Value`. Use a file stem of 1–96 ASCII letters, digits or underscores. The stem is the exact, case-sensitive name in the plan. Keep the built-in name reserved. For multiple inputs, extract a record or list first.
+
+See `examples/rust_algorithms/lis_length_v1.rs` for an O(n log n) algorithm that computes the longest strictly increasing subsequence length. From the project root with the virtual environment active, select the directory and rebuild the extension.
+
+```powershell
+$env:OXIDE_PARSE_ALGORITHMS_DIR = (Resolve-Path .\examples\rust_algorithms).Path
+.\.venv\Scripts\maturin.exe develop --release --features full
+```
+
+Use `T["samples"].xpath("rust:call('lis_length_v1')")` with integer samples such as `[3, 1, 2, 2, 5, 4]` to get `3`. Rebuild after changing source files. Cargo reads the absolute path at build time. The same directory must be selected for future builds that need these algorithms.
+
+Only compile trusted code. Functions run natively inside the process, potentially on parallel workers. Keep them deterministic and free of I/O and panics. Return `Value::Null` for invalid data. A null input skips the call. Plans store only the name in an ordinary XPath step. Loading requires a build with that algorithm and fails at compilation if it is unavailable. Give incompatible changes a new name such as `lis_length_v2` and keep the previous file to support older plans.
+
 ## Nulls & Fallbacks
 
 | Task | Expression |

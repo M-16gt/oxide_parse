@@ -29,10 +29,12 @@ new: {'title': 'ThinkPad X1', 'price': 1299.0}
 
 1. Whenever the CSS selector matches, normal extraction runs with zero overhead.
 2. On the first successful match under `adaptive="key"`, the engine saves a fingerprint of the matched element: tag name, attributes, normalized text, ancestor tag path, parent, sibling tags, children, and up to three extracted value `samples`.
-3. If a later page produces no matches for that selector, candidates (prioritizing the same tag) are scored against the saved fingerprint.
+3. If the selector stops matching, the engine scores candidates throughout the current scope. In `missing` mode, when the original tag still exists, a different tag can compete if it has the same nonempty text or shares a nonempty attribute and value with the reference. In `strict` mode a close rival with different text can prevent a repair even at the end of a long page.
 4. When similarity is `>= threshold` (default `0.5`), the best match is returned and stored under `key#healed`. The baseline fingerprint is never overwritten, so subsequent runs compare against both.
 
 `adaptive` requires a DOM engine (`scraper` or `lite`), so `backend="auto"` moves off `stream`.
+
+For pages that can temporarily show a CAPTCHA or a loading screen, call `plan.extract_or_repair(html, protect_fingerprints=True)`. Detection uses the supplied HTML snapshot, including encoded bytes. A detected challenge returns `data=None` and a diagnostic in `errors`, leaving the stored fingerprint intact. Pass the next content snapshot to the same plan. A challenge in `validation_samples` also blocks a proposed repair. Detection is heuristic, so check the extracted fields with a data contract when a wrong match would be costly.
 
 For repeating card lists, put `adaptive` on the list selector right before `.map(...)`:
 

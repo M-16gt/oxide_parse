@@ -1,5 +1,13 @@
 # Changelog
 
+## 9.1.7.3
+
+- Select the original item with the lowest or highest numeric key using `min_by` and `max_by`. Use `unique=True` to reject tied results.
+- Add inline arithmetic, `abs()`, null-preserving `len()` and `css_one()`. Reuse independent root reads within a document. Arithmetic returns integer zero while XPath preserves signed zero.
+- Evaluate numeric formulas and registered Rust algorithms on extracted records. Custom algorithms require an explicit build-time configuration.
+- Keep challenge pages out of adaptive learning and repair validation. Improve handling of layout changes.
+- Update the bilingual IR reference, Python schema loader, decompiler and LLM prompts.
+
 ## 9.1.7.2
 
 - Read a static CSS property with T.style(name) or return a dictionary of declarations with T.style().

@@ -20,8 +20,9 @@ _STR_ARG = {"css", "xpath", "attr", "has_attr", "meta", "key", "at", "split", "j
 # Operations without arguments (whitelisted because output is executable Python source)
 _UNIT_OPS = {
     "text", "own_texts", "doctype", "main_content", "html", "inner_html", "parent", "children", "root", "index", "first", "last", "one", "count", "exists",
-    "required", "non_empty", "strip", "lower", "upper", "int", "float", "bool", "parse_json", "not",
+    "len", "abs", "required", "non_empty", "strip", "lower", "upper", "int", "float", "bool", "parse_json", "not",
 }
+_BINARY = {"add": "+", "sub": "-", "mul": "*", "div": "/", "pow": "**", "rsub": "-", "rdiv": "/", "rpow": "**"}
 _EXPR_ARG = {"map", "flat_map", "filter", "default", "eq", "ne", "contains", "starts_with", "ends_with", "and", "or"}
 
 
@@ -125,10 +126,36 @@ def _render(e: dict, lvl: int, shared: _Prefixes | None) -> str:
         body = ",\n".join(f"{pad}{render(v, lvl + 1)}" for v in val)
         return "[\n" + body + ",\n" + end + "]"
     if kind == "pipe":
-        steps = [_op(o, lvl, render) for o in val]
-        if shared is None:
-            return "T" + "".join(steps)
-        return shared.pipe(steps, lvl)
+        steps: list[str] = []
+        base = ""
+
+        def chain() -> str:
+            if base or shared is None:
+                return (base or "T") + "".join(steps)
+            return shared.pipe(steps, lvl)
+
+        i = 0
+        while i < len(val):
+            op = val[i]
+            i += 1
+            if op == "neg":
+                base = f"(-{chain()})"
+                steps.clear()
+            elif isinstance(op, dict) and len(op) == 1 and next(iter(op)) in _BINARY:
+                ((name, operand),) = op.items()
+                left, right = chain(), render(operand, lvl)
+                if name.startswith("r"):
+                    left, right = right, left
+                    if name == "rpow" and left.startswith("-"):
+                        left = f"({left})"
+                base = f"({left} {_BINARY[name]} {right})"
+                steps.clear()
+            elif isinstance(op, dict) and set(op) == {"css"} and i < len(val) and val[i] == "one":
+                steps.append(f".css_one({op['css']!r})")
+                i += 1
+            else:
+                steps.append(_op(op, lvl, render))
+        return chain()
     raise ValueError(f"unknown IR node {kind!r}")
 
 
@@ -166,6 +193,9 @@ def _op(o: Any, lvl: int, render: Callable[[dict, int], str]) -> str:
         return f".{m}({arg!r})"
     if name in _EXPR_ARG:
         return f".{m}({render(arg, lvl)})"
+    if name in ("min_by", "max_by"):
+        unique = ", unique=True" if arg.get("unique") else ""
+        return f".{name}({render(arg['key'], lvl)}{unique})"
     if name == "unique":
         parts = []
         if arg.get("by") is not None:
