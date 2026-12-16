@@ -263,21 +263,21 @@ def validate_fetch_url(
     raw = url.strip()
     try:
         parts = urlsplit(raw)
-        port = parts.port
-    except ValueError as exc:
-        raise OxideParseError(f"blocked fetch URL {raw!r}: malformed URL ({exc})") from exc
-    _ = port
+        _ = parts.port  # Validate an explicit port before forwarding the URL.
+    except ValueError:
+        # Parser errors can include raw URL components.
+        raise OxideParseError("blocked fetch URL: malformed URL") from None
     allowed_set = {s.strip().lower() for s in allowed_schemes if isinstance(s, str) and s.strip()}
     scheme = parts.scheme.lower()
     if scheme not in allowed_set:
-        raise OxideParseError(f"blocked fetch URL {raw!r}: scheme {scheme or '<none>'!r} is not in {sorted(allowed_set)}")
+        raise OxideParseError(f"blocked fetch URL: scheme is not in {sorted(allowed_set)}")
     if parts.username is not None or parts.password is not None:
-        raise OxideParseError(f"blocked fetch URL {raw!r}: URLs containing userinfo credentials are rejected")
+        raise OxideParseError("blocked fetch URL: URLs containing userinfo credentials are rejected")
     if not parts.hostname:
-        raise OxideParseError(f"blocked fetch URL {raw!r}: missing hostname")
+        raise OxideParseError("blocked fetch URL: missing hostname")
     host = _ascii_host(parts.hostname)
     if host is None:
-        raise OxideParseError(f"blocked fetch URL {raw!r}: host is not a valid IDNA name")
+        raise OxideParseError("blocked fetch URL: host is not a valid IDNA name")
     if allowed_hosts is not None:
         host_set = {
             ah
@@ -287,9 +287,9 @@ def validate_fetch_url(
             if ah is not None
         }
         if host.rstrip(".") not in host_set:
-            raise OxideParseError(f"blocked fetch URL {raw!r}: host {host!r} is not in allowed_hosts")
+            raise OxideParseError("blocked fetch URL: host is not in allowed_hosts")
     if not allow_private and _is_non_public_host(host, resolve_dns=resolve_dns):
-        raise OxideParseError(f"blocked fetch URL {raw!r}: private, loopback, or non-public host {host!r}")
+        raise OxideParseError("blocked fetch URL: private, loopback, or non-public host")
     return raw
 
 

@@ -1,6 +1,6 @@
 # oxide_parse
 
-[![PyPI](https://img.shields.io/badge/PyPI-0.9.1.9-blue)](https://pypi.org/project/oxide-parse/0.9.1.9/)
+[![PyPI](https://img.shields.io/badge/PyPI-0.9.1.10-blue)](https://pypi.org/project/oxide-parse/0.9.1.10/)
 [![Docs](https://img.shields.io/badge/docs-GitHub%20Pages-teal)](https://m-16gt.github.io/oxide_parse/)
 [![CI](https://github.com/M-16gt/oxide_parse/actions/workflows/ci.yml/badge.svg)](https://github.com/M-16gt/oxide_parse/actions/workflows/ci.yml)
 [![MIT license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
@@ -19,7 +19,7 @@ Three things that set it apart:
 Upgrading from an incorrectly numbered 9.x release? Use the exact version below and replace any 9.x constraints in your dependency files.
 
 ```bash
-python -m pip install "oxide-parse==0.9.1.9"
+python -m pip install "oxide-parse==0.9.1.10"
 ```
 
 From source (Rust 1.82+ and Python 3.9+):

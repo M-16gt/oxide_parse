@@ -140,6 +140,9 @@ def _cmd_run(a: argparse.Namespace) -> int:
     from .extensions import load_plugin
     from .formats import FORMATS
 
+    if a.schema == "-" and a.html == "-":
+        raise CliError("schema and HTML cannot both be read from stdin; use a file for one of them")
+
     for name in dict.fromkeys(a.plugin):
         load_plugin(name)
     plan = _plan(
@@ -324,7 +327,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("schema", metavar="SCHEMA_OR_DIRECTORY")
 
     s = add("run", "run a schema (.json / .yaml / .toml IR, or a .py file defining `schema`) on an HTML file", _cmd_run)
-    s.add_argument("schema")
+    s.add_argument("schema", help="schema file (- for JSON IR on stdin)")
     s.add_argument("html", help="HTML file (- for stdin)")
     s.add_argument("--backend", default="auto", help="auto, html, lite, scraper, stream, xml (default auto)")
     s.add_argument("--engine-strict", action="store_true", help="fail instead of falling back from stream to DOM on backend=auto")

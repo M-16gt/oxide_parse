@@ -7,10 +7,10 @@
 При переходе с ошибочно пронумерованных выпусков 9.x укажите точную версию, как показано ниже, и замените ограничения 9.x в файлах зависимостей.
 
 ```bash
-python -m pip install "oxide-parse==0.9.1.9"
+python -m pip install "oxide-parse==0.9.1.10"
 ```
 
-Для поддержки YAML-схем (`Plan.from_yaml`, `--format yaml` в CLI): `pip install "oxide-parse[yaml]==0.9.1.9"`.
+Для поддержки YAML-схем (`Plan.from_yaml`, `--format yaml` в CLI): `pip install "oxide-parse[yaml]==0.9.1.10"`.
 
 Из исходников (требуются Rust 1.82+ и Python 3.9+):
 

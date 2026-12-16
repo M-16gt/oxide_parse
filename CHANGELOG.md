@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.1.10
+
+- Redact credentials, query strings and other URL details from fetch validation errors.
+- Bound PDF reads even when file metadata is stale. File-like inputs must support read(size). Short reads are handled until EOF or the size limit.
+- Require serde_json 1.0.157 or later for the Rust core and Python bindings.
+- Count sibling types per parent for :nth-of-type and :first-of-type in stream, avoiding a scan over earlier siblings.
+- Reuse GitHub release metadata when locking multiple plugin wheels. Refresh plugin discovery after replacing a cache directory with the same modification time.
+- Reject ambiguous CLI input when both the schema and HTML would use stdin.
+
 ## 0.9.1.9
 
 Install this release with `python -m pip install "oxide-parse==0.9.1.9"`. The version series returns to 0.9 after the incorrectly numbered 9.x releases. If you have 9.x installed, use the exact pin and update any 9.x requirements in your project.

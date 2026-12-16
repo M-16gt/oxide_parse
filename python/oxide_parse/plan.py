@@ -649,7 +649,7 @@ def extract_pdf_text(
     65,536 CMap entries).
 
     Args:
-        source: Raw PDF `bytes`/`bytearray`, filesystem path (`str`/`PathLike`), or readable binary `.read()` stream.
+        source: Raw PDF `bytes`/`bytearray`, filesystem path (`str`/`PathLike`), or binary stream supporting `.read(size)`.
         ocr: Optional OCR fallback callback invoked with the raw PDF bytes when embedded text is empty.
         allow_paths: When `False`, reject `str`/`PathLike` filesystem path inputs (pass raw `bytes` or streams when
             handling untrusted inputs to avoid path probing).
@@ -669,23 +669,53 @@ def extract_pdf_text(
         'Hello PDF'
     """
     if isinstance(source, (bytes, bytearray)):
+        if len(source) > _PDF_MAX_INPUT_BYTES:
+            raise _pdf_limit_error("input size", _PDF_MAX_INPUT_BYTES)
         raw = bytes(source)
     elif isinstance(source, (str, os.PathLike)):
         if isinstance(source, str) and source.startswith("%PDF-"):
+            if len(source) > _PDF_MAX_INPUT_BYTES:
+                raise _pdf_limit_error("input size", _PDF_MAX_INPUT_BYTES)
             raw = source.encode("latin-1", errors="replace")
         elif not allow_paths:
             raise ValueError("extract_pdf_text(): filesystem paths are disabled when allow_paths=False")
         else:
             path = pathlib.Path(source)
-            if path.stat().st_size > _PDF_MAX_INPUT_BYTES:
-                raise _pdf_limit_error("input size", _PDF_MAX_INPUT_BYTES)
-            raw = path.read_bytes()
+            limit = _PDF_MAX_INPUT_BYTES
+            size_hint = max(0, path.stat().st_size)
+            if size_hint > limit:
+                raise _pdf_limit_error("input size", limit)
+            with path.open("rb") as pdf_file:
+                # Size the ordinary read to the file, not to the much larger cap.
+                raw = pdf_file.read(size_hint + 1)
+                if len(raw) > size_hint:
+                    # If metadata was stale, read the rest without exceeding the budget.
+                    remaining = limit + 1 - len(raw)
+                    chunks = [raw]
+                    while remaining:
+                        chunk = pdf_file.read(min(remaining, 1024 * 1024))
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                        remaining -= len(chunk)
+                    if remaining == 0:
+                        raise _pdf_limit_error("input size", limit)
+                    raw = b"".join(chunks)
     elif hasattr(source, "read"):
-        try:
-            data = source.read(_PDF_MAX_INPUT_BYTES + 1)
-        except TypeError:
-            data = source.read()
-        raw = bytes(data) if isinstance(data, (bytes, bytearray)) else str(data).encode("latin-1", errors="replace")
+        # Never retry with unbounded read(), even on a TypeError from the reader.
+        # A short read is not necessarily EOF (e.g. a buffered network stream).
+        buffer = io.BytesIO()
+        while True:
+            count = min(1024 * 1024, _PDF_MAX_INPUT_BYTES + 1 - buffer.tell())
+            chunk = source.read(count)
+            if not isinstance(chunk, (bytes, bytearray, str)):
+                raise TypeError("extract_pdf_text() requires a stream with read(size) returning bytes or text")
+            if not chunk:
+                break
+            if len(chunk) > count or buffer.tell() + len(chunk) > _PDF_MAX_INPUT_BYTES:
+                raise _pdf_limit_error("input size", _PDF_MAX_INPUT_BYTES)
+            buffer.write(chunk.encode("latin-1", errors="replace") if isinstance(chunk, str) else chunk)
+        raw = buffer.getvalue()
     else:
         raise TypeError(f"extract_pdf_text() expects bytes, path, or binary stream, got {type(source).__name__}")
 

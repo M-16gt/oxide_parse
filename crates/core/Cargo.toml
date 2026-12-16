@@ -1,6 +1,6 @@
 [package]
 name = "oxide_parse-core"
-version = "0.9.1+9"
+version = "0.9.1+10"
 edition = "2021"
 description = "Declarative extraction engine: IR -> compiled plan -> fast execution over pluggable engines"
 license = "MIT"
@@ -10,7 +10,7 @@ name = "oxide_parse_core"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 indexmap = { version = "2", features = ["serde"] }
 regex = "1"
 thiserror = "1"

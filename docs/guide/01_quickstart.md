@@ -7,10 +7,10 @@ Everything you need to write your first schema and understand how the library fi
 Upgrading from an incorrectly numbered 9.x release? Use the exact version below and replace any 9.x constraints in your dependency files.
 
 ```bash
-python -m pip install "oxide-parse==0.9.1.9"
+python -m pip install "oxide-parse==0.9.1.10"
 ```
 
-For YAML schema support (`Plan.from_yaml`, `--format yaml` in the CLI): `pip install "oxide-parse[yaml]==0.9.1.9"`.
+For YAML schema support (`Plan.from_yaml`, `--format yaml` in the CLI): `pip install "oxide-parse[yaml]==0.9.1.10"`.
 
 From source (requires Rust 1.82+ and Python 3.9+):
 

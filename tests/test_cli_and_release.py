@@ -159,6 +159,13 @@ def test_cli_python_schema_file():
     assert code == 1 and "must define a variable `schema`" in err
 
 
+def test_cli_run_rejects_stdin_for_both_inputs():
+    code, out, err = run_cli("run", "-", "-", stdin=json.dumps(IR))
+    assert code == 1
+    assert out == ""
+    assert "schema and HTML cannot both be read from stdin" in err
+
+
 def test_cli_commands_that_need_the_native_module():
     pytest.importorskip("oxide_parse._core")
     html_file = tmp("page.html", HTML)
@@ -166,6 +173,9 @@ def test_cli_commands_that_need_the_native_module():
     code, out, err = run_cli("run", ir_file, html_file, "--backend", "lite", "--explain")
     assert code == 0 and json.loads(out) == {"title": "Hi"}
     assert "engine: lite" in err
+    for schema_path, html_path, stdin in ((ir_file, "-", HTML), ("-", html_file, json.dumps(IR))):
+        code, out, _ = run_cli("run", schema_path, html_path, "--backend", "lite", stdin=stdin)
+        assert code == 0 and json.loads(out) == {"title": "Hi"}
     code, out, _ = run_cli("markdown", html_file, "--selector", "body")
     assert code == 0 and out.startswith("# Hi")
     code, out, _ = run_cli("distill", html_file, "--max-chars", "500")

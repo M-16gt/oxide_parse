@@ -22,6 +22,8 @@ use crate::plan::{CExpr, COp, Plan};
 use crate::value::Value;
 use indexmap::IndexMap;
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 
 // ---------------------------------------------------------------------------------------------
 // the streamable subset: analysis
@@ -164,7 +166,7 @@ struct Program {
     has_meta: bool,
     /// some field calls `url()` without an explicit base: `<base href>` matters, so the head must be read first
     needs_base: bool,
-    /// some selector uses `:first-of-type` or `:nth-of-type`: maintain `sib_tags`
+    /// some selector uses `:first-of-type` or `:nth-of-type`: track sibling type counts
     needs_type_index: bool,
     /// some selector uses `:disabled` / `:enabled`: track `<legend>` siblings
     needs_legend: bool,
@@ -799,7 +801,7 @@ impl StreamPlan {
             stack: Vec::with_capacity(if self.prog.stoppable { 8 } else { 24 }),
             root_children: 0,
             root_legends: 0,
-            sib_tags: Vec::new(),
+            sibling_counts: Vec::new(),
             matcher: Matcher::new(self.base.sels.len()),
             state: self
                 .prog
@@ -1054,6 +1056,68 @@ impl<'a> Collector<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SiblingType<'a> {
+    tag: TagId,
+    name: &'a str,
+}
+
+impl PartialEq for SiblingType<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.tag == other.tag
+            && (self.tag != TagId::UNKNOWN || self.name.eq_ignore_ascii_case(other.name))
+    }
+}
+
+impl Eq for SiblingType<'_> {}
+
+impl Hash for SiblingType<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.tag.hash(state);
+        if self.tag == TagId::UNKNOWN {
+            self.name.len().hash(state);
+            for b in self.name.bytes() {
+                state.write_u8(b.to_ascii_lowercase());
+            }
+        }
+    }
+}
+
+/// Count sibling types under one parent without retaining its entire child history.
+#[derive(Default)]
+struct SiblingCounts<'a> {
+    // Uniform sibling lists (e.g. li or tr) need no hash table.
+    first: Option<(SiblingType<'a>, usize)>,
+    rest: Option<HashMap<SiblingType<'a>, usize>>,
+}
+
+impl<'a> SiblingCounts<'a> {
+    fn next(&mut self, tag: TagId, name: &'a str) -> usize {
+        let key = SiblingType { tag, name };
+        let first = self.first.get_or_insert((key, 0));
+        let count = if first.0 == key {
+            &mut first.1
+        } else {
+            self.rest.get_or_insert_with(HashMap::new).entry(key).or_default()
+        };
+        *count += 1;
+        *count
+    }
+
+    fn reset(&mut self) {
+        self.first = None;
+        if let Some(rest) = &mut self.rest {
+            // Reuse small tables at this depth, but never carry a wide
+            // custom-tag table into subsequent parents.
+            if rest.capacity() <= 64 {
+                rest.clear();
+            } else {
+                self.rest = None;
+            }
+        }
+    }
+}
+
 struct Frame<'a> {
     name: &'a str,
     attrs: &'a str,
@@ -1063,14 +1127,13 @@ struct Frame<'a> {
     children: usize,
     legends: u32,
     first_legend: bool,
-    sib_idx: usize,
+    type_index: usize,
 }
 
 /// An open element seen through the CSS matcher (ancestors only: a stream cannot look back at siblings).
 #[derive(Clone, Copy)]
 struct SView<'s, 'a> {
     stack: &'s [Frame<'a>],
-    sib_tags: &'s [(usize, TagId, &'a str)],
     i: usize,
     /// stack depth of the `:scope` element: the open record while its fields are matched, `1` (the top-level
     /// element, i.e. the document's root) everywhere else; this is what `Elem::scope` is in the `lite` engine
@@ -1094,7 +1157,7 @@ impl<'s, 'a> ElemView for SView<'s, 'a> {
     }
     fn parent(&self) -> Option<Self> {
         if self.i > 0 {
-            Some(SView { stack: self.stack, sib_tags: self.sib_tags, i: self.i - 1, scope_depth: self.scope_depth })
+            Some(SView { stack: self.stack, i: self.i - 1, scope_depth: self.scope_depth })
         } else {
             None
         }
@@ -1109,21 +1172,7 @@ impl<'s, 'a> ElemView for SView<'s, 'a> {
         self.stack[self.i].index
     }
     fn type_index(&self) -> usize {
-        let me_tag = self.stack[self.i].tag;
-        let me = self.stack[self.i].name;
-        let mut idx = self.stack[self.i].sib_idx;
-        let mut count = 1usize;
-        while idx > 0 {
-            idx -= 1;
-            let (d, tag, name) = self.sib_tags[idx];
-            if d < self.i {
-                break;
-            }
-            if d == self.i && tag == me_tag && (me_tag != TagId::UNKNOWN || name.eq_ignore_ascii_case(me)) {
-                count += 1;
-            }
-        }
-        count
+        self.stack[self.i].type_index
     }
     fn is_first_legend_of_parent(&self) -> bool {
         self.stack[self.i].first_legend
@@ -1368,7 +1417,6 @@ impl Matcher {
         sels: &[Selector],
         si: usize,
         stack: &[Frame<'f>],
-        sib_tags: &[(usize, TagId, &'f str)],
         tag: TagId,
         anc_mask: u64,
         name: &str,
@@ -1398,7 +1446,7 @@ impl Matcher {
             match lazy.class {
                 Some(cls) if !cls.contains('&') => crate::markup::css::class_has_token(cls, want_cls),
                 Some(_) => {
-                    let view = SView { stack, sib_tags, i: stack.len() - 1, scope_depth: scope };
+                    let view = SView { stack, i: stack.len() - 1, scope_depth: scope };
                     sel.matches_with_raw_id_class(&view, name, lazy.id, lazy.class)
                 }
                 None => false,
@@ -1406,7 +1454,7 @@ impl Matcher {
         } else {
             let (want_id, want_class) = sel.hint_needs();
             lazy.ensure(want_id, want_class);
-            let view = SView { stack, sib_tags, i: stack.len() - 1, scope_depth: scope };
+            let view = SView { stack, i: stack.len() - 1, scope_depth: scope };
             if sel.pure_anc_tag().is_some() {
                 sel.matches_compound0_with_raw_id_class(&view, name, lazy.id, lazy.class)
             } else {
@@ -1429,7 +1477,8 @@ struct Run<'p, 'a> {
     stack: Vec<Frame<'a>>,
     root_children: usize,
     root_legends: u32,
-    sib_tags: Vec<(usize, TagId, &'a str)>,
+    /// Child counts by parent depth (0 is the synthetic document parent).
+    sibling_counts: Vec<SiblingCounts<'a>>,
     matcher: Matcher,
     state: Vec<TopState>,
     collectors: Vec<Collector<'a>>,
@@ -1511,14 +1560,18 @@ impl<'p, 'a> Run<'p, 'a> {
                 (0u64, self.root_children, fl)
             }
         };
-        let sib_idx = if prog.needs_type_index {
-            let i = self.sib_tags.len();
-            self.sib_tags.push((self.stack.len(), tag, name));
-            i
+        let type_index = if prog.needs_type_index {
+            let depth = self.stack.len();
+            if depth == self.sibling_counts.len() {
+                self.sibling_counts.push(SiblingCounts::default());
+            }
+            self.sibling_counts[depth].next(tag, name)
         } else {
-            0
+            1
         };
-        self.stack.push(Frame { name, attrs, tag, anc_mask, index, children: 0, legends: 0, first_legend, sib_idx });
+        self.stack.push(Frame {
+            name, attrs, tag, anc_mask, index, children: 0, legends: 0, first_legend, type_index,
+        });
         if self.collectors.is_empty() || !prog.has_collector_open_hooks {
             if self.open_records == 0 {
                 if !prog.top_any_tag && (prog.top_tag_mask & tag.bloom_bit()) == 0 {
@@ -1571,7 +1624,7 @@ impl<'p, 'a> Run<'p, 'a> {
             if let Some(si) = w {
                 if !skipping
                     && cdepth < depth
-                    && self.matcher.check(sels, si, &self.stack, &self.sib_tags, tag, anc_mask, name, &mut lazy, cdepth)
+                    && self.matcher.check(sels, si, &self.stack, tag, anc_mask, name, &mut lazy, cdepth)
                 {
                     self.collectors[ci].skip = Some(depth);
                 }
@@ -1598,7 +1651,7 @@ impl<'p, 'a> Run<'p, 'a> {
                                 _ => false,
                             };
                             if need
-                                && self.matcher.check(sels, si, &self.stack, &self.sib_tags, tag, anc_mask, name, &mut lazy, 1)
+                                && self.matcher.check(sels, si, &self.stack, tag, anc_mask, name, &mut lazy, 1)
                             {
                                 let (was_done, now_done, start_col) = match &mut self.state[ti] {
                                     TopState::Field(st) => {
@@ -1636,7 +1689,7 @@ impl<'p, 'a> Run<'p, 'a> {
                                     let f = &fields[fi];
                                     if let FieldKind::Cap(cap) = &f.kind {
                                         if needs_match(cap, &ls.vals[base + fi])
-                                            && self.matcher.check(sels, si, &self.stack, &self.sib_tags, tag, anc_mask, name, &mut lazy, *rd)
+                                            && self.matcher.check(sels, si, &self.stack, tag, anc_mask, name, &mut lazy, *rd)
                                         {
                                             let st = &mut ls.vals[base + fi];
                                             let was_done = st.done;
@@ -1659,7 +1712,7 @@ impl<'p, 'a> Run<'p, 'a> {
                             }
                         }
                         // 2) this element starts a new record
-                        if self.matcher.check(sels, *item, &self.stack, &self.sib_tags, tag, anc_mask, name, &mut lazy, 1) {
+                        if self.matcher.check(sels, *item, &self.stack, tag, anc_mask, name, &mut lazy, 1) {
                             let ri = ls.len;
                             ls.len += 1;
                             if stride > 0 {
@@ -1801,7 +1854,10 @@ impl<'p, 'a> Run<'p, 'a> {
 
     #[inline]
     fn on_close(&mut self) {
-        if self.collectors.is_empty() && self.open_records == 0 && self.sib_tags.is_empty() {
+        if let Some(counts) = self.sibling_counts.get_mut(self.stack.len()) {
+            counts.reset();
+        }
+        if self.collectors.is_empty() && self.open_records == 0 {
             self.stack.pop();
             return;
         }
@@ -1885,13 +1941,6 @@ impl<'p, 'a> Run<'p, 'a> {
                         }
                     }
                 }
-            }
-        }
-        while let Some(&(d, _, _)) = self.sib_tags.last() {
-            if d >= depth {
-                self.sib_tags.pop();
-            } else {
-                break;
             }
         }
         self.stack.pop();
@@ -2082,5 +2131,40 @@ impl Engine for StreamPlan {
     }
     fn backend(&self) -> &'static str {
         "stream"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{compile, Expr, Value};
+    use serde_json::json;
+
+    #[test]
+    fn sibling_type_indices_are_scoped_to_parent() {
+        let html = concat!(
+            "<main><section><span>one</span><x-item>a</x-item>",
+            "<x-other></x-other><X-ITEM>b</X-ITEM><SPAN>two</SPAN></section>",
+            "<section><span>three</span><x-item>c</x-item>",
+            "<x-other></x-other><x-item>d</x-item><span>four</span></section></main>",
+        );
+        let ir = Expr::from_json(
+            r#"{"object":{
+                "span":{"pipe":[{"css":"span:nth-of-type(2)"},{"map":{"pipe":["text"]}}]},
+                "item":{"pipe":[{"css":"x-item:nth-of-type(2)"},{"map":{"pipe":["text"]}}]},
+                "other":{"pipe":[{"css":"x-other:first-of-type"},"count"]},
+                "ancestor":{"pipe":[{"css":"section:nth-of-type(2) > span"},{"map":{"pipe":["text"]}}]}
+            }}"#,
+        )
+        .unwrap();
+        let expected = json!({
+            "span": ["two", "four"],
+            "item": ["b", "d"],
+            "other": 2,
+            "ancestor": ["three", "four"],
+        });
+        for backend in ["stream", "lite"] {
+            let plan = compile(&ir, backend).unwrap();
+            assert_eq!(plan.extract(html, Value::Null).unwrap().to_json(), expected, "{backend}");
+        }
     }
 }

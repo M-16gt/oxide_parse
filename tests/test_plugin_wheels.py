@@ -31,7 +31,7 @@ def trusted(tmp_path, monkeypatch):
     monkeypatch.setattr(wheels, "sys_tags", lambda: iter([Tag("cp39", "abi3", "win_amd64")]))
     monkeypatch.setattr(wheels, "_assets", lambda *_: [{"name": WHEEL, "digest": HASH},
                                                        {"name": LINUX, "digest": HASH}])
-    monkeypatch.setattr(wheels, "download", lambda *_: pytest.fail("unexpected wheel request"))
+    monkeypatch.setattr(wheels, "download", lambda *_, **_kwargs: pytest.fail("unexpected wheel request"))
 
     def source(url, path):
         with zipfile.ZipFile(path, "w") as out:
@@ -87,7 +87,7 @@ def test_wheels_cannot_bypass_full_commit_trust():
 
 def test_missing_digest_and_redirect_policy(monkeypatch):
     monkeypatch.setattr(wheels, "_assets", lambda *_: [{"name": WHEEL}])
-    monkeypatch.setattr(wheels, "download", lambda *_: HASH)
+    monkeypatch.setattr(wheels, "download", lambda *_, **_kwargs: HASH)
     assert wheels.release_wheels(GIT, "v1.0") == {WHEEL: HASH}
     for url in ["https://example.com/asset", "http://release-assets.githubusercontent.com/asset"]:
         with pytest.raises(ValueError, match="redirect"):
@@ -136,6 +136,43 @@ def test_verified_release_urls_and_digest(monkeypatch):
     assert wheels.release_wheels(GIT, "v1.0") == {WHEEL: "sha256:" + hashlib.sha256(payload).hexdigest()}
     assert urls == ["https://api.github.com/repos/example/oxide-colors/releases/tags/v1.0",
                     f"https://github.com/example/oxide-colors/releases/download/v1.0/{WHEEL}"]
+
+
+def test_authenticated_release_reuses_metadata_for_missing_digests(monkeypatch, tmp_path):
+    base = "https://api.github.com/repos/example/oxide-colors/releases"
+    metadata_url = f"{base}/tags/v1.0"
+    win_url = f"{base}/assets/101"
+    linux_url = f"{base}/assets/102"
+    pinned = WHEEL.replace("win_amd64", "macosx_11_0_arm64")
+    payloads = {win_url: b"windows wheel", linux_url: b"linux wheel"}
+    assets = [{"id": 101, "name": WHEEL}, {"id": 102, "name": LINUX}, {"id": 103, "name": pinned, "digest": HASH}]
+    urls = []
+
+    def fetch(request, timeout):
+        url = request.full_url
+        urls.append(url)
+        assert request.get_header("Authorization") == "Bearer test-token"
+        if url == metadata_url:
+            assert request.get_header("Accept") == "application/vnd.github+json"
+            return io.BytesIO(json.dumps({"assets": assets}).encode())
+        assert request.get_header("Accept") == "application/octet-stream"
+        return io.BytesIO(payloads[url])
+
+    monkeypatch.setenv("OXIDE_PARSE_GITHUB_TOKEN", "test-token")
+    monkeypatch.setattr(wheels, "_assets", _real_assets)
+    monkeypatch.setattr(wheels, "download", _real_download)
+    monkeypatch.setattr(wheels.urllib.request, "build_opener", lambda *_: SimpleNamespace(open=fetch))
+    expected = {
+        WHEEL: "sha256:" + hashlib.sha256(payloads[win_url]).hexdigest(),
+        LINUX: "sha256:" + hashlib.sha256(payloads[linux_url]).hexdigest(),
+        pinned: HASH,
+    }
+    assert wheels.release_wheels(GIT, "v1.0") == expected
+    assert urls == [metadata_url, win_url, linux_url]
+
+    urls.clear()
+    assert wheels.download(GIT, "v1.0", tmp_path / WHEEL) == expected[WHEEL]
+    assert urls == [metadata_url, win_url]
 
 
 def test_init_python_is_non_destructive(tmp_path):

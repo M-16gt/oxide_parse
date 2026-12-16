@@ -8,7 +8,7 @@ import tempfile
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import FrozenSet, Mapping, Optional
+from typing import Any, FrozenSet, Mapping, Optional
 
 from packaging.tags import Tag, sys_tags
 from packaging.utils import parse_wheel_filename
@@ -53,10 +53,17 @@ def compatible(files: Mapping[str, str]) -> Optional[str]:
     return min(choices)[1] if choices else None
 
 
-def download(git: str, rev: str, dest: Path) -> str:
+def download(
+    git: str,
+    rev: str,
+    dest: Path,
+    *,
+    _release_assets: Optional[list[dict[str, Any]]] = None,
+) -> str:
     _tags(dest.name)
     if os.environ.get("OXIDE_PARSE_GITHUB_TOKEN"):
-        ids = [asset.get("id") for asset in _assets(git, rev) if asset.get("name") == dest.name]
+        assets = _assets(git, rev) if _release_assets is None else _release_assets
+        ids = [asset.get("id") for asset in assets if asset.get("name") == dest.name]
         if len(ids) != 1 or type(ids[0]) is not int or ids[0] <= 0:
             raise ValueError(f"expected a unique GitHub asset for {dest.name}")
         url = f"https://api.github.com/repos/{_repo(git)}/releases/assets/{ids[0]}"
@@ -65,7 +72,7 @@ def download(git: str, rev: str, dest: Path) -> str:
     return fetch_file(url, dest, _Redirect())
 
 
-def _assets(git: str, rev: str) -> list:
+def _assets(git: str, rev: str) -> list[dict[str, Any]]:
     url = f"https://api.github.com/repos/{_repo(git)}/releases/tags/{rev}"
     try:
         with urllib.request.build_opener(_Redirect).open(github_request(url), timeout=30) as response:
@@ -83,7 +90,8 @@ def release_wheels(git: str, rev: str) -> Optional[dict[str, str]]:
     if re.fullmatch("[A-Fa-f0-9]{40}", rev):
         return None
     files: dict[str, str] = {}
-    for asset in _assets(git, rev):
+    assets = _assets(git, rev)
+    for asset in assets:
         name = asset["name"]
         if not name.endswith(".whl") or "-abi3-" not in name or re.search(_RAW_LINUX, name):
             continue
@@ -93,6 +101,6 @@ def release_wheels(git: str, rev: str) -> Optional[dict[str, str]]:
         digest = asset.get("digest")
         if digest is None:
             with tempfile.TemporaryDirectory() as tmp:
-                digest = download(git, rev, Path(tmp) / name)
+                digest = download(git, rev, Path(tmp) / name, _release_assets=assets)
         files[name] = digest
     return checked_wheels(files) if files else None

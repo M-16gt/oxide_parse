@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import pathlib
 import time
+import traceback
 import zlib
 
 import pytest
@@ -86,14 +87,66 @@ def test_pdf_cmap_wide_codes_and_many_tokens_are_bounded() -> None:
 def test_pdf_input_limits_on_bytes_path_and_stream(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(plan_mod, "_PDF_MAX_INPUT_BYTES", 1024)
     oversized = b"%PDF-1.4\n" + b"A" * 2048
-    with pytest.raises(ValueError, match="safety limit"):
-        extract_pdf_text(oversized)
+    for source in (oversized, bytearray(oversized), oversized.decode("latin-1")):
+        with pytest.raises(ValueError, match="safety limit"):
+            extract_pdf_text(source)
     pdf_file = tmp_path / "big.pdf"
     pdf_file.write_bytes(oversized)
     with pytest.raises(ValueError, match="safety limit"):
         extract_pdf_text(pdf_file)
     with pytest.raises(ValueError, match="safety limit"):
         extract_pdf_text(io.BytesIO(oversized))
+
+
+def test_pdf_stream_never_retries_unbounded_reads(monkeypatch: pytest.MonkeyPatch) -> None:
+    class BrokenReader:
+        def read(self, size: int = -1) -> bytes:
+            assert size > 0
+            raise TypeError("reader failed")
+
+    with pytest.raises(TypeError, match="reader failed"):
+        extract_pdf_text(BrokenReader())
+
+    class ShortReader(io.BytesIO):
+        def read(self, size: int = -1) -> bytes:
+            assert size > 0
+            return super().read(min(7, size))
+
+    pdf = _pdf(b"BT (Short reads) Tj ET")
+    monkeypatch.setattr(plan_mod, "_PDF_MAX_INPUT_BYTES", len(pdf))
+    assert extract_pdf_text(ShortReader(pdf)) == "Short reads"
+    with pytest.raises(ValueError, match="safety limit"):
+        extract_pdf_text(ShortReader(pdf + b"x"))
+
+
+@pytest.mark.parametrize("size_hint", [None, 0, 8])
+def test_pdf_path_uses_bounded_read(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, size_hint: int | None
+) -> None:
+    payload = _pdf(b"BT (Document) Tj ET")
+    observed_size = len(payload) if size_hint is None else size_hint
+    path = tmp_path / "document.pdf"
+    path.write_bytes(payload[:observed_size])
+    budget = len(payload) + 9
+    monkeypatch.setattr(plan_mod, "_PDF_MAX_INPUT_BYTES", budget - 1)
+    reads: list[tuple[int, int]] = []
+
+    class TrackingReader(io.BytesIO):
+        def read(self, size: int = -1) -> bytes:
+            data = super().read(size)
+            reads.append((size, len(data)))
+            return data
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(pathlib.Path, "open", lambda *_args, **_kwargs: TrackingReader(payload))
+        assert extract_pdf_text(path) == "Document"
+    assert reads[0][0] == observed_size + 1
+    assert (len(reads) == 1) == (size_hint is None)
+    bytes_read = 0
+    for requested, consumed in reads:
+        assert 0 < requested <= budget - bytes_read
+        bytes_read += consumed
+    assert bytes_read == len(payload)
 
 
 # -- V-6: opt-out filesystem path resolution on untrusted str/Path inputs -----------------------------------------------
@@ -132,6 +185,22 @@ def test_regular_charsets_still_work() -> None:
 
 
 # -- V-3: Unicode-dot / fullwidth host guard bypass ---------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("url", "reason", "redacted"),
+    [
+        ("https://test-name:test-secret@ok.example/", "userinfo", ("test-name", "test-secret")),
+        ("https://ok.example:invalid-port/?token=test-secret", "malformed URL", ("invalid-port", "test-secret")),
+        ("ftp://ok.example/?token=test-secret", "scheme", ("test-secret",)),
+    ],
+)
+def test_fetch_validation_errors_redact_url_data(url: str, reason: str, redacted: tuple[str, ...]) -> None:
+    with pytest.raises(OxideParseError, match=reason) as caught:
+        validate_fetch_url(url)
+    error = caught.value
+    formatted = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+    assert all(part not in formatted for part in redacted)
+
+
 @pytest.mark.parametrize(
     "url",
     [

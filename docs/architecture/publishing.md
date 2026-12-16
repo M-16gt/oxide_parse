@@ -29,21 +29,21 @@ The script feeds the token to GitHub CLI over stdin without echoing it. Alternat
 
 ## Releasing a Version
 
-Use the 0.9 release series. Python version `0.9.1.9` corresponds to Cargo `0.9.1+9`. The publication check rejects a missing leading zero. Review that check explicitly before changing the release series.
+Use the 0.9 release series. Python version `0.9.1.10` corresponds to Cargo `0.9.1+10`. The publication check rejects a missing leading zero. Review that check explicitly before changing the release series.
 
 Update the version in `pyproject.toml`, `python/oxide_parse/__init__.py`, Cargo manifests, lockfiles, and this document, then commit and tag:
 
 ```powershell
 git push origin main
-git tag v0.9.1.9
-git push origin v0.9.1.9
+git tag v0.9.1.10
+git push origin v0.9.1.10
 ```
 
 Publishing runs after all platform builds and test jobs pass.
 
 ## Bilingual Documentation Site (GitHub Pages)
 
-Workflow `.github/workflows/docs.yml` validates all Markdown examples (`pytest tests/test_docs_examples.py`) and builds the bilingual EN/RU MkDocs Material site (`mkdocs build --strict`). Deployment to `https://m-16gt.github.io/oxide_parse/` runs only from the public mirror on release tags (`v*`) or manual dispatch, so published docs always match the released PyPI version (`pip install oxide-parse==0.9.1.9`).
+Workflow `.github/workflows/docs.yml` validates all Markdown examples (`pytest tests/test_docs_examples.py`) and builds the bilingual EN/RU MkDocs Material site (`mkdocs build --strict`). Deployment to `https://m-16gt.github.io/oxide_parse/` runs only from the public mirror on release tags (`v*`) or manual dispatch, so published docs always match the released PyPI version (`pip install oxide-parse==0.9.1.10`).
 
 In the public GitHub repository **About** panel, set the Website URL to `https://m-16gt.github.io/oxide_parse/`.
 
