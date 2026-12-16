@@ -380,7 +380,11 @@ def _install_archive(archive: Path, dest: Path) -> None:
 
 def _entries(name: str, directory: Path) -> list:
     # Installed entry points are only imported through explicit load_plugin().
-    return [e for dist in metadata.distributions(path=[str(directory)]) for e in dist.entry_points
+    # A replacement can have the exact mtime of its predecessor. Read the
+    # isolated directory directly to bypass importlib's path/mtime cache.
+    distributions = (metadata.Distribution.at(path) for path in directory.iterdir()
+                     if path.name.lower().endswith((".dist-info", ".egg-info")))
+    return [e for dist in distributions for e in dist.entry_points
             if e.group == _GROUP and e.name == name]
 
 

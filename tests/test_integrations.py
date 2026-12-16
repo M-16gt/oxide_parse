@@ -1,6 +1,7 @@
 """Stage C. No network or real user plugin cache is used."""
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -240,6 +241,20 @@ def test_recover_incomplete_install(monkeypatch, marker):
     assert not (dest / "partial").exists()
     assert list(dest.parent.iterdir()) == [dest]
     assert compile(expression(item)).extract("<b>3</b>") == 36
+
+
+def test_replaced_cache_with_identical_mtime(tmp_path):
+    dest = tmp_path / "plugin"
+    dest.mkdir()
+    stamp = (1700000000, 1700000000)
+    os.utime(dest, stamp)
+    assert not plugins._entries("stagec", dest)
+    dest.rename(tmp_path / "previous")
+    replacement = tmp_path / "replacement"
+    put_fixture(replacement)
+    os.utime(replacement, stamp)
+    replacement.rename(dest)
+    assert len(plugins._entries("stagec", dest)) == 1
 
 
 def test_declarative_manifest_cli_and_python(monkeypatch, tmp_path, capsys):
