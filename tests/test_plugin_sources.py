@@ -204,7 +204,7 @@ def test_private_zip_and_api_asset_redirect(tmp_path, monkeypatch):
         def fetch(request, timeout):
             if isinstance(request, str):
                 assert request == "https://codeload.github.com/org/oxide-utils/zip/v1.0"
-                raise urllib.error.HTTPError(request, 404, "private", {}, None)
+                raise urllib.error.HTTPError(request, 404, "private", {}, io.BytesIO())
             assert request.get_header("Authorization") == "Bearer " + TOKEN
             root = "https://api.github.com/repos/org/oxide-utils/"
             assert request.full_url.startswith(root)
