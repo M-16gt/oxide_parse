@@ -2,7 +2,7 @@
 
 ## 8. Данные товара в JSON-LD и приоритеты
 
-- **Движок:** `lite` | **Мин. версия:** `oxide-parse >= 9.1.4` | **Внешние зависимости:** Нет | **Транспорт:** Оффлайн / HTTP-клиент
+- **Движок:** `lite` | **Мин. версия:** `oxide-parse >= 0.9.1.9` | **Внешние зависимости:** Нет | **Транспорт:** Оффлайн / HTTP-клиент
 
 Разворачивает JSON-LD `@graph`, разрешает ссылки `@id` (`resolve_refs=True`) и задаёт приоритет JSON-LD -> Microdata -> HTML через `coalesce()`. Источник: [Google — Product structured data](https://developers.google.com/search/docs/appearance/structured-data/product-snippet).
 
@@ -16,7 +16,7 @@
 
 ## 9. Состояние приложения внутри HTML
 
-- **Движок:** `lite` | **Мин. версия:** `oxide-parse >= 9.1.5` | **Внешние зависимости:** Нет | **Транспорт:** Оффлайн / HTTP-клиент
+- **Движок:** `lite` | **Мин. версия:** `oxide-parse >= 0.9.1.9` | **Внешние зависимости:** Нет | **Транспорт:** Оффлайн / HTTP-клиент
 
 Показывает три раздельных способа достать состояние SPA из HTML: `__NEXT_DATA__` (`parse_json()`), присваивание в `<script>` (`js_json()`) и чанки Next.js App Router Flight (`next_flight()`). Источник: [Next.js — getServerSideProps](https://nextjs.org/docs/pages/building-your-application/data-fetching/get-server-side-props).
 
@@ -30,7 +30,7 @@
 
 ## 10. Поиск книг через JSON API
 
-- **Движок:** `json` | **Мин. версия:** `oxide-parse >= 9.1.4` | **Внешние зависимости:** Нет | **Транспорт:** Оффлайн / HTTP-клиент
+- **Движок:** `json` | **Мин. версия:** `oxide-parse >= 0.9.1.9` | **Внешние зависимости:** Нет | **Транспорт:** Оффлайн / HTTP-клиент
 
 Читает выдачу Open Library (`docs`, `author_name`, вложенные `editions.docs`), подставляет `.default()` при отсутствии вложенных полей и ограничивает обход через `max_pages=2`. Источник: [Open Library Search API](https://openlibrary.org/dev/docs/api/search).
 
@@ -44,7 +44,7 @@
 
 ## 11. Два вида API-пагинации: REST и GraphQL
 
-- **Движок:** `json` | **Мин. версия:** `oxide-parse >= 9.1.4` | **Внешние зависимости:** Нет | **Транспорт:** Оффлайн / HTTP-клиент
+- **Движок:** `json` | **Мин. версия:** `oxide-parse >= 0.9.1.9` | **Внешние зависимости:** Нет | **Транспорт:** Оффлайн / HTTP-клиент
 
 Показывает REST-заголовок `Link: <...>; rel="next"` (`T.meta("headers")["link"].link_header("next")`) и курсорную GraphQL-пагинацию, возвращающую словарь следующего запроса с `endCursor`. Источники: [GitHub REST pagination](https://docs.github.com/en/rest/using-the-rest-api/using-pagination-in-the-rest-api) · [GraphQL Pagination](https://graphql.org/learn/pagination/).
 
@@ -58,7 +58,7 @@
 
 ## 12. HTML-фрагмент внутри JSON
 
-- **Движок:** `json` | **Мин. версия:** `oxide-parse >= 9.1.5` | **Внешние зависимости:** Нет | **Транспорт:** Оффлайн / HTTP-клиент
+- **Движок:** `json` | **Мин. версия:** `oxide-parse >= 0.9.1.9` | **Внешние зависимости:** Нет | **Транспорт:** Оффлайн / HTTP-клиент
 
 Когда API возвращает ячейки `<td>...</td>` внутри JSON-строки, передайте `fragment="tr"` в `parse_html()`, чтобы парсер HTML5 разобрал строку в контексте табличной строки вместо отбрасывания тегов `<td>`.
 
@@ -72,7 +72,7 @@
 
 ## 13. XML Sitemap и ленты RSS
 
-- **Движок:** `xml` | **Мин. версия:** `oxide-parse >= 9.1.4` | **Внешние зависимости:** Нет | **Транспорт:** Оффлайн / HTTP-клиент
+- **Движок:** `xml` | **Мин. версия:** `oxide-parse >= 0.9.1.9` | **Внешние зависимости:** Нет | **Транспорт:** Оффлайн / HTTP-клиент
 
 Обходит индекс карт сайта -> `<urlset>` через `follow(..., format="xml")` и разбирает RSS-ленты с пространствами имён и CDATA HTML в `content:encoded`. Источник: [Протокол Sitemap](https://sitemaps.org/protocol.html).
 

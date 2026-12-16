@@ -1603,8 +1603,11 @@ wheels = [
 
 [[package]]
 name = "oxide-parse"
-version = "9.1.8"
+version = "0.9.1.9"
 source = { editable = "." }
+dependencies = [
+    { name = "packaging" },
+]
 
 [package.optional-dependencies]
 bench = [
@@ -1667,6 +1670,7 @@ requires-dist = [
     { name = "mkdocs", marker = "extra == 'docs'", specifier = ">=1.6,<2.0" },
     { name = "mkdocs-material", marker = "extra == 'docs'", specifier = ">=9.5,<10.0" },
     { name = "mkdocs-static-i18n", marker = "extra == 'docs'", specifier = ">=1.2,<2.0" },
+    { name = "packaging", specifier = ">=21" },
     { name = "parsel", marker = "extra == 'bench'" },
     { name = "pytest", marker = "extra == 'test'" },
     { name = "pyyaml", marker = "extra == 'yaml'" },

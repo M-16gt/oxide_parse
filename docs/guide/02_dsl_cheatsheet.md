@@ -169,14 +169,14 @@ Writing `normalize(T.text(), "-")` produces the same schema. Unknown names fail 
 ```python
 from oxide_parse import Integration, Plan, T, compile, udf, unregister
 
-shop = Integration("shop", git="https://github.com/example/shop.git", rev="v1.0")
+shop = Integration("github:example/oxide-shop@v1.0")
 
 @udf("shop:scale")
 def scale(value, factor):
     return value * factor
 
 try:
-    schema = {"price": T.css("b").text().int().pipe(shop.call("scale", 3))}
+    schema = {"price": T.css("b").text().int().pipe(shop.scale, 3)}
     plan = compile(schema, backend="auto")
     restored = Plan.loads(plan.to_json(), backend="auto")
     assert restored.extract("<b>7</b>") == {"price": 21}
@@ -184,7 +184,21 @@ finally:
     unregister("shop:scale")
 ```
 
-`example/shop` is a placeholder. Declarative `.py` schemas may use `Integration(...)` and `shop.call(...)`. For a locally installed `oxide_parse.plugins` entry point, the application must first call `load_plugin("shop")`. The schema cannot call `load_plugin`. Both `validate_ir` and `oxide-parse validate` compile with placeholders for declared functions. They never load plugins or confirm availability.
+The calls `shop.scale(value, 3)`, `value.pipe(shop.scale, 3)` and `value.pipe(shop.call("scale", 3))` produce the same IR. The shorthand `github:example/oxide-shop@v1.0` infers the namespace `shop` by stripping an initial `oxide-` or `plugin-` and replacing remaining hyphens with underscores. To choose the namespace explicitly, use `Integration("shop", git="github:example/price-tools@v1.0")`. For names that collide with attributes such as `name` or `call`, use `shop.call("name", ...)` in a pipe.
+
+For a single-file plugin, put the import of `udf` and the decorated function from the example in `oxide_plugin.py` or `shop.py` at the repository root. Only this file is copied, up to 4 MiB. A repository with a build manifest such as `pyproject.toml` or `Cargo.toml` uses packaged installation instead.
+
+After reviewing the owner and release, set `OXIDE_PARSE_TRUSTED_ORGS` on the author and consumer machines. The author can pin a declarative schema without installing or running the plugin.
+
+```sh
+oxide-parse plugins lock schema.py -o schema.json
+```
+
+Locking downloads the ZIP into the archive cache and fills missing SHA-256 digests. It preserves existing pins. This first download establishes trust in the archive contents. To change versions, review a new tag and lock it again. A full commit still requires an independently approved digest.
+
+In Python, use `compile(schema, lock=True).dump("schema.json")` or `plan.dump("schema.json", lock=True)`. The latter leaves the original plan unchanged. A locked plan without locally registered functions is for export only. Load the file after sync or use `Plan.load("schema.json", auto_install=True)`. Installation rechecks the digest even for cached archives.
+
+`example/oxide-shop` is a placeholder. Declarative `.py` schemas may use `Integration(...)` and `shop.call(...)`. For a locally installed `oxide_parse.plugins` entry point, the application must first call `load_plugin("shop")`. The schema cannot call `load_plugin`. Both `validate_ir` and `oxide-parse validate` compile with placeholders for declared functions. They never load plugins or confirm availability.
 
 `Plan.load` uses registered functions and ready entries in the trusted local cache. A missing plugin raises `MissingIntegrationError`. Default loading uses no network. Before allowing installation, review the code and list trusted GitHub owners in `OXIDE_PARSE_TRUSTED_ORGS`, separated by commas. Installation and reuse from cache require the `sha256` of the ZIP at `codeload.github.com/<owner>/<repo>/zip/<rev>`. Supply a release tag or a full commit hash. For a full commit, also list the independently verified archive digest in `OXIDE_PARSE_TRUSTED_SHA256` (comma-separated). A digest from the schema alone cannot authenticate its author.
 
@@ -196,6 +210,71 @@ oxide-parse run schema.json page.html --install-integrations
 ```
 
 The default cache is `~/.cache/oxide_parse/plugins`. Override it with `OXIDE_PARSE_PLUGIN_CACHE`. Each version loads separately. Use relative imports inside cached packages. The `uv` or `pip` installer does not download third-party dependencies. Prepare build tools, Python dependencies and the local Cargo dependencies first. An entry point can export an ABI v1 capsule, a function, a mapping of functions or a module containing `@udf` functions. For example, both `shop = "shop_plugin"` and `shop = "shop_plugin:scale"` expose `shop:scale` and `shop:offset` when both are declared with `@udf` in that module. Both functions remain available on repeated loads. Each new plan rechecks trust for cached plugins. A missing input skips the call and lets `.default(...)` apply. Builds use `--no-build-isolation`. Install the PEP 517 backend declared in `pyproject.toml` in the target environment first, for example `setuptools`, `hatchling` or `maturin`.
+
+### Installed plugins, private GitHub repositories and package indexes
+
+**Already installed.** A package installed through pip or uv can come from a private Git server over SSH, a package index or a local wheel. Install a package that declares an `oxide_parse.plugins` entry point. Explicitly load its entry point name in the application with `load_plugin("utils")` or pass it to the CLI. Repeat the flag to load several packages.
+
+```sh
+uv pip install ./dist/oxide_utils-0.1.0-py3-none-any.whl
+oxide-parse run schema.json page.html --plugin utils
+```
+
+Use `T.css_one(".price").text().call("utils:parse_price")` without a manifest. Registered functions also take precedence over manifest entries. When all calls resolve locally there is no download or trust-list lookup. Loading a plugin runs code with your permissions. The schema itself cannot request an import by entry point name.
+
+**Private GitHub.** Use the same declaration as for public GitHub, for example `Integration("github:your-org/oxide-utils@v0.1.0")`. Add the reviewed owner to `OXIDE_PARSE_TRUSTED_ORGS` and provide a repository-scoped read token in `OXIDE_PARSE_GITHUB_TOKEN` through your secret manager. Public ZIP downloads keep their existing URLs and hashes. For a private archive the loader retries via the GitHub API. Release assets use their API IDs. The authorization header is removed on redirects.
+
+**PyPI or an internal index.** Set `OXIDE_PARSE_TRUSTED_PACKAGES` to a comma-separated list of reviewed distribution names such as `oxide-utils` on both machines. The default index is PyPI. For an internal repository, configure `OXIDE_PARSE_INDEX_URL` with its HTTPS Simple API root (for example `https://packages.example/simple/`). An optional `OXIDE_PARSE_INDEX_TOKEN` uses Bearer authentication. Setting `OXIDE_PARSE_INDEX_USERNAME` as well selects Basic authentication with the token as password. Keep credentials out of URLs. Internal file links must stay on that host. The loader never falls back to a second index.
+
+```python
+from oxide_parse import Integration, T, to_ir
+
+utils = Integration("pypi:oxide-utils==0.1.0")
+schema = {"price": utils.parse_price(T.css_one(".price").text())}
+assert to_ir(schema)["integrations"]["utils"] == {"pypi": "oxide-utils==0.1.0"}
+```
+
+To choose a different entry point name, use `Integration("store", pypi="oxide-utils==0.1.0")`. Save the import, declaration and schema as `schema.py`, omitting the example assertion. Use these commands on the author and consumer machines respectively.
+
+```sh
+oxide-parse plugins lock schema.py -o schema.json
+oxide-parse plugins sync schema.json
+```
+
+Locking accepts exact versions and records SHA-256 hashes for portable wheels, including pure Python wheels. It downloads a wheel to calculate a missing hash. Sync or `Plan.load("schema.json", auto_install=True)` verifies the selected wheel before installation. There is no source build or dependency resolution for index packages. Install dependencies separately. The schema stores neither index URLs nor tokens. Installer subprocesses do not inherit the plugin token variables. Imported plugins run inside your application and can read its environment. Only load reviewed code.
+
+### Creating a plugin and publishing native wheels
+
+Generate a new directory with one of the following commands. The generator refuses to overwrite existing directories.
+
+```sh
+oxide-parse plugins init oxide-shop
+oxide-parse plugins init oxide-colors --rust
+```
+
+The first command creates a README and a single Python file. The second creates a Rust crate, an offline wheel builder, a copy of the ABI sources and license, and a GitHub Actions workflow. The generated crate enables the `python-capsule` feature. Its author writes ordinary Rust functions.
+
+```rust
+fn scale(value: i64, factor: i64) -> Result<i64, String> {
+    value.checked_mul(factor).ok_or_else(|| "integer overflow".into())
+}
+
+oxide_parse_abi::export_plugin!(oxide_colors, {
+    "colors:scale" => scale,
+});
+```
+
+The first parameter receives the current value. The macro supports 1–32 positional parameters, including `&str`, `bool`, `i64`, `f64` and `Option<T>`. A missing pipeline input skips the call. A returned `None` becomes null. Strings can be returned as `String` or `&str`. A returned `Err(String)` is an extraction error. Keep panic unwinding enabled and write thread-safe functions. The macro cannot isolate a faulty native library from your process.
+
+Run `python build_plugin.py` inside the generated Rust project. It writes a local wheel under `dist/` without downloading crates. Update the version in `Cargo.toml` before pushing a matching version tag. The supplied workflow builds CPython abi3 wheels for Windows, macOS and Linux on x86-64 and ARM64, runs an import check and creates a GitHub Release.
+
+Use a regular CPython build and Rust 1.82 or newer. The generated backend stops before invoking Cargo on free-threaded Python. On Linux, keep raw `linux_*` wheels for local use. Run `auditwheel repair` before publication. Locking ignores raw Linux assets and prefers compatible `manylinux` or `musllinux` files. If none match, installation uses the pinned source archive.
+
+Rerunning the workflow replaces same-name wheels in an existing release. If their bytes change, existing pins will reject the new files. Use a new tag for changes and lock again. If the local source ZIP is corrupt, an explicitly requested installation retries the download once and replaces the cached copy only after verifying the original hash.
+
+Wait until the release assets are available, then lock a fresh declaration such as `Integration("github:example/oxide-colors@v0.1.0")`. For tagged projects with a Cargo or Python manifest, locking checks GitHub Release metadata. It records a `wheels` map of complete filenames to `sha256:...` digests alongside the ZIP hash. When GitHub omits a digest the lock command computes it from the asset. Already pinned declarations stay unchanged. Full commit references use source archives only.
+
+During installation the host selects a compatible wheel using Python's ordered platform tags, verifies it and installs it through `uv` or `pip` without a compiler. With no compatible pin it uses the verified source ZIP and the local build toolchain. A wheel download, verification or installation error stops the operation. Review the binaries and their publisher as carefully as the source. A hash establishes consistency with the locked artifact, not how it was built.
 
 ### Choose an item by a numeric key
 

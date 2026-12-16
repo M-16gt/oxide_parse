@@ -4,7 +4,7 @@ These scenarios either intercept the backend JSON API directly or pair `oxide_pa
 
 ## 14. Data appearing after JavaScript
 
-- **Engine:** `json` (Path A) / `auto` (Path B) | **Min version:** `oxide-parse >= 9.1.4` | **External deps:** API path: None · Browser path: `playwright` | **Transport:** HTTP or Browser
+- **Engine:** `json` (Path A) / `auto` (Path B) | **Min version:** `oxide-parse >= 0.9.1.9` | **External deps:** API path: None · Browser path: `playwright` | **Transport:** HTTP or Browser
 
 Check Network DevTools first: sites like [Quotes to Scrape JS](https://quotes.toscrape.com/js/) often embed data or call an API endpoint directly, avoiding browser overhead ([Scrapy — dynamic content](https://docs.scrapy.org/en/latest/topics/dynamic-content.html)). If rendering is unavoidable, capture `page.content()` in Playwright and extract with `oxide_parse`:
 
@@ -33,7 +33,7 @@ Offline extraction comparison (API JSON vs browser-rendered DOM):
 
 ## 15. Show More and infinite scroll
 
-- **Engine:** `lite` | **Min version:** `oxide-parse >= 9.1.4` | **External deps:** `playwright` or `crawlee` | **Transport:** Browser required
+- **Engine:** `lite` | **Min version:** `oxide-parse >= 0.9.1.9` | **External deps:** `playwright` or `crawlee` | **Transport:** Browser required
 
 Use Playwright or [Crawlee Python](https://crawlee.dev/python/docs/quick-start) / [Crawl4AI page interaction](https://docs.crawl4ai.com/core/page-interaction/) to click `"Show more"` or scroll down in [ToScrape Sandbox](https://sites.toscrape.com/), then pass the captured DOM to `oxide_parse` and deduplicate repeated cards via `.unique(by=T["id"])`:
 
@@ -57,7 +57,7 @@ Offline extraction and deduplication:
 
 ## 16. iframe and open Shadow DOM
 
-- **Engine:** `lite` | **Min version:** `oxide-parse >= 9.1.4` | **External deps:** `playwright` for live frames/shadow roots | **Transport:** Browser required for external `<iframe>` & shadow roots (`srcdoc` works offline)
+- **Engine:** `lite` | **Min version:** `oxide-parse >= 0.9.1.9` | **External deps:** `playwright` for live frames/shadow roots | **Transport:** Browser required for external `<iframe>` & shadow roots (`srcdoc` works offline)
 
 Browser DOM serialization exposes open shadow roots (`el.shadowRoot.innerHTML`) and same-origin `<iframe>` documents (`contentDocument`); note that `closed` shadow roots cannot be inspected via standard JS without dedicated DevTools/CDP protocol hooks. Inline `<iframe srcdoc="...">` snippets parse directly offline via `.parse_html()`. References: [Playwright locators (Shadow DOM)](https://playwright.dev/docs/locators#locate-in-shadow-dom) · [Playwright frames](https://playwright.dev/docs/frames).
 

@@ -8,6 +8,9 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 Source = Union[str, bytes, bytearray]
 
 __version__: str
+
+def _abi_sources() -> Tuple[str, str, str, str]:
+    """Return the ABI manifest, source files and license for plugin authors."""
 """Version string of the compiled Rust extension crate (`oxide_parse._core`)."""
 
 

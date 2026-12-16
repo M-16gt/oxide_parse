@@ -29,19 +29,21 @@ gh auth login
 
 ## Выпуск версии
 
+Используйте серию 0.9. Версии Python `0.9.1.9` соответствует версия Cargo `0.9.1+9`. Проверка публикации отклонит версию без начального нуля. Перед сменой серии пересмотрите эту проверку.
+
 Обновите версию в `pyproject.toml`, `python/oxide_parse/__init__.py`, манифестах Cargo, lock-файлах и этом документе, затем сделайте коммит и поставьте тег:
 
 ```powershell
 git push origin main
-git tag v9.1.8
-git push origin v9.1.8
+git tag v0.9.1.9
+git push origin v0.9.1.9
 ```
 
 Публикация запускается после успешного прохождения всех сборок под платформы и тестовых заданий.
 
 ## Двуязычный сайт документации (GitHub Pages)
 
-Workflow `.github/workflows/docs.yml` проверяет все примеры в Markdown (`pytest tests/test_docs_examples.py`) и собирает двуязычный сайт MkDocs Material EN/RU (`mkdocs build --strict`). Деплой на `https://m-16gt.github.io/oxide_parse/` выполняется только из публичного зеркала по тегам релиза (`v*`) или вручную, чтобы сайт всегда соответствовал выпущенной версии на PyPI (`pip install oxide-parse`).
+Workflow `.github/workflows/docs.yml` проверяет все примеры в Markdown (`pytest tests/test_docs_examples.py`) и собирает двуязычный сайт MkDocs Material EN/RU (`mkdocs build --strict`). Деплой на `https://m-16gt.github.io/oxide_parse/` выполняется только из публичного зеркала по тегам релиза (`v*`) или вручную, чтобы сайт всегда соответствовал выпущенной версии на PyPI (`pip install oxide-parse==0.9.1.9`).
 
 В панели **About** публичного репозитория на GitHub укажите URL сайта: `https://m-16gt.github.io/oxide_parse/`.
 

@@ -513,9 +513,8 @@ def test_recipes_catalog_completeness():
 
     pkg_ver = tuple(int(p) for p in oxide_parse.__version__.split("."))
     for tut_index in (ROOT / "docs" / "tutorial" / "index.md", ROOT / "docs" / "ru" / "tutorial" / "index.md"):
-        assert "oxide-parse >= 9.1.5" in tut_index.read_text(encoding="utf-8"), tut_index
+        assert "oxide-parse >= 0.9.1.9" in tut_index.read_text(encoding="utf-8"), tut_index
 
-    require_915 = {6, 7, 9, 12, 19, 20}
     for lang_root, engine_lbl, ver_lbl, deps_lbl in (
         (ROOT / "docs" / "recipes", "Engine", "Min version", "External deps"),
         (ROOT / "docs" / "ru" / "recipes", "Движок", "Мин. версия", "Внешние зависимости"),
@@ -524,11 +523,11 @@ def test_recipes_catalog_completeness():
         combined = "\n".join(p.read_text(encoding="utf-8") for p in pages)
         index_txt = (lang_root / "index.md").read_text(encoding="utf-8")
         for idx in range(1, 21):
-            exp_ver = "9.1.5" if idx in require_915 else "9.1.4"
+            exp_ver = "0.9.1.9"  # first corrected release containing these recipes
             sec = re.search(rf"^##\s+{idx}\.\s+[^\n]+\n+\-\s+[^\n]+", combined, re.M)
             assert sec, f"{lang_root}: missing recipe ## {idx}. metadata"
             assert f"oxide-parse >= {exp_ver}" in sec.group(0), f"{lang_root}: recipe {idx} min version != {exp_ver}"
-            row = re.search(rf"^\|\s*{idx}\s*\|[^\n]*\|\s*`(\d+\.\d+\.\d+)`\s*\|", index_txt, re.M)
+            row = re.search(rf"^\|\s*{idx}\s*\|[^\n]*\|\s*`(\d+(?:\.\d+){{2,3}})`\s*\|", index_txt, re.M)
             assert row, f"{lang_root}/index.md: missing catalog row for recipe {idx}"
             assert row.group(1) == exp_ver, f"{lang_root}/index.md: recipe {idx} version {row.group(1)} != {exp_ver}"
             assert tuple(int(p) for p in exp_ver.split(".")) <= pkg_ver

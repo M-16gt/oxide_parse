@@ -45,7 +45,43 @@
             "pattern": "^[A-Za-z][A-Za-z0-9_]*$"
           },
           "additionalProperties": {
-            "$ref": "#/$defs/integration"
+            "oneOf": [
+              {
+                "$ref": "#/$defs/integration"
+              },
+              {
+                "$ref": "#/$defs/indexIntegration"
+              }
+            ]
+          }
+        }
+      }
+    },
+    "indexIntegration": {
+      "type": "object",
+      "required": [
+        "pypi"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "pypi": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?==[0-9][A-Za-z0-9._+!]*$"
+        },
+        "wheels": {
+          "type": "object",
+          "minProperties": 1,
+          "maxProperties": 64,
+          "propertyNames": {
+            "maxLength": 240,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.]*-[A-Za-z0-9_+.!]+-(?:[0-9][A-Za-z0-9_.]*-)?[A-Za-z0-9_]+(?:\\.[A-Za-z0-9_]+)*-[A-Za-z0-9_]+(?:\\.[A-Za-z0-9_]+)*-[A-Za-z0-9_]+(?:\\.[A-Za-z0-9_]+)*\\.whl$",
+            "not": {
+              "pattern": "-(?:[A-Za-z0-9_]+\\.)*[Ll][Ii][Nn][Uu][Xx]_"
+            }
+          },
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^sha256:[0-9a-fA-F]{64}$"
           }
         }
       }
@@ -57,6 +93,11 @@
         "rev"
       ],
       "additionalProperties": false,
+      "dependentRequired": {
+        "wheels": [
+          "sha256"
+        ]
+      },
       "properties": {
         "git": {
           "type": "string",
@@ -69,6 +110,22 @@
         "sha256": {
           "type": "string",
           "pattern": "^[0-9a-fA-F]{64}$"
+        },
+        "wheels": {
+          "type": "object",
+          "minProperties": 1,
+          "maxProperties": 64,
+          "propertyNames": {
+            "maxLength": 240,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.]*-[A-Za-z0-9_+.]+-(?:[0-9][A-Za-z0-9_.]*-)?[A-Za-z0-9_]+(?:\\.[A-Za-z0-9_]+)*-abi3-[A-Za-z0-9_]+(?:\\.[A-Za-z0-9_]+)*\\.whl$",
+            "not": {
+              "pattern": "-abi3-(?:[A-Za-z0-9_]+\\.)*[Ll][Ii][Nn][Uu][Xx]_"
+            }
+          },
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^sha256:[0-9a-fA-F]{64}$"
+          }
         }
       }
     },

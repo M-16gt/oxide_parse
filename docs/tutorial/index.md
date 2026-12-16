@@ -2,7 +2,7 @@
 
 One continuous project from the first HTML book card to a downloadable production catalog extractor, inspired by [Books to Scrape](https://books.toscrape.com/) and the progression of the [Scrapy Tutorial](https://docs.scrapy.org/en/latest/intro/tutorial.html).
 
-- **Minimum version:** `oxide-parse >= 9.1.5` (Steps 1–3 run on `>= 9.1.4`; Steps 4–5 use `on_error` in `follow`/`paginate` added in `9.1.5`)
+- **Minimum version:** `oxide-parse >= 0.9.1.9`
 - **External dependencies:** None (standard library `urllib` for optional HTTP mode)
 - **Engines used:** `stream` (`backend="auto"`) in Step 1, `lite` (`backend="lite"`) in Steps 2–5
 

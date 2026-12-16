@@ -474,8 +474,41 @@ pub enum Op {
 #[serde(deny_unknown_fields)]
 struct Package {
     oxide_ir: String,
-    integrations: IndexMap<String, IntegrationSpec>,
+    integrations: IndexMap<String, IntegrationSource>,
     schema: Expr,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum IntegrationSource {
+    Git(IntegrationSpec),
+    Index {
+        pypi: String,
+        wheels: Option<IndexMap<String, String>>,
+    },
+}
+
+fn valid_index_spec(requirement: &str, wheels: Option<&IndexMap<String, String>>) -> bool {
+    use std::sync::OnceLock;
+    static REQUIREMENT: OnceLock<std::result::Result<regex::Regex, regex::Error>> = OnceLock::new();
+    let Ok(pattern) = REQUIREMENT.get_or_init(|| {
+        regex::Regex::new(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?==[0-9][A-Za-z0-9._+!]*$")
+    }) else {
+        return false;
+    };
+    if !pattern.is_match(requirement) {
+        return false;
+    }
+    let Some(files) = wheels else { return true };
+    let Some((name, version)) = requirement.split_once("==") else { return false };
+    let prefix = format!("{}-{}-", name.replace(['-', '.'], "_"), version);
+    (1..=64).contains(&files.len()) && files.iter().all(|(file, hash)| {
+        file.to_ascii_lowercase().starts_with(&prefix.to_ascii_lowercase())
+            && portable_wheel_name(file, true)
+            && hash.strip_prefix("sha256:").is_some_and(|s| {
+                s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+    })
 }
 
 #[derive(Deserialize)]
@@ -485,6 +518,35 @@ struct IntegrationSpec {
     rev: String,
     #[serde(default)]
     sha256: Option<String>,
+    #[serde(default)]
+    wheels: Option<IndexMap<String, String>>,
+}
+
+// Keep the envelope checks in sync with ir_spec.py. A plain linux_* tag
+// advertises an architecture but does not identify the required libc.
+fn portable_wheel_name(name: &str, index: bool) -> bool {
+    use std::sync::OnceLock;
+    static NAME: OnceLock<std::result::Result<regex::Regex, regex::Error>> = OnceLock::new();
+    let Ok(pattern) = NAME.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r"^[A-Za-z0-9][A-Za-z0-9_.]*-[A-Za-z0-9_+.!]+-(?:[0-9][A-Za-z0-9_.]*-)?",
+            r"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*-([A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*)-",
+            r"([A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*)\.whl$"
+        ))
+    }) else {
+        return false;
+    };
+    name.len() <= 240
+        && pattern
+            .captures(name)
+            .filter(|parts| index || parts.get(1).is_some_and(|abi| abi.as_str() == "abi3"))
+            .and_then(|parts| parts.get(2))
+            .is_some_and(|platforms| {
+                !platforms.as_str().split('.').any(|tag| {
+                    tag.get(..6)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("linux_"))
+                })
+            })
 }
 
 impl Package {
@@ -495,10 +557,32 @@ impl Package {
         if !(1..=64).contains(&self.integrations.len()) {
             return Err(Error::Ir("expected 1..64 integrations".into()));
         }
-        for (name, spec) in self.integrations {
-            if !crate::extensions::qualified(&format!("{name}:entry"))
-                || spec.git.is_empty()
+        for (name, source) in self.integrations {
+            if !crate::extensions::qualified(&format!("{name}:entry")) {
+                return Err(Error::Ir(format!("invalid integration {name:?}")));
+            }
+            let spec = match source {
+                IntegrationSource::Git(spec) => spec,
+                IntegrationSource::Index { pypi, wheels } => {
+                    if !valid_index_spec(&pypi, wheels.as_ref()) {
+                        return Err(Error::Ir(format!("invalid package pin for {name:?}")));
+                    }
+                    continue;
+                }
+            };
+            if spec.git.is_empty()
                 || spec.rev.is_empty()
+                || spec.wheels.as_ref().is_some_and(|files| {
+                    spec.sha256.is_none()
+                        || files.is_empty()
+                        || files.len() > 64
+                        || files.iter().any(|(file, hash)| {
+                            !portable_wheel_name(file, false)
+                                || !hash.strip_prefix("sha256:").is_some_and(|s| {
+                                    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+                                })
+                        })
+                })
                 || spec.sha256.as_ref().is_some_and(|s| {
                     s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit())
                 })

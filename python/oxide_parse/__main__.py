@@ -106,9 +106,28 @@ def _cmd_markdown(a: argparse.Namespace) -> int:
 
 def _cmd_plugins(a: argparse.Namespace) -> int:
     from .extensions import _references
-    from .integrations import _resolve, _unwrap
+    from .integrations import _lock_ir, _resolve, _unwrap
 
-    body, plugins = _unwrap(_ir_of(a.schema))
+    if a.action == "init":
+        from ._plugin_init import init_plugin
+
+        if a.out:
+            raise CliError("use plugins init DIRECTORY")
+        init_plugin(pathlib.Path(a.schema), a.rust)
+        print(f"Created {a.schema}")
+        return 0
+    if a.rust:
+        raise CliError("--rust requires plugins init")
+    ir = _ir_of(a.schema)
+    if a.action == "lock":
+        from .formats import FORMATS
+
+        fmt = FORMATS.for_path(a.out).name if a.out else "json"
+        _write(FORMATS.dumps(_lock_ir(ir), fmt), a.out)
+        return 0
+    if a.out:
+        raise CliError("--out is only supported by plugins lock")
+    body, plugins = _unwrap(ir)
     resolved = _resolve(body, plugins, True)
     missing = _references(body) - resolved.keys()
     if missing:
@@ -118,8 +137,11 @@ def _cmd_plugins(a: argparse.Namespace) -> int:
 
 
 def _cmd_run(a: argparse.Namespace) -> int:
+    from .extensions import load_plugin
     from .formats import FORMATS
 
+    for name in dict.fromkeys(a.plugin):
+        load_plugin(name)
     plan = _plan(
         a.schema,
         a.backend,
@@ -296,8 +318,10 @@ def build_parser() -> argparse.ArgumentParser:
     out(s)
 
     s = add("plugins", "manage schema integrations", _cmd_plugins)
-    s.add_argument("action", choices=["sync"])
-    s.add_argument("schema")
+    s.add_argument("action", choices=["sync", "lock", "init"])
+    out(s)
+    s.add_argument("--rust", action="store_true", help="create an offline Rust plugin project")
+    s.add_argument("schema", metavar="SCHEMA_OR_DIRECTORY")
 
     s = add("run", "run a schema (.json / .yaml / .toml IR, or a .py file defining `schema`) on an HTML file", _cmd_run)
     s.add_argument("schema")
@@ -310,6 +334,8 @@ def build_parser() -> argparse.ArgumentParser:
     out(s)
 
     s.add_argument("--install-integrations", action="store_true", help="install missing plugins from trusted pinned sources")
+    s.add_argument("--plugin", action="append", default=[], metavar="NAME",
+                   help="load an installed oxide_parse.plugins entry point before compilation (repeatable)")
 
     s = add("decompile", "turn a JSON/YAML/TOML IR (or a .py schema) into readable Python code", _cmd_decompile)
     s.add_argument("schema")

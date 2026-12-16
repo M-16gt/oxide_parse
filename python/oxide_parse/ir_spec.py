@@ -16,6 +16,17 @@ from typing import Any, Dict, List, Tuple
 
 _GIT = re.compile(r"https://github\.com/([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9_][A-Za-z0-9_.-]*?)(?:\.git)?")
 _REV = re.compile(r"(?:[0-9a-fA-F]{40}|v?\d+(?:\.\d+){1,3}(?:[-+][A-Za-z0-9_.-]+)?)")
+_WHEEL_NAME = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9_.]*-[A-Za-z0-9_+.]+-(?:[0-9][A-Za-z0-9_.]*-)?"
+    r"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*-abi3-[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*\.whl$"
+)
+_RAW_LINUX = r"-abi3-(?:[A-Za-z0-9_]+\.)*[Ll][Ii][Nn][Uu][Xx]_"
+_INDEX_PIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?==[0-9][A-Za-z0-9._+!]*")
+_INDEX_WHEEL = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9_.]*-[A-Za-z0-9_+.!]+-(?:[0-9][A-Za-z0-9_.]*-)?"
+    r"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*-[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*-"
+    r"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*\.whl$"
+)
 
 # Field types: "str", "bool", "int", "uint", "posint", "float", "expr", "strlist", ("enum", (...)); trailing "?" allows null.
 # Unit operations are encoded as plain strings in "pipe": "text", "first", ...
@@ -412,15 +423,36 @@ def build_schema() -> Dict[str, Any]:
                     "schema": {"oneOf": [{"$ref": "#/$defs/expr"}, {"$ref": "#/$defs/program"}]},
                     "integrations": {"type": "object", "minProperties": 1, "maxProperties": 64,
                                      "propertyNames": {"pattern": "^[A-Za-z][A-Za-z0-9_]*$"},
-                                     "additionalProperties": {"$ref": "#/$defs/integration"}},
+                                     "additionalProperties": {"oneOf": [
+                                         {"$ref": "#/$defs/integration"}, {"$ref": "#/$defs/indexIntegration"}
+                                     ]}},
+                },
+            },
+            "indexIntegration": {
+                "type": "object", "required": ["pypi"], "additionalProperties": False,
+                "properties": {
+                    "pypi": {"type": "string", "pattern": "^" + _INDEX_PIN.pattern + "$"},
+                    "wheels": {
+                        "type": "object", "minProperties": 1, "maxProperties": 64,
+                        "propertyNames": {"maxLength": 240, "pattern": _INDEX_WHEEL.pattern,
+                                          "not": {"pattern": r"-(?:[A-Za-z0-9_]+\.)*[Ll][Ii][Nn][Uu][Xx]_"}},
+                        "additionalProperties": {"type": "string", "pattern": "^sha256:[0-9a-fA-F]{64}$"},
+                    },
                 },
             },
             "integration": {
                 "type": "object", "required": ["git", "rev"], "additionalProperties": False,
+                "dependentRequired": {"wheels": ["sha256"]},
                 "properties": {
                     "git": {"type": "string", "pattern": "^" + _GIT.pattern + "$"},
                     "rev": {"type": "string", "pattern": "^" + _REV.pattern + "$"},
                     "sha256": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"},
+                    "wheels": {
+                        "type": "object", "minProperties": 1, "maxProperties": 64,
+                        "propertyNames": {"maxLength": 240, "pattern": _WHEEL_NAME.pattern,
+                                          "not": {"pattern": _RAW_LINUX}},
+                        "additionalProperties": {"type": "string", "pattern": "^sha256:[0-9a-fA-F]{64}$"},
+                    },
                 },
             },
             "program": {

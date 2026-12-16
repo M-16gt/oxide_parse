@@ -73,3 +73,11 @@ pub struct OxidePluginV1 {
     pub functions: *const OxideFnEntry,
     pub count: usize,
 }
+
+#[cfg(feature = "python-capsule")]
+extern crate std;
+#[cfg(feature = "python-capsule")]
+#[doc(hidden)]
+pub mod export;
+#[cfg(feature = "python-capsule")]
+pub use export::{FromAbi, IntoAbi};

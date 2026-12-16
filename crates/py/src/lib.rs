@@ -465,6 +465,17 @@ fn distill(py: Python<'_>, html: &Bound<'_, PyAny>, keep: usize, max_text: usize
     Ok(py.allow_threads(|| oxide_parse_core::distill(src.as_ref(), &opts)))
 }
 
+/// Include the exact ABI sources used for scaffolding even in installed wheels.
+#[pyfunction]
+fn _abi_sources() -> (&'static str, &'static str, &'static str, &'static str) {
+    (
+        include_str!("../../abi/Cargo.toml"),
+        include_str!("../../abi/src/lib.rs"),
+        include_str!("../../abi/src/export.rs"),
+        include_str!("../../../LICENSE"),
+    )
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Numeric Cargo build metadata carries the fourth Python release component.
@@ -473,6 +484,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(distill, m)?)?;
     m.add_function(wrap_pyfunction!(engines, m)?)?;
     m.add_function(wrap_pyfunction!(extensions::plugin_names, m)?)?;
+    m.add_function(wrap_pyfunction!(_abi_sources, m)?)?;
     m.add_class::<PyPlan>()?;
     m.add_class::<PySession>()?;
     m.add("OxideParseError", m.py().get_type::<OxideParseError>())?;

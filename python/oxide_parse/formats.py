@@ -410,8 +410,15 @@ def _eval_py_ast(
         obj = _eval_py_ast(node.value, env, safe_symbols, expr_cls, safe_callables, filename, state, depth + 1)
         if isinstance(obj, _SafeModuleNamespace):
             return getattr(obj, node.attr)
-        if isinstance(obj, safe_symbols["Integration"]) and node.attr == "call":
-            return obj.call
+        if isinstance(obj, safe_symbols["Integration"]):
+            if node.attr == "call":
+                return obj.call
+            if not hasattr(type(obj), node.attr):
+                from .integrations import _BoundCall
+
+                method = getattr(obj, node.attr, None)
+                if isinstance(method, _BoundCall):
+                    return method
         if isinstance(obj, expr_cls):
             cls_attr = getattr(expr_cls, node.attr, None)
             if cls_attr is None or not callable(cls_attr):
@@ -427,7 +434,9 @@ def _eval_py_ast(
             and getattr(getattr(fn, "__func__", None), "__name__", "").isidentifier()
             and not getattr(fn, "__name__", "").startswith("_")
         )
-        integration_call = (
+        from .integrations import _BoundCall
+
+        integration_call = isinstance(fn, _BoundCall) or (
             isinstance(getattr(fn, "__self__", None), safe_symbols["Integration"])
             and getattr(fn, "__func__", None) is safe_symbols["Integration"].call
         )

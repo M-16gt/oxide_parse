@@ -4,7 +4,7 @@
 
 ## 14. Данные появляются после JavaScript
 
-- **Движок:** `json` (путь A) / `auto` (путь B) | **Мин. версия:** `oxide-parse >= 9.1.4` | **Внешние зависимости:** API: Нет · Браузер: `playwright` | **Транспорт:** HTTP или браузер
+- **Движок:** `json` (путь A) / `auto` (путь B) | **Мин. версия:** `oxide-parse >= 0.9.1.9` | **Внешние зависимости:** API: Нет · Браузер: `playwright` | **Транспорт:** HTTP или браузер
 
 Сначала проверьте вкладку Network: сайты вроде [Quotes to Scrape JS](https://quotes.toscrape.com/js/) часто отдают данные через JSON API без запуска браузера ([Scrapy — dynamic content](https://docs.scrapy.org/en/latest/topics/dynamic-content.html)). Если же рендеринг обязателен, получите `page.content()` через Playwright и передайте HTML в `oxide_parse`:
 
@@ -33,7 +33,7 @@ with sync_playwright() as pw:
 
 ## 15. Кнопка «Показать ещё» и бесконечная лента
 
-- **Движок:** `lite` | **Мин. версия:** `oxide-parse >= 9.1.4` | **Внешние зависимости:** `playwright` или `crawlee` | **Транспорт:** Требуется браузер
+- **Движок:** `lite` | **Мин. версия:** `oxide-parse >= 0.9.1.9` | **Внешние зависимости:** `playwright` или `crawlee` | **Транспорт:** Требуется браузер
 
 Используйте Playwright, [Crawlee Python](https://crawlee.dev/python/docs/quick-start) или [Crawl4AI page interaction](https://docs.crawl4ai.com/core/page-interaction/) для нажатия кнопки «Показать ещё» или прокрутки на [ToScrape Sandbox](https://sites.toscrape.com/), а затем передайте итоговый HTML в `oxide_parse` и удалите повторы через `.unique(by=T["id"])`:
 
@@ -57,7 +57,7 @@ feed_html = page.locator("#feed").inner_html()
 
 ## 16. `iframe` и открытый Shadow DOM
 
-- **Движок:** `lite` | **Мин. версия:** `oxide-parse >= 9.1.4` | **Внешние зависимости:** `playwright` для живых фреймов/shadow roots | **Транспорт:** Браузер для внешних фреймов и shadow roots (`srcdoc` работает оффлайн)
+- **Движок:** `lite` | **Мин. версия:** `oxide-parse >= 0.9.1.9` | **Внешние зависимости:** `playwright` для живых фреймов/shadow roots | **Транспорт:** Браузер для внешних фреймов и shadow roots (`srcdoc` работает оффлайн)
 
 Браузерный драйвер сериализует открытые Shadow DOM (`el.shadowRoot.innerHTML`) и содержимое `<iframe>` (`contentDocument`); закрытые (`closed`) shadow roots недоступны из обычных DOM-скриптов. Встроенный `<iframe srcdoc="...">` разбирается полностью оффлайн через `.parse_html()`. Ссылки: [Playwright locators (Shadow DOM)](https://playwright.dev/docs/locators#locate-in-shadow-dom) · [Playwright frames](https://playwright.dev/docs/frames).
 

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.1.9
+
+Install this release with `python -m pip install "oxide-parse==0.9.1.9"`. The version series returns to 0.9 after the incorrectly numbered 9.x releases. If you have 9.x installed, use the exact pin and update any 9.x requirements in your project.
+
+- Create Python plugins with `oxide-parse plugins init`, or add `--rust` to generate a Rust project with a vendored ABI and a wheel workflow.
+- Use `export_plugin!` to expose typed Rust functions and `--plugin` to load installed entry points from the CLI.
+- Pin source archives and wheels with `plugins lock`. Install reviewed plugins from public or private GitHub repositories, PyPI or a configured package index.
+- Verify hashes before installation, isolate cached versions and retry damaged archives against the original pin.
+
 ## 9.1.8
 
 - Write portable numeric functions with `@fn` and use `T.let_()`, `T.var()` and `T.calc()` in extraction plans. Rust reuses invariant calculations within each document.

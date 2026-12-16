@@ -105,6 +105,33 @@ schema:
           - pipe: []
           - lit: 2
 "#;
+    let pinned = source.replace(
+        "    rev: v1.0",
+        &format!(
+            "    rev: v1.0\n    sha256: {0}\n    wheels:\n      shop-1.0-cp39-abi3-win_amd64.whl: sha256:{0}",
+            "a".repeat(64)
+        ),
+    );
+    assert!(Expr::from_yaml(&pinned).is_ok());
+    let index = pinned.replace(
+        &format!("git: https://github.com/example/shop.git\n    rev: v1.0\n    sha256: {}", "a".repeat(64)),
+        "pypi: shop==1.0",
+    ).replace("cp39-abi3-win_amd64", "py3-none-any");
+    assert!(Expr::from_yaml(&index).is_ok());
+    for bad in ["shop>=1.0", "shop==2.0", "other==1.0", "shop==1.0\n    rev: v1.0"] {
+        assert!(Expr::from_yaml(&index.replace("shop==1.0", bad)).is_err());
+    }
+    for bad in [
+        ".whl",
+        "-bad.whl",
+        "shop-1.0-cp312-cp312-win_amd64.whl",
+        "shop-1.0-cp39-abi3-linux_x86_64.whl",
+        "shop-1.0-cp39-abi3-manylinux_2_28_x86_64.linux_x86_64.whl",
+    ] {
+        assert!(Expr::from_yaml(&pinned.replace("shop-1.0-cp39-abi3-win_amd64.whl", bad)).is_err());
+    }
+    assert!(Expr::from_yaml(&pinned.replace("win_amd64", "manylinux2014_x86_64.manylinux_2_17_x86_64")).is_ok());
+    assert!(Expr::from_yaml(&pinned.replace("sha256:a", "md5:a")).is_err());
     let ir = Expr::from_yaml(source).unwrap();
     let expected =
         Expr::from_json(r#"{"pipe":[{"call":{"fn":"shop:diff","args":[{"pipe":[]},{"lit":2}]}}]}"#)

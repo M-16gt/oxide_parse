@@ -650,7 +650,7 @@ version = "1.0.0"
 
 [[package]]
 name = "oxide_parse-core"
-version = "9.1.8"
+version = "0.9.1+9"
 dependencies = [
  "criterion",
  "indexmap",
@@ -666,7 +666,7 @@ dependencies = [
 
 [[package]]
 name = "oxide_parse-py"
-version = "9.1.8"
+version = "0.9.1+9"
 dependencies = [
  "oxide-parse-abi",
  "oxide_parse-core",

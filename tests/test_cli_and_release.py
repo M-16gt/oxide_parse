@@ -49,6 +49,7 @@ def tmp(name, text):
 
 def test_versions_are_in_sync_everywhere():
     py = re.search(r'^version = "([^"]+)"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"), re.M).group(1)
+    assert re.fullmatch(r"0\.9\.\d+(?:\.\d+)?", py), "unexpected release series"
     assert oxide_parse.__version__ == py
     cargo = py if py.count(".") != 3 else "+".join(py.rsplit(".", 1))
     for crate in ("core", "py"):

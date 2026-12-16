@@ -26,8 +26,11 @@ jobs:
         run: |
           import os
           import pathlib
+          import re
           import tomllib
           version = tomllib.loads(pathlib.Path('pyproject.toml').read_text())['project']['version']
+          if not re.fullmatch(r"0\.9\.\d+(?:\.\d+)?", version):
+              raise SystemExit("Expected a 0.9.x release. Check the leading zero before publishing.")
           if os.environ['GITHUB_REF_TYPE'] == 'tag':
               assert os.environ['GITHUB_REF_NAME'] == f'v{version}', 'Tag must match pyproject.toml version'
       - name: Check generated IR schema
@@ -65,8 +68,9 @@ jobs:
         if: matrix.kind == 'native'
         shell: bash
         run: |
-          python -m pip install --only-binary=:all: --no-deps dist/*.whl
-          python -m pip install --only-binary=lxml "oxide-parse[test,yaml,toml]"
+          wheels=(dist/*.whl)
+          test "${#wheels[@]}" -eq 1
+          python -m pip install --only-binary=lxml "${wheels[0]}[test,yaml,toml]"
           python -m pytest tests -q --tb=short
       - name: Test installed musllinux wheel in Alpine
         if: matrix.kind == 'musl'
@@ -126,8 +130,9 @@ jobs:
       - name: Test stable ABI on supported Python versions
         shell: bash
         run: |
-          python -m pip install --no-deps dist/*.whl
-          python -m pip install --only-binary=lxml "oxide-parse[test,yaml,toml]"
+          wheels=(dist/*.whl)
+          test "${#wheels[@]}" -eq 1
+          python -m pip install --only-binary=lxml "${wheels[0]}[test,yaml,toml]"
           python -m pytest tests -q --tb=short
 
   publish:

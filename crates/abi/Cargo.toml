@@ -2,6 +2,10 @@
 name = "oxide-parse-abi"
 version = "1.0.0"
 edition = "2021"
+rust-version = "1.82"
 description = "Versioned C ABI types for oxide_parse native extraction plugins"
 license = "MIT"
 repository = "https://github.com/M-16gt/oxide_parse"
+
+[features]
+python-capsule = []

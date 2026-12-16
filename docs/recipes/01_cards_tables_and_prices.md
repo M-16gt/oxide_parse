@@ -2,7 +2,7 @@
 
 ## 1. Quotes, authors, and tags
 
-- **Engine:** `lite` | **Min version:** `oxide-parse >= 9.1.4` | **External deps:** None | **Transport:** Offline / HTTP client
+- **Engine:** `lite` | **Min version:** `oxide-parse >= 0.9.1.9` | **External deps:** None | **Transport:** Offline / HTTP client
 
 Uses nested `.map()` for cards and tags, `.filter()` over the extracted tag list, and `follow()` to enrich matching records from linked author biography pages. Source pattern: [Scrapy Tutorial](https://docs.scrapy.org/en/latest/intro/tutorial.html).
 
@@ -16,7 +16,7 @@ Uses nested `.map()` for cards and tags, `.filter()` over the extracted tag list
 
 ## 2. Catalog variants and Crawl4AI migration
 
-- **Engine:** `lite` | **Min version:** `oxide-parse >= 9.1.4` | **External deps:** None | **Transport:** Offline / HTTP client
+- **Engine:** `lite` | **Min version:** `oxide-parse >= 0.9.1.9` | **External deps:** None | **Transport:** Offline / HTTP client
 
 Extracts nested color/size/price variant lists with `oxide_parse` and shows deterministic conversion of existing Crawl4AI CSS and XPath schemas via `migrate.from_crawl4ai`. Reference: [Crawl4AI — extraction without LLM](https://docs.crawl4ai.com/extraction/no-llm-strategies/).
 
@@ -30,7 +30,7 @@ Extracts nested color/size/price variant lists with `oxide_parse` and shows dete
 
 ## 3. Specs without stable classes
 
-- **Engine:** `lite` | **Min version:** `oxide-parse >= 9.1.4` | **External deps:** None | **Transport:** Offline / HTTP client
+- **Engine:** `lite` | **Min version:** `oxide-parse >= 0.9.1.9` | **External deps:** None | **Transport:** Offline / HTTP client
 
 Looks up specification table values by human label (`T.kv()`) and splits flat sibling elements into groups by heading tag (`T.group_by()`).
 
@@ -44,7 +44,7 @@ Looks up specification table values by human label (`T.kv()`) and splits flat si
 
 ## 4. Broken tables and spans
 
-- **Engine:** `lite` / `scraper` | **Min version:** `oxide-parse >= 9.1.4` | **External deps:** None | **Transport:** Offline / HTTP client
+- **Engine:** `lite` / `scraper` | **Min version:** `oxide-parse >= 0.9.1.9` | **External deps:** None | **Transport:** Offline / HTTP client
 
 Handles implicit `<tbody>`, isolates nested tables so inner cells do not leak into the outer grid, and expands `rowspan`/`colspan` identically across `lite` and `scraper`. Reference: [html5lib tables01](../../tests/fixtures/conformance/html5lib-tests/tree-construction/tables01.dat).
 
@@ -58,7 +58,7 @@ Handles implicit `<tbody>`, isolates nested tables so inner cells do not leak in
 
 ## 5. Text with nested tags
 
-- **Engine:** `auto` (`stream`) | **Min version:** `oxide-parse >= 9.1.4` | **External deps:** None | **Transport:** Offline / HTTP client
+- **Engine:** `auto` (`stream`) | **Min version:** `oxide-parse >= 0.9.1.9` | **External deps:** None | **Transport:** Offline / HTTP client
 
 Compares `own_text()`, full `.text()`, and `.text(..., without=".badge, .sr-only")` when inline badges or screen-reader hints pollute headings. Reference: [Python API](../reference/python_api.md).
 
@@ -72,7 +72,7 @@ Compares `own_text()`, full `.text()`, and `.text(..., without=".badge, .sr-only
 
 ## 6. Price in multiple formats
 
-- **Engine:** `auto` (`stream`) | **Min version:** `oxide-parse >= 9.1.5` | **External deps:** None | **Transport:** Offline / HTTP client
+- **Engine:** `auto` (`stream`) | **Min version:** `oxide-parse >= 0.9.1.9` | **External deps:** None | **Transport:** Offline / HTTP client
 
 Parses European spaced comma decimals (`1 299,50 €`), US dollars (`$49.99`), accounting negatives (`($10.00)`), and zero-cent dashes (`49,- CHF`), while quarantining broken rows (`"Contact sales"`) via `on_error="skip"`.
 
@@ -86,7 +86,7 @@ Parses European spaced comma decimals (`1 299,50 €`), US dollars (`$49.99`), a
 
 ## 7. Responsive images (`srcset`)
 
-- **Engine:** `auto` (`stream`) | **Min version:** `oxide-parse >= 9.1.5` | **External deps:** None | **Transport:** Offline / HTTP client
+- **Engine:** `auto` (`stream`) | **Min version:** `oxide-parse >= 0.9.1.9` | **External deps:** None | **Transport:** Offline / HTTP client
 
 Parses WHATWG `srcset` candidates, drops invalid descriptors (`0w`) and first-wins width duplicates, selects `"max"` or `min_width`, and resolves URLs against `<base href>`. Reference: [MDN — Responsive images](https://developer.mozilla.org/en-US/docs/Web/HTML/Guides/Responsive_images).
 

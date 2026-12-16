@@ -7,14 +7,17 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import sysconfig
 import tempfile
 import threading
-from dataclasses import dataclass
+import zipfile
+from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
-from types import ModuleType
+from types import MappingProxyType, ModuleType
 from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Tuple
 
 from .extensions import _name, _references, _snapshot
@@ -30,9 +33,9 @@ class MissingIntegrationError(ValueError):
     """A required extension cannot be resolved locally."""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class Integration:
-    """Declare a GitHub plugin at a release tag or full commit, without loading it.
+    """Declare a GitHub source or an exact Python package without loading it.
 
     Examples:
         >>> Integration("shop", git="https://github.com/example/shop.git", rev="v1.0").name
@@ -42,8 +45,70 @@ class Integration:
     git: str
     rev: str
     sha256: Optional[str] = None
+    pypi: Optional[str] = None
+    wheels: Optional[Mapping[str, str]] = field(default=None, hash=False)
 
-    def __post_init__(self) -> None:
+    def __init__(self, name: str, git: Optional[str] = None, rev: Optional[str] = None,
+                 sha256: Optional[str] = None, *, wheels: Optional[Mapping[str, str]] = None,
+                 pypi: Optional[str] = None) -> None:
+        # Keep the wire format canonical even for shorthand declarations.
+        short_index = isinstance(name, str) and name.startswith("pypi:")
+        if short_index or pypi is not None:
+            from ._plugin_index import check_pins, normalize
+
+            if (short_index and pypi is not None) or any(v is not None for v in (git, rev, sha256)):
+                raise ValueError("specify exactly one integration source")
+            pin = normalize(name[5:] if short_index else pypi or "")
+            if short_index:
+                name = re.sub(r"^(?:oxide-|plugin-)", "", pin.split("==")[0]).replace("-", "_")
+            if not isinstance(name, str):
+                raise ValueError("invalid integration name")
+            _name(name + ":entry")
+            object.__setattr__(self, "name", name)
+            object.__setattr__(self, "pypi", pin)
+            object.__setattr__(self, "git", "")
+            object.__setattr__(self, "rev", "")
+            if wheels is not None:
+                object.__setattr__(self, "wheels", MappingProxyType(check_pins(pin, wheels)))
+            return
+        shorthand = isinstance(name, str) and name.startswith("github:")
+        if shorthand:
+            if git is not None:
+                raise ValueError("do not specify git twice")
+            git, name = name, ""
+        if isinstance(git, str) and git.startswith("github:"):
+            if rev is not None:
+                raise ValueError("do not specify rev twice")
+            repo, _, rev = git[len("github:"):].partition("@")
+            git = "https://github.com/" + repo
+            match = _GIT.fullmatch(git)
+            if not match:
+                raise ValueError("expected github:owner/repo@tag")
+            owner, project = match.groups()
+            git = f"https://github.com/{owner}/{project}.git"
+            if shorthand:
+                name = re.sub(r"^(?:oxide-|plugin-)", "", project).replace("-", "_")
+        object.__setattr__(self, "name", name)
+        object.__setattr__(self, "git", git)
+        object.__setattr__(self, "rev", rev)
+        object.__setattr__(self, "sha256", sha256)
+        self._validate()
+        if wheels is not None:
+            from ._plugin_wheels import checked_wheels
+
+            if not sha256 or re.fullmatch("[a-fA-F0-9]{40}", self.rev):
+                raise ValueError("wheels require a release tag and pinned source ZIP")
+            wheels = MappingProxyType(checked_wheels(wheels))
+        object.__setattr__(self, "wheels", wheels)
+
+    def __reduce__(self) -> tuple:
+        # Recreate the read-only mapping through the validating constructor.
+        wheels = dict(self.wheels) if self.wheels is not None else None
+        if self.pypi:
+            return partial(type(self), pypi=self.pypi, wheels=wheels), (self.name,)
+        return partial(type(self), wheels=wheels), (self.name, self.git, self.rev, self.sha256)
+
+    def _validate(self) -> None:
         if not isinstance(self.name, str):
             raise ValueError("invalid integration name")
         _name(self.name + ":entry")
@@ -55,10 +120,17 @@ class Integration:
             raise ValueError("expected a 64-digit SHA-256 archive digest")
 
     def _spec(self) -> dict:
-        spec = {"git": self.git, "rev": self.rev}
+        spec: dict = {"pypi": self.pypi} if self.pypi else {"git": self.git, "rev": self.rev}
         if self.sha256 is not None:
             spec["sha256"] = self.sha256.lower()
+        if self.wheels:
+            spec["wheels"] = dict(self.wheels)
         return spec
+
+    def __getattr__(self, function: str) -> _BoundCall:
+        if not re.fullmatch("[A-Za-z][A-Za-z0-9_]*", function):
+            raise AttributeError(function)
+        return self.call(function)
 
     def call(self, function: str, *args: Any) -> _BoundCall:
         """Bind positional arguments for T.pipe. The pipeline supplies the first argument."""
@@ -73,11 +145,13 @@ class _BoundCall:
     name: str
     args: Tuple[Any, ...]
 
-    def __call__(self, current: Any) -> Any:
+    def __call__(self, current: Any, *args: Any) -> Any:
         from .functions import _Call
         from .expr import T
 
-        step = _Call(self.name, (current, *self.args), {})
+        if len(self.args) + len(args) >= 32:
+            raise ValueError("at most 31 extra extension arguments")
+        step = _Call(self.name, (current, *self.args, *args), {})
         step.integration = self.integration
         return T._then(step)
 
@@ -98,8 +172,17 @@ def _parse(manifest: Any) -> Tuple[Integration, ...]:
         raise ValueError("integrations must be an object containing 1..64 plugins")
     result = []
     for name, spec in manifest.items():
+        if isinstance(spec, dict) and "pypi" in spec:
+            if (set(spec) - {"pypi", "wheels"} or not isinstance(spec["pypi"], str)
+                    or ("wheels" in spec and not isinstance(spec["wheels"], dict))):
+                raise ValueError(f"invalid index integration specification for {name!r}")
+            result.append(Integration(name, **spec))
+            continue
         if (not isinstance(spec, dict) or not {"git", "rev"} <= set(spec)
-                or set(spec) - {"git", "rev", "sha256"} or ("sha256" in spec and spec["sha256"] is None)):
+                or not isinstance(spec["git"], str) or not _GIT.fullmatch(spec["git"])
+                or set(spec) - {"git", "rev", "sha256", "wheels"}
+                or ("wheels" in spec and not isinstance(spec["wheels"], dict))
+                or ("sha256" in spec and spec["sha256"] is None)):
             raise ValueError(f"invalid integration specification for {name!r}")
         result.append(Integration(name, **spec))
     return tuple(result)
@@ -131,11 +214,15 @@ def _pack(ir: dict, integrations: Iterable[Integration]) -> dict:
 def _cache(item: Integration) -> Path:
     root = Path(os.environ.get("OXIDE_PARSE_PLUGIN_CACHE") or Path.home() / ".cache" / "oxide_parse" / "plugins")
     identity = [item.name, item._spec(), sys.implementation.cache_tag, sysconfig.get_platform(), sysconfig.get_config_var("SOABI")]
+    if item.pypi:
+        from ._plugin_index import trusted_index
+
+        identity.append(trusted_index(item.pypi))
     key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     return root.expanduser().resolve() / f"{item.name}-{key}"
 
 
-def _source(item: Integration) -> str:
+def _archive_url(item: Integration) -> str:
     match = _GIT.fullmatch(item.git)
     if not match:
         raise ValueError("invalid GitHub URL")
@@ -143,6 +230,17 @@ def _source(item: Integration) -> str:
     trusted = {v.strip().lower() for v in os.environ.get("OXIDE_PARSE_TRUSTED_ORGS", "").split(",")}
     if org.lower() not in trusted:
         raise PermissionError(f"untrusted GitHub owner {org!r}, configure OXIDE_PARSE_TRUSTED_ORGS after review")
+    return f"https://codeload.github.com/{org}/{project}/zip/{item.rev}"
+
+
+def _source(item: Integration) -> str:
+    if item.pypi:
+        from ._plugin_index import trusted_index
+
+        if not item.wheels:
+            raise ValueError("index installation requires pinned wheels. Run plugins lock first")
+        return trusted_index(item.pypi)
+    url = _archive_url(item)
     if item.sha256 is None:
         raise ValueError("every installation requires the ZIP sha256, including full Git commits")
     # A manifest can supply its own digest. For a raw commit the owner in
@@ -151,24 +249,112 @@ def _source(item: Integration) -> str:
         approved = {v.strip().lower() for v in os.environ.get("OXIDE_PARSE_TRUSTED_SHA256", "").split(",")}
         if item.sha256.lower() not in approved:
             raise PermissionError("full Git commits require an independent ZIP digest in OXIDE_PARSE_TRUSTED_SHA256")
-    return f"https://codeload.github.com/{org}/{project}/zip/{item.rev}"
+    return url
 
 
 def _download(url: str, archive: Path) -> None:
-    import urllib.request
+    import urllib.error
+    from ._plugin_http import Redirect, fetch_file, github_request
 
-    class NoRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, *args: Any, **kwargs: Any) -> None:
-            return None
+    # Prefer the canonical public URL so an optional token cannot change a
+    # public pin. GitHub API zipballs can have a different archive prefix.
+    try:
+        fetch_file(url, archive, Redirect(set()))
+        return
+    except urllib.error.HTTPError as exc:
+        if exc.code not in (403, 404) or not os.environ.get("OXIDE_PARSE_GITHUB_TOKEN"):
+            raise
+        exc.close()
+    owner, repo, _, rev = url.removeprefix("https://codeload.github.com/").split("/")
+    api = f"https://api.github.com/repos/{owner}/{repo}/zipball/{rev}"
+    fetch_file(github_request(api), archive, Redirect({"codeload.github.com"}))
 
-    with urllib.request.build_opener(NoRedirect).open(url, timeout=45) as src, archive.open("xb") as out:
-        while True:
-            chunk = src.read(1024 * 1024)
-            if not chunk:
-                break
-            if out.tell() + len(chunk) > 64 * 1024 * 1024:
-                raise ValueError("plugin archive exceeds 64 MiB")
-            out.write(chunk)
+
+def _lock_ir(ir: dict) -> dict:
+    """Pin missing digests without importing plugins or running build tools."""
+    from .ir_spec import validate_structure
+
+    body, items = _unwrap(ir)
+    errors = validate_structure(ir)
+    if errors:
+        raise ValueError("; ".join(errors))
+    if not items:
+        return ir
+    urls = [_archive_url(item) if not item.pypi else "" for item in items]
+    digests: Dict[str, str] = {}
+    wheels: Dict[str, Optional[dict[str, str]]] = {}
+    pinned = []
+    for item, url in zip(items, urls):
+        if item.pypi:
+            from ._plugin_index import lock, trusted_index
+
+            trusted_index(item.pypi)
+            pinned.append(item if item.wheels else Integration(item.name, pypi=item.pypi, wheels=lock(item.pypi)))
+            continue
+        if item.sha256 is not None:
+            _source(item)
+            pinned.append(item)
+            continue
+        if url not in digests:
+            directory = _cache(item).parent / "archives"
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=directory) as tmp:
+                archive = Path(tmp) / "source.zip"
+                _download(url, archive)
+                if not zipfile.is_zipfile(archive):
+                    raise ValueError(f"invalid ZIP for {item.name}")
+                digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+                _source(replace(item, sha256=digest))
+                # A single-file plugin does not need release API access.
+                with zipfile.ZipFile(archive) as zipped:
+                    packaged = any(p.count("/") <= 1 and p.split("/")[-1] in {"Cargo.toml", "pyproject.toml"}
+                                   for p in zipped.namelist())
+                if packaged:
+                    from ._plugin_wheels import release_wheels
+
+                    wheels[url] = release_wheels(item.git, item.rev)
+                archive.replace(directory / (digest + ".zip"))
+                digests[url] = digest
+        pinned.append(replace(item, sha256=digests[url], wheels=wheels.get(url)))
+    return _pack(body, pinned)
+
+
+def _single_file(archive: Path, dest: Path, name: str) -> bool:
+    """Copy just one regular file to a fixed path, never extract member paths."""
+    with zipfile.ZipFile(archive) as source:
+        files = [f for f in source.infolist() if not f.is_dir()]
+        roots = {f.filename.partition("/")[0] for f in files}
+        prefix = ""
+        if len(roots) == 1 and "/" in files[0].filename:
+            root = next(iter(roots))
+            if root in ("", ".", "..") or "\\" in root:
+                raise ValueError("invalid plugin archive root")
+            prefix = root + "/"
+        names = {f.filename for f in files}
+        if any(prefix + path in names for path in ("Cargo.toml", "pyproject.toml", "setup.py", "setup.cfg")):
+            return False
+        for filename in ("oxide_plugin.py", name + ".py"):
+            matches = [f for f in files if f.filename == prefix + filename]
+            if not matches:
+                continue
+            member = matches[0]
+            kind = stat.S_IFMT(member.external_attr >> 16)
+            limit = 4 * 1024 * 1024
+            if len(matches) != 1 or member.file_size > limit or kind not in (0, stat.S_IFREG):
+                raise ValueError(f"invalid single-file plugin {filename}")
+            with source.open(member) as handle:
+                data = handle.read(limit + 1)
+            if len(data) > limit or len(data) != member.file_size:
+                raise ValueError(f"invalid single-file plugin {filename}")
+            dest.mkdir()
+            (dest / "oxide_plugin.py").write_bytes(data)
+            # Reuse the same entry-point loader and namespace isolation as wheels.
+            info = dest / f"{name}-0.dist-info"
+            info.mkdir()
+            (info / "METADATA").write_text(f"Name: {name}\nVersion: 0\n", encoding="utf8")
+            (info / "entry_points.txt").write_text(f"[{_GROUP}]\n{name} = oxide_plugin\n", encoding="utf8")
+            return True
+    return False
 
 
 def _install_archive(archive: Path, dest: Path) -> None:
@@ -180,8 +366,11 @@ def _install_archive(archive: Path, dest: Path) -> None:
     else:
         cmd = [sys.executable, "-m", "pip", "--isolated", "install", "--disable-pip-version-check"]
     cmd.extend(["--no-index", "--no-deps", "--no-build-isolation", "--target", str(dest), str(archive)])
+    env = dict(os.environ, CARGO_NET_OFFLINE="true")
+    for key in ("OXIDE_PARSE_GITHUB_TOKEN", "OXIDE_PARSE_INDEX_TOKEN", "OXIDE_PARSE_INDEX_USERNAME"):
+        env.pop(key, None)
     result = subprocess.run(cmd, cwd=archive.parent, capture_output=True, timeout=600, text=True,
-                            errors="replace", env={**os.environ, "CARGO_NET_OFFLINE": "true"})
+                            errors="replace", env=env)
     if result.returncode:
         raise RuntimeError(
             "plugin build failed. Install the project's PEP 517 backend "
@@ -195,17 +384,52 @@ def _entries(name: str, directory: Path) -> list:
             if e.group == _GROUP and e.name == name]
 
 
-def _install(item: Integration, target: Path) -> None:
+def _prepare(item: Integration, target: Path, tmp: Path, dest: Path) -> None:
     url = _source(item)
+    if item.pypi:
+        from ._plugin_index import download as index_download
+
+        assert item.wheels is not None
+        _install_archive(index_download(item.pypi, item.wheels, tmp), dest)
+        return
+    assert item.sha256 is not None  # checked by _source
+    if item.wheels:
+        from ._plugin_wheels import compatible, download
+
+        filename = compatible(item.wheels)
+        if filename is not None:
+            wheel = tmp / filename
+            if download(item.git, item.rev, wheel) != item.wheels[filename]:
+                raise ValueError(f"wheel SHA-256 mismatch for {item.name}")
+            # A verified wheel is installed directly. Never fall through to a
+            # source build after a failed download, digest or installation.
+            _install_archive(wheel, dest)
+            return
+    archive = tmp / "source.zip"
+    cached = target.parent / "archives" / (item.sha256.lower() + ".zip")
+    repair = cached.is_file() and not cached.is_symlink()
+    if repair and cached.stat().st_size <= 64 * 1024 * 1024:
+        shutil.copyfile(cached, archive)
+    if not archive.exists() or hashlib.sha256(archive.read_bytes()).hexdigest() != item.sha256.lower():
+        # Retry once from the trusted origin. Never change the manifest pin
+        # and never publish a replacement before verifying its bytes.
+        archive.unlink(missing_ok=True)
+        _download(url, archive)
+        if hashlib.sha256(archive.read_bytes()).hexdigest() != item.sha256.lower():
+            raise ValueError(f"SHA-256 mismatch for {item.name}")
+        if repair:
+            replacement = tmp / "verified.zip"
+            shutil.copyfile(archive, replacement)
+            replacement.replace(cached)
+    if not zipfile.is_zipfile(archive) or not _single_file(archive, dest, item.name):
+        _install_archive(archive, dest)
+
+
+def _install(item: Integration, target: Path) -> None:
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
-        archive = Path(tmp) / "source.zip"
-        _download(url, archive)
-        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-        if item.sha256 is None or digest != item.sha256.lower():
-            raise ValueError(f"SHA-256 mismatch for {item.name}")
         dest = Path(tmp) / "package"
-        _install_archive(archive, dest)
+        _prepare(item, target, Path(tmp), dest)
         if len(_entries(item.name, dest)) != 1:
             raise ValueError(f"expected one {_GROUP} entry point for {item.name}")
         (dest / ".oxide-source.json").write_text(json.dumps(item._spec(), sort_keys=True), encoding="utf8")
@@ -323,9 +547,10 @@ def _resolve(body: dict, items: Tuple[Integration, ...], auto_install: bool) -> 
             if not _ready(item, target):
                 if not auto_install:
                     raise MissingIntegrationError(
-                        f"Schema requires {item.name!r} ({item.git}@{item.rev}). "
+                        f"Schema requires {item.name!r} ({item.pypi or item.git + '@' + item.rev}). "
                         f"Register a trusted installed plugin via load_plugin({item.name!r}) "
-                        "or run oxide-parse plugins sync schema.json after reviewing the manifest"
+                        f"or use --plugin {item.name} with oxide-parse run. "
+                        "For a pinned manifest, review it and run oxide-parse plugins sync schema.json"
                     )
                 _install(item, target)
             # Check trust on every load, even after revocation in a long-running host.

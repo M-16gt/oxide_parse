@@ -28,7 +28,7 @@ from typing import Any, Callable, Dict, Iterable, List, Literal, Optional, Seque
 from .decompile import decompile
 from .expr import to_ir
 from .formats import FORMATS
-from .integrations import Integration, _pack, _resolve, _unwrap
+from .integrations import Integration, MissingIntegrationError, _lock_ir, _pack, _resolve, _unwrap
 
 Backend = Union[Literal["html", "auto", "stream", "lite", "scraper", "json", "xml"], str]
 
@@ -1204,6 +1204,10 @@ def ir_schema() -> Dict[str, Any]:
 
 def _validation_plan(ir: dict, backend: Backend, *, engine_strict: bool = False) -> "Plan":
     """Compile without discovery or imports. Never execute the resulting plan."""
+    return Plan(ir, backend, engine_strict=engine_strict, _ir=True, _extensions=_declared_extensions(ir))
+
+
+def _declared_extensions(ir: dict) -> Dict[str, Any]:
     from .extensions import _references, _snapshot
 
     body, items = _unwrap(ir)
@@ -1213,7 +1217,23 @@ def _validation_plan(ir: dict, backend: Backend, *, engine_strict: bool = False)
         for name in _references(body):
             if name.partition(":")[0] in declared:
                 extensions.setdefault(name, _validation_stub)
-    return Plan(ir, backend, engine_strict=engine_strict, _ir=True, _extensions=extensions)
+    return extensions
+
+
+class _ExportOnly:
+    """Allow inspection of an authored plan, never execute validation stubs."""
+
+    def __init__(self, core: Any, missing: list[str]) -> None:
+        self.backend = core.backend
+        self.fallback_reason = core.fallback_reason
+        self.explain = core.explain
+        self.missing = missing
+
+    def __getattr__(self, name: str) -> Any:
+        raise MissingIntegrationError(
+            f"Missing {', '.join(self.missing)}. Save the locked plan and reload it "
+            "after plugins sync or with auto_install=True"
+        )
 
 
 def _validation_stub(*args: Any) -> None:
@@ -1387,6 +1407,7 @@ class Plan:
         warn_fallback: bool = False,
         integrations: Optional[Iterable[Integration]] = None,
         auto_install: bool = False,
+        lock: bool = False,
         _extensions: Optional[Dict[str, Any]] = None,
         _ir: bool = False,
     ):
@@ -1402,7 +1423,9 @@ class Plan:
             warn_fallback: When `True` and `backend="auto"` falls back to a DOM engine at compile time, emit an
                 `OxideParseFallbackWarning` explaining why.
             integrations: Trusted integration declarations to include in the schema.
-            auto_install: Explicitly allow installing missing, pinned GitHub plugins.
+            auto_install: Explicitly allow installing missing, pinned plugins from trusted sources.
+            lock: Pin source archives or index wheels for export without installing or importing plugins.
+                If functions are missing, save the plan and reload it before extraction.
             _ir: Internal flag indicating `schema` is already IR (prefer `Plan.from_ir()`).
 
         Examples:
@@ -1414,6 +1437,13 @@ class Plan:
         _need_core()
         ir = schema if _ir else to_ir(schema)
         self._ir = _pack(ir, integrations) if integrations is not None else ir
+        if type(lock) is not bool:
+            raise TypeError("lock must be a boolean")
+        if lock:
+            if auto_install is not False:
+                raise ValueError("lock and auto_install are separate operations")
+            self._ir = _lock_ir(self._ir)
+            _extensions = _declared_extensions(self._ir)
         body, self.integrations = _unwrap(self._ir)
         self._backend = backend
         self._engine_strict = bool(engine_strict)
@@ -1421,7 +1451,13 @@ class Plan:
         self._adaptive_store = store
         encoded = json.dumps(body)
         self._extensions = _resolve(body, self.integrations, auto_install) if _extensions is None else _extensions
-        self._core = _core.Plan(encoded, backend, store, adaptive_state, self._engine_strict, self._extensions or None)
+        self._core: Union[_core.Plan, _ExportOnly] = _core.Plan(
+            encoded, backend, store, adaptive_state, self._engine_strict, self._extensions or None
+        )
+        if _extensions:
+            missing = sorted(key for key, func in _extensions.items() if func is _validation_stub)
+            if missing:
+                self._core = _ExportOnly(self._core, missing)
         if warn_fallback and self._core.fallback_reason is not None:
             warnings.warn(
                 f"backend='auto' fell back to DOM engine {self.engine!r}: {self._core.fallback_reason}",
@@ -1441,7 +1477,7 @@ class Plan:
         """
         return self._ir
 
-    def dumps(self, format: str = "json", **options: Any) -> str:
+    def dumps(self, format: str = "json", *, lock: bool = False, **options: Any) -> str:
         """Serialize this plan's compiled IR using any codec registered in `FORMATS`.
 
         Built-in formats are `"json"`, `"yaml"` (`"yml"`), `"toml"`, and `"python"` (`"py"`). Additional custom
@@ -1449,6 +1485,7 @@ class Plan:
 
         Args:
             format: Registered format name, alias, or filename extension (default `"json"`).
+            lock: Pin missing plugin hashes in the output without changing the plan.
             **options: Keyword options forwarded to the codec's serializer (e.g., `indent=2`, `name="my_schema"`).
 
         Returns:
@@ -1461,7 +1498,9 @@ class Plan:
             >>> Plan.loads(raw, "toml").ir == p.ir
             True
         """
-        return FORMATS.dumps(self._ir, format, **options)
+        if type(lock) is not bool:
+            raise TypeError("lock must be a boolean")
+        return FORMATS.dumps(_lock_ir(self._ir) if lock else self._ir, format, **options)
 
     def dump(
         self,

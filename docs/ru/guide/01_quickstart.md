@@ -4,13 +4,15 @@
 
 ## Установка
 
+При переходе с ошибочно пронумерованных выпусков 9.x укажите точную версию, как показано ниже, и замените ограничения 9.x в файлах зависимостей.
+
 ```bash
-pip install oxide-parse
+python -m pip install "oxide-parse==0.9.1.9"
 ```
 
-Для поддержки YAML-схем (`Plan.from_yaml`, `--format yaml` в CLI): `pip install "oxide-parse[yaml]"`.
+Для поддержки YAML-схем (`Plan.from_yaml`, `--format yaml` в CLI): `pip install "oxide-parse[yaml]==0.9.1.9"`.
 
-Из исходников (требуются Rust 1.74+ и Python 3.9+):
+Из исходников (требуются Rust 1.82+ и Python 3.9+):
 
 ```bash
 uv sync

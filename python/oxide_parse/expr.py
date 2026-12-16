@@ -177,9 +177,7 @@ class Expr:
 
         from .integrations import _BoundCall
 
-        if isinstance(function, _BoundCall) and not args:
-            return function(self)
-        if not isinstance(function, _Function):
+        if not isinstance(function, (_Function, _BoundCall)):
             raise TypeError("pipe expects an @fn function or bound integration")
         return function(self, *args)
 

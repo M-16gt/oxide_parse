@@ -1,6 +1,6 @@
 # oxide_parse
 
-[![PyPI](https://img.shields.io/pypi/v/oxide-parse)](https://pypi.org/project/oxide-parse/)
+[![PyPI](https://img.shields.io/badge/PyPI-0.9.1.9-blue)](https://pypi.org/project/oxide-parse/0.9.1.9/)
 [![Документация](https://img.shields.io/badge/docs-GitHub%20Pages-teal)](https://m-16gt.github.io/oxide_parse/ru/)
 [![CI](https://github.com/M-16gt/oxide_parse/actions/workflows/ci.yml/badge.svg)](https://github.com/M-16gt/oxide_parse/actions/workflows/ci.yml)
 [![MIT license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
@@ -16,11 +16,13 @@
 
 ## Установка
 
+При переходе с ошибочно пронумерованных выпусков 9.x укажите точную версию, как показано ниже, и замените ограничения 9.x в файлах зависимостей.
+
 ```bash
-pip install oxide-parse
+python -m pip install "oxide-parse==0.9.1.9"
 ```
 
-Из исходников (Rust 1.74+ и Python 3.9+):
+Из исходников (Rust 1.82+ и Python 3.9+):
 
 ```bash
 uv sync && uv run maturin develop --release --features full
